@@ -59,7 +59,9 @@ async function openTestSession(
   priv: unknown,
   deviceId: string,
   clientId: string,
-  clientKp: { publicJwk: JsonWebKey; privateJwk: JsonWebKey }
+  clientKp: { publicJwk: JsonWebKey; privateJwk: JsonWebKey },
+  /** Capabilities the phone announces; `undefined` stands for a build that sends none. */
+  caps?: string[]
 ) {
   const rt = priv as {
     identity: { identityKeyPair: { publicJwk: JsonWebKey } };
@@ -87,7 +89,15 @@ async function openTestSession(
   const sid = randomToken(16);
   const eph = await generateEphemeralKeyPair();
   await rt.handleWsMessage(
-    wrap(await sealHandshake(staticKey, { t: "hello", sid, eph: eph.publicJwk }, deviceId, clientId, "c2d"))
+    wrap(
+      await sealHandshake(
+        staticKey,
+        { t: "hello", sid, eph: eph.publicJwk, ...(caps ? { caps } : {}) },
+        deviceId,
+        clientId,
+        "c2d"
+      )
+    )
   );
   const ackEnv = outbox.find((e) => e.k === "hs");
   if (!ackEnv) throw new Error("daemon did not answer the handshake");
@@ -99,10 +109,12 @@ async function openTestSession(
     deviceId,
     clientId,
     myEphemeralPrivate: eph.privateKey,
-    peerEphemeralPublic: ack.eph
+    peerEphemeralPublic: ack.eph,
+    peerCaps: ack.caps
   });
   return {
     session,
+    ack,
     outbox,
     staticKey,
     frame: async (payload: unknown) => wrap(await session.seal(payload))
@@ -2590,6 +2602,40 @@ test("a restarted daemon asks the phone to redo the handshake instead of accepti
     const reset = await openHandshake(first.staticKey, outbox[0], info.deviceId, clientId, "d2c");
     assert.equal(reset.t, "reset");
     assert.equal(reset.sid, first.session.sid);
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("the daemon announces gzip and compresses only for phones that announced it too", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sess-caps-"));
+  const clientKp = await generateIdentityKeyPair();
+  const clientId = "phone-caps";
+  const runtime = new DaemonRuntime(path.join(tmp, "home"));
+  try {
+    const info = await runtime.start({ disableAcp: true });
+    const priv = runtime as unknown as {
+      identity: { pairedClients: unknown[] };
+      clientSessions: Map<string, { bySid: Map<string, { compressesOutbound: boolean }> }>;
+    };
+    priv.identity.pairedClients.push({
+      clientId,
+      clientName: "iPhone",
+      publicJwk: clientKp.publicJwk,
+      pairedAt: new Date().toISOString()
+    });
+    const daemonSide = (sid: string) => priv.clientSessions.get(clientId)?.bySid.get(sid);
+
+    // A phone on a build without capabilities (or a browser that cannot gunzip) says nothing:
+    // the daemon must keep sending it plain frames.
+    const legacy = await openTestSession(runtime, info.deviceId, clientId, clientKp);
+    assert.deepEqual(legacy.ack.t === "ack" ? legacy.ack.caps : null, ["gzip"]);
+    assert.equal(daemonSide(legacy.session.sid)?.compressesOutbound, false);
+
+    const modern = await openTestSession(runtime, info.deviceId, clientId, clientKp, ["gzip"]);
+    assert.equal(daemonSide(modern.session.sid)?.compressesOutbound, true);
+    assert.equal(modern.session.compressesOutbound, true);
   } finally {
     await runtime.stop();
     fs.rmSync(tmp, { recursive: true, force: true });

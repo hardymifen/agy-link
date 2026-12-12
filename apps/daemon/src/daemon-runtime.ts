@@ -14,6 +14,7 @@ import {
   constantTimeEqual,
   deriveSessionKey,
   generateEphemeralKeyPair,
+  localCapabilities,
   openHandshake,
   publicKeyThumbprint,
   randomToken,
@@ -1296,7 +1297,8 @@ export class DaemonRuntime {
       deviceId: this.identity.deviceId,
       clientId,
       myEphemeralPrivate: eph.privateKey,
-      peerEphemeralPublic: frame.eph
+      peerEphemeralPublic: frame.eph,
+      peerCaps: frame.caps
     });
     if (
       (this.clientAuthGen.get(clientId) ?? 0) !== authGen ||
@@ -1326,7 +1328,7 @@ export class DaemonRuntime {
     entry.online = true;
     const ack = await sealHandshake(
       staticKey,
-      { t: "ack", sid: frame.sid, eph: eph.publicJwk },
+      { t: "ack", sid: frame.sid, eph: eph.publicJwk, caps: localCapabilities() },
       this.identity.deviceId,
       clientId,
       "d2c"

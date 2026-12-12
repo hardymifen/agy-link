@@ -3,8 +3,11 @@
  *
  * The long-term identity keys are only used to authenticate a short handshake:
  *
- *   phone  -> daemon   hello { sid, eph }     sealed with the static pairing key
- *   daemon -> phone    ack   { sid, eph }     sealed with the static pairing key
+ *   phone  -> daemon   hello { sid, eph, caps? }   sealed with the static pairing key
+ *   daemon -> phone    ack   { sid, eph, caps? }   sealed with the static pairing key
+ *
+ * `caps` lists optional features the sender can handle (see `localCapabilities`). A side only
+ * uses a feature towards a peer that announced it, so builds with and without it interoperate.
  *
  * Both sides then derive one AES-256-GCM key per direction from ECDH(eph, eph), so
  *  - a later leak of an identity key does not expose recorded traffic (forward secrecy),
@@ -16,6 +19,8 @@
  * The relay only ever sees `{ v, k, s, n, iv, ct }`.
  */
 import {
+  canCompressEnvelopes,
+  canDecompressEnvelopes,
   decryptEnvelope,
   ecdhSharedBits,
   encryptEnvelope,
@@ -24,15 +29,28 @@ import {
 
 export type RouteDir = "c2d" | "d2c";
 
+/** "gzip": this side can read data frames whose plaintext was gzip-compressed. */
+export const CAP_GZIP = "gzip";
+
+/**
+ * The optional features this runtime supports, to announce in a handshake frame. Peers ignore
+ * names they do not know, and builds that predate capabilities simply send none.
+ */
+export function localCapabilities(): string[] {
+  return canDecompressEnvelopes() ? [CAP_GZIP] : [];
+}
+
 export interface HandshakeHello {
   t: "hello";
   sid: string;
   eph: JsonWebKey;
+  caps?: string[];
 }
 export interface HandshakeAck {
   t: "ack";
   sid: string;
   eph: JsonWebKey;
+  caps?: string[];
 }
 /** Sent by the daemon when it gets a data frame for a session it does not know (e.g. after a restart). */
 export interface HandshakeReset {
@@ -95,6 +113,13 @@ export async function openHandshake(
   ) {
     throw new Error("Malformed handshake frame");
   }
+  if (frame.t !== "reset") {
+    // Keep only well-formed capability names; anything else counts as "none announced".
+    const raw: unknown = frame.caps;
+    frame.caps = Array.isArray(raw)
+      ? raw.filter((c): c is string => typeof c === "string" && c.length <= 32).slice(0, 16)
+      : undefined;
+  }
   return frame;
 }
 
@@ -136,7 +161,9 @@ export class SecureSession {
     private readonly sendDir: RouteDir,
     private readonly recvDir: RouteDir,
     private readonly sendKey: CryptoKey,
-    private readonly recvKey: CryptoKey
+    private readonly recvKey: CryptoKey,
+    /** Whether frames this side sends are gzip-compressed when that makes them smaller. */
+    readonly compressesOutbound: boolean
   ) {}
 
   static async establish(opts: {
@@ -146,6 +173,8 @@ export class SecureSession {
     clientId: string;
     myEphemeralPrivate: CryptoKey;
     peerEphemeralPublic: JsonWebKey;
+    /** The `caps` the peer announced in its handshake frame, if any. */
+    peerCaps?: readonly string[];
   }): Promise<SecureSession> {
     if (!isValidSessionId(opts.sid)) throw new Error("Invalid session id");
     const shared = await ecdhSharedBits(opts.myEphemeralPrivate, opts.peerEphemeralPublic);
@@ -153,9 +182,12 @@ export class SecureSession {
       deriveDirectionKey(shared, opts.sid, opts.deviceId, opts.clientId, "c2d"),
       deriveDirectionKey(shared, opts.sid, opts.deviceId, opts.clientId, "d2c")
     ]);
+    // Compress only for a peer that said it can read it, and only if we are able to.
+    const compress =
+      Boolean(opts.peerCaps?.includes(CAP_GZIP)) && canCompressEnvelopes();
     return opts.role === "client"
-      ? new SecureSession(opts.sid, opts.deviceId, opts.clientId, "c2d", "d2c", c2d, d2c)
-      : new SecureSession(opts.sid, opts.deviceId, opts.clientId, "d2c", "c2d", d2c, c2d);
+      ? new SecureSession(opts.sid, opts.deviceId, opts.clientId, "c2d", "d2c", c2d, d2c, compress)
+      : new SecureSession(opts.sid, opts.deviceId, opts.clientId, "d2c", "c2d", d2c, c2d, compress);
   }
 
   async seal(payload: unknown): Promise<EncryptedEnvelope> {
@@ -164,7 +196,8 @@ export class SecureSession {
       this.sendKey,
       payload,
       dataAad(this.deviceId, this.clientId, this.sendDir, this.sid, n),
-      2
+      2,
+      { compress: this.compressesOutbound }
     );
     return { ...env, k: "d", s: this.sid, n };
   }

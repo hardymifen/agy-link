@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -33,6 +34,69 @@ async function bundlePwaClient() {
     logLevel: "silent"
   });
   return import(pathToFileURL(outfile).href + `?t=${Date.now()}`);
+}
+
+const nativeFetch = globalThis.fetch;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Minimal browser environment for the PWA connection layer, pointed at `port`. */
+function installBrowserEnv(port) {
+  const store = new Map();
+  globalThis.window = globalThis;
+  globalThis.location = { protocol: "http:", host: `127.0.0.1:${port}`, search: "", hash: "" };
+  globalThis.__AGY_LINK_BASE__ = "";
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => void store.set(k, String(v)),
+    removeItem: (k) => void store.delete(k)
+  };
+  globalThis.fetch = (url, init) =>
+    nativeFetch(
+      typeof url === "string" && url.startsWith("/") ? `http://127.0.0.1:${port}${url}` : url,
+      init
+    );
+}
+
+/**
+ * A TCP proxy in front of the relay for the phone to connect through. `freeze()` stops all
+ * traffic on the connections that exist at that moment without closing them: what a phone is
+ * left with after a network switch or a long sleep. Connections made afterwards work normally.
+ */
+async function startFreezableProxy(targetPort) {
+  const pairs = [];
+  let bytesToPhone = 0;
+  const server = net.createServer((c) => {
+    const u = net.connect(targetPort, "127.0.0.1");
+    const pair = { c, u, frozen: false };
+    pairs.push(pair);
+    c.on("data", (d) => {
+      if (!pair.frozen) u.write(d);
+    });
+    u.on("data", (d) => {
+      if (pair.frozen) return;
+      bytesToPhone += d.length;
+      c.write(d);
+    });
+    c.on("error", () => u.destroy());
+    u.on("error", () => c.destroy());
+    c.on("close", () => u.destroy());
+    u.on("close", () => c.destroy());
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return {
+    port: server.address().port,
+    bytesToPhone: () => bytesToPhone,
+    freeze: () => {
+      for (const p of pairs) p.frozen = true;
+    },
+    close: async () => {
+      for (const p of pairs) {
+        p.c.destroy();
+        p.u.destroy();
+      }
+      await new Promise((r) => server.close(r));
+    }
+  };
 }
 
 function until(check, what, timeoutMs = 8000) {
@@ -66,19 +130,7 @@ test("phone pairs (QR and typed code), talks over a secure session and survives 
   await new Promise((r) => relay.server.listen(0, "127.0.0.1", r));
   const port = relay.server.address().port;
 
-  // Minimal browser environment for the PWA connection layer.
-  const store = new Map();
-  globalThis.window = globalThis;
-  globalThis.location = { protocol: "http:", host: `127.0.0.1:${port}`, search: "", hash: "" };
-  globalThis.__AGY_LINK_BASE__ = "";
-  globalThis.localStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => void store.set(k, String(v)),
-    removeItem: (k) => void store.delete(k)
-  };
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = (url, init) =>
-    realFetch(typeof url === "string" && url.startsWith("/") ? `http://127.0.0.1:${port}${url}` : url, init);
+  installBrowserEnv(port);
 
   const pwa = await bundlePwaClient();
   const homeDir = path.join(tmp, "home");
@@ -158,6 +210,92 @@ test("phone pairs (QR and typed code), talks over a secure session and survives 
     await daemon.stop();
     await relay.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(path.join(root, "apps/pwa/node_modules/.e2e-link-client.mjs"), { force: true });
+  }
+});
+
+test("compression is negotiated end to end, and a dead-but-open connection is replaced quickly", async () => {
+  const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "agy-e2e-"));
+  const { createRelayServer } = await import(
+    pathToFileURL(path.join(root, "apps/relay/dist/server.js")).href
+  );
+  const { DaemonRuntime } = await import(
+    pathToFileURL(path.join(root, "apps/daemon/dist/daemon-runtime.js")).href
+  );
+  const relay = createRelayServer({ port: 0, host: "127.0.0.1", pwaDistDir: path.join(tmp2, "no-dist") });
+  await new Promise((r) => relay.server.listen(0, "127.0.0.1", r));
+  const relayPort = relay.server.address().port;
+  const proxy = await startFreezableProxy(relayPort);
+  installBrowserEnv(proxy.port);
+
+  const pwa = await bundlePwaClient();
+  const homeDir = path.join(tmp2, "home");
+  process.env.AGY_LINK_RELAY_URL = `ws://127.0.0.1:${relayPort}/ws`;
+  process.env.AGY_LINK_HOME = homeDir;
+  const daemon = new DaemonRuntime(homeDir);
+  const profile = await pwa.loadOrCreateClientProfile();
+  const client = new pwa.AgyLinkClient(profile);
+  const received = [];
+  client.onEvent((deviceId, event, data) => received.push({ event, data }));
+
+  try {
+    const info = await daemon.start({ disableAcp: true });
+    await until(() => relay.hub.getOnlineDaemonCount() === 1, "daemon online at relay");
+    client.connect();
+    const qr = await daemon.requestPairingCode();
+    pwa.rememberPairLink(
+      `http://127.0.0.1:${proxy.port}/?pair=${qr.code}#ps=${qr.secret}&fp=${qr.keyFingerprint}`
+    );
+    client.setDevices([await client.pairWithCode(qr.code)]);
+    await client.call(info.deviceId, "device.ping");
+
+    // --- 1. Both ends announced gzip in the handshake, so both compress for each other ---
+    assert.equal(client.sessions.get(info.deviceId).session.compressesOutbound, true);
+    assert.equal(daemon.clientSessions.get(profile.clientId).current.compressesOutbound, true);
+    // A long request travels compressed phone -> computer and is understood there.
+    const pong = await client.call(info.deviceId, "device.ping", {
+      pad: "手机发往电脑的一条很长的请求。".repeat(400)
+    });
+    assert.ok(pong && typeof pong === "object");
+    // A long event travels compressed computer -> phone and arrives intact.
+    const text = "电脑发往手机的一条很长的事件内容。".repeat(1500);
+    const wireBefore = proxy.bytesToPhone();
+    await daemon.broadcastEvent("probe.big", { text });
+    const got = await until(() => received.find((e) => e.event === "probe.big"), "large event");
+    assert.equal(got.data.text, text);
+    const wireBytes = proxy.bytesToPhone() - wireBefore;
+    assert.ok(
+      wireBytes < Buffer.byteLength(text) / 4,
+      `expected the event to be compressed on the wire (${wireBytes} bytes for ${Buffer.byteLength(text)})`
+    );
+
+    // --- 2. The connection dies silently while a request is pending ---
+    // Recently heard from (within the limit passed here): it gets the benefit of the doubt, in
+    // case a large reply is still downloading, but only until the silence reaches the limit.
+    await sleep(6000); // past the "heard from the relay a moment ago" shortcut
+    proxy.freeze();
+    let t0 = Date.now();
+    let answered = client.call(info.deviceId, "device.ping", {}, 40_000).then(() => Date.now() - t0);
+    assert.equal(await client.ensureAliveAndResume(600, 10_000), true);
+    const afterGrace = await answered;
+    assert.ok(afterGrace > 2000, `should have waited for the silence limit, answered after ${afterGrace} ms`);
+    assert.ok(afterGrace < 15_000, `a dead link must not linger, answered after ${afterGrace} ms`);
+
+    // Already silent for longer than the limit (the usual case after the app was in the
+    // background): replaced at once.
+    await sleep(6000);
+    proxy.freeze();
+    t0 = Date.now();
+    answered = client.call(info.deviceId, "device.ping", {}, 40_000).then(() => Date.now() - t0);
+    assert.equal(await client.ensureAliveAndResume(600, 3000), true);
+    const immediate = await answered;
+    assert.ok(immediate < 5000, `expected an immediate reconnect, answered after ${immediate} ms`);
+  } finally {
+    client.destroy();
+    await daemon.stop();
+    await proxy.close();
+    await relay.close();
+    fs.rmSync(tmp2, { recursive: true, force: true });
     fs.rmSync(path.join(root, "apps/pwa/node_modules/.e2e-link-client.mjs"), { force: true });
   }
 });
