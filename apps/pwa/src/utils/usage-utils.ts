@@ -3,6 +3,10 @@ import type {
   ModelQuotaGroup,
   ModelUsageReport
 } from "@agy-link/protocol";
+import {
+  formatGptSlug,
+  pickCodexModelSlugFromGroupModels
+} from "./model-display";
 
 export function formatCompactTokens(n?: number | null): string {
   const val = typeof n === "number" && Number.isFinite(n) ? Math.max(0, n) : 0;
@@ -57,15 +61,27 @@ export function localizeGroupName(name: string): string {
   const lower = name.trim().toLowerCase();
   if (lower.includes("gemini")) return "Gemini 系列模型";
   if (lower.includes("claude") || lower.includes("gpt")) return "Claude 与 GPT 系列";
-  if (lower.includes("codex")) return "Codex 本机模型";
+  if (lower.includes("codex")) return "GPT 本机模型";
   return name;
+}
+
+export function localizeQuotaGroupTitle(group: ModelQuotaGroup): string {
+  if (group.source === "codex" || group.name.trim().toLowerCase().includes("codex")) {
+    const slug = pickCodexModelSlugFromGroupModels(group.models);
+    if (slug) return formatGptSlug(slug);
+    return "GPT 本机模型";
+  }
+  return localizeGroupName(group.name);
 }
 
 export function getShortGroupLabel(group: ModelQuotaGroup): string {
   const lower = group.name.toLowerCase();
   if (lower.includes("gemini")) return "Gemini";
   if (lower.includes("claude")) return "Claude";
-  if (lower.includes("codex") || group.source === "codex") return "Codex";
+  if (lower.includes("codex") || group.source === "codex") {
+    const slug = pickCodexModelSlugFromGroupModels(group.models);
+    return slug ? formatGptSlug(slug) : "GPT";
+  }
   return group.name;
 }
 

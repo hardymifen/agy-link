@@ -134,8 +134,12 @@ test("phone pairs (QR and typed code), talks over a secure session and survives 
 
   const pwa = await bundlePwaClient();
   const homeDir = path.join(tmp, "home");
+  const brainDir = path.join(tmp, "brain");
+  fs.mkdirSync(brainDir, { recursive: true });
+  const prevBrainDir = process.env.AGY_BRAIN_DIR;
   process.env.AGY_LINK_RELAY_URL = `ws://127.0.0.1:${port}/ws`;
   process.env.AGY_LINK_HOME = homeDir;
+  process.env.AGY_BRAIN_DIR = brainDir;
 
   let daemon = new DaemonRuntime(homeDir);
   const profile = await pwa.loadOrCreateClientProfile();
@@ -209,6 +213,8 @@ test("phone pairs (QR and typed code), talks over a secure session and survives 
     client.destroy();
     await daemon.stop();
     await relay.close();
+    if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrainDir;
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(path.join(root, "apps/pwa/node_modules/.e2e-link-client.mjs"), { force: true });
   }
@@ -230,8 +236,12 @@ test("compression is negotiated end to end, and a dead-but-open connection is re
 
   const pwa = await bundlePwaClient();
   const homeDir = path.join(tmp2, "home");
+  const brainDir = path.join(tmp2, "brain");
+  fs.mkdirSync(brainDir, { recursive: true });
+  const prevBrainDir = process.env.AGY_BRAIN_DIR;
   process.env.AGY_LINK_RELAY_URL = `ws://127.0.0.1:${relayPort}/ws`;
   process.env.AGY_LINK_HOME = homeDir;
+  process.env.AGY_BRAIN_DIR = brainDir;
   const daemon = new DaemonRuntime(homeDir);
   const profile = await pwa.loadOrCreateClientProfile();
   const client = new pwa.AgyLinkClient(profile);
@@ -295,6 +305,8 @@ test("compression is negotiated end to end, and a dead-but-open connection is re
     await daemon.stop();
     await proxy.close();
     await relay.close();
+    if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrainDir;
     fs.rmSync(tmp2, { recursive: true, force: true });
     fs.rmSync(path.join(root, "apps/pwa/node_modules/.e2e-link-client.mjs"), { force: true });
   }

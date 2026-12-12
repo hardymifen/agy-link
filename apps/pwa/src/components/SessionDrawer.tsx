@@ -25,6 +25,7 @@ import {
   Trash2,
   X
 } from "lucide-react";
+import { getShortGroupLabel } from "../utils/usage-utils";
 import {
   GlassMenu,
   IOSButton,
@@ -566,14 +567,7 @@ export function SessionDrawer({
           minFrac = Math.min(minFrac, Math.max(0, Math.min(1, b.remainingFraction)));
         }
       }
-      const lower = g.name.toLowerCase();
-      const short = lower.includes("gemini")
-        ? "Gemini"
-        : lower.includes("claude")
-          ? "Claude"
-          : g.source === "codex"
-            ? "Codex"
-            : g.name;
+      const short = getShortGroupLabel(g);
       const pct = Math.round(minFrac * 100);
       const dotColor =
         minFrac < 0.15

@@ -73,6 +73,10 @@ import {
   getFileBadge
 } from "../utils/diff-utils";
 import {
+  formatModelDisplayName,
+  pickCodexModelSlugFromGroupModels
+} from "../utils/model-display";
+import {
   findQuotaGroupForModel,
   formatCompactTokens,
   formatQuotaPercent,
@@ -1190,17 +1194,23 @@ export function ChatView({
     }
     return base;
   }, [sessionConfig?.availableModels, deviceModels]);
+  const codexFallbackSlug = useMemo(
+    () =>
+      pickCodexModelSlugFromGroupModels(
+        modelUsage?.quotaGroups.find((g) => g.source === "codex")?.models
+      ),
+    [modelUsage]
+  );
   const activeModelId = sessionConfig?.model ?? models[0]?.id ?? "gemini-4-neon";
   const isCodexActive = activeModelId === "codex" || activeModelId.startsWith("codex:");
-  const activeModelName =
-    models.find((m) => m.id === activeModelId)?.name ??
-    sessionConfig?.model ??
-    "Gemini 4 Neon";
-  const shortModel = isCodexActive
-    ? "Codex"
-    : activeModelName
-        .replace(/^Gemini\s+/i, "")
-        .replace(/^Claude\s+/i, "");
+  const activeModelOpt = models.find((m) => m.id === activeModelId);
+  const activeModelName = formatModelDisplayName(
+    activeModelOpt ?? { id: activeModelId, name: sessionConfig?.model ?? "Gemini 4 Neon" },
+    codexFallbackSlug
+  );
+  const shortModel = activeModelName
+    .replace(/^Gemini\s+/i, "")
+    .replace(/^Claude\s+/i, "");
   const policyLabel =
     sessionConfig?.execPolicy === "ask"
       ? "审批"
@@ -1245,7 +1255,7 @@ export function ChatView({
     [lastMsgAskCalls, localAnswers, sessionScope]
   );
   const showPendingAssistant = running && (!lastMsg || lastMsg.role === "user");
-  const subtitleModel = isCodexActive ? "Codex" : activeModelName;
+  const subtitleModel = activeModelName;
 
   function openMoreMenu() {
     const el = moreBtnRef.current;
@@ -2833,7 +2843,7 @@ export function ChatView({
                                     : "text-[var(--label)]"
                                 }`}
                               >
-                                {m.name}
+                                {formatModelDisplayName(m, codexFallbackSlug)}
                               </span>
                               {isCodexOpt && (
                                 <span className="px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[10.5px] leading-[15px] font-medium shrink-0">
@@ -3084,7 +3094,7 @@ export function ChatView({
                               ? "直接输入回答，或在上方卡片点选…"
                               : "回答中，新消息将进入等待队列"
                             : isCodexActive
-                              ? "向本机 Codex 下达指令"
+                              ? `向 ${subtitleModel} 下达指令`
                               : "给 Antigravity 下达指令"
                           : "电脑离线，等待重连..."
                         : "请先绑定电脑"
@@ -3321,7 +3331,9 @@ export function ChatView({
                   }}
                   title={
                     <span className="inline-flex items-center gap-1.5 max-w-full">
-                      <span className={`truncate ${active ? "font-semibold" : ""}`}>{m.name}</span>
+                      <span className={`truncate ${active ? "font-semibold" : ""}`}>
+                        {formatModelDisplayName(m, codexFallbackSlug)}
+                      </span>
                       {isCodexOpt && (
                         <span className="px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[11px] leading-[16px] font-medium shrink-0">
                           本机 CLI

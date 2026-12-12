@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ModelUsageReport } from "@agy-link/protocol";
 import { Clock, RefreshCw, Sparkles, WifiOff, AlertTriangle } from "lucide-react";
+import { formatModelDisplayName, formatGptSlug } from "../utils/model-display";
 import {
   formatCompactTokens,
   formatQuotaPercent,
@@ -9,7 +10,7 @@ import {
   formatResetCountdown,
   getQuotaTone,
   localizeBucketLabel,
-  localizeGroupName,
+  localizeQuotaGroupTitle,
   sortQuotaBuckets
 } from "../utils/usage-utils";
 import {
@@ -229,7 +230,7 @@ export function UsageModal({
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="ios-headline text-[var(--label)]">
-                          {localizeGroupName(group.name)}
+                          {localizeQuotaGroupTitle(group)}
                         </span>
                         {group.source === "codex" && (
                           <span className="px-2 h-5 inline-flex items-center rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[11px] font-semibold">
@@ -239,7 +240,13 @@ export function UsageModal({
                       </div>
                       {group.models.length > 0 && (
                         <div className="ios-footnote text-[var(--label-2)] mt-0.5 line-clamp-2">
-                          {group.models.join(" · ")}
+                          {Array.from(
+                            new Set(
+                              group.models
+                                .map((m) => formatModelDisplayName({ name: m }))
+                                .filter(Boolean)
+                            )
+                          ).join(" · ")}
                         </div>
                       )}
                     </div>
@@ -387,11 +394,17 @@ export function UsageModal({
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="ios-body text-[var(--label)] truncate">
-                            {stat.modelName}
+                            {formatModelDisplayName({
+                              id: stat.modelId,
+                              name:
+                                stat.source === "codex"
+                                  ? formatGptSlug(stat.modelName)
+                                  : stat.modelName
+                            })}
                           </span>
                           {stat.source === "codex" && (
                             <span className="px-1.5 h-[18px] inline-flex items-center rounded-full bg-[rgba(88,86,214,0.14)] text-[#5856D6] dark:text-[#7D7AFF] text-[10px] font-semibold shrink-0">
-                              Codex
+                              本机 CLI
                             </span>
                           )}
                         </div>
