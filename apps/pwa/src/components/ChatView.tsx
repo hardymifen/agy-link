@@ -70,6 +70,7 @@ import {
   formatToolSummary,
   getFileBadge
 } from "../utils/diff-utils";
+import { parseBtwPrompt } from "../utils/btw-utils";
 import {
   formatModelDisplayName,
   pickCodexModelSlugFromGroupModels
@@ -337,12 +338,6 @@ function splitInlineThoughts(
     .filter(Boolean)
     .join("\n\n");
   return { cleanContent, combinedThinking };
-}
-
-function parseBtwPrompt(raw: string): { isBtw: boolean; question: string } {
-  const m = raw.match(/^\s*\/btw(?=$|\s|[\u3000])([\s\S]*)$/i);
-  if (!m) return { isBtw: false, question: "" };
-  return { isBtw: true, question: (m[1] ?? "").trim() };
 }
 
 type MenuAnchor = { x: number; y: number; bottom?: number };
@@ -1166,7 +1161,7 @@ export function ChatView({
     if (!canSendNow || sendingRef.current) return;
     const btw = parseBtwPrompt(text);
     if (btw.isBtw && !btw.question && images.length === 0) {
-      onToast("请在 /btw 后输入问题，例如：/btw 这段逻辑有风险吗？");
+      onToast("请输入旁路问题内容，例如：/btw 这段逻辑有风险吗？");
       return;
     }
     // /btw bypasses waiting queue unconditionally so parallel side questions never wait behind main turn

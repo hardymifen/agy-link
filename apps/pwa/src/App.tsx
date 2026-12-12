@@ -3797,6 +3797,7 @@ export function App() {
       "side_question",
       parentSid ? "旁路分支提问 · 正在并行作答" : "旁路快问 · 正在并行作答"
     );
+    setOverviewDirtyPulse((v) => v + 1);
   }
 
   async function handleOpenSideQuestionInMain(sessionId: string, title: string) {
