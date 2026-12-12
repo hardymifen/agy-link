@@ -10,7 +10,6 @@ import {
   registerPinFailure,
   shouldRelock
 } from "../src/store/pin-lockout.ts";
-import { PULL_MAX, PULL_TRIGGER, PullTracker, damp } from "../src/utils/pull.ts";
 
 test("four wrong PINs are free, then every further one starts a longer wait", () => {
   let state = EMPTY_PIN_LOCKOUT;
@@ -62,43 +61,4 @@ test("the app locks again only after long enough in the background and only with
   assert.equal(shouldRelock(0, RELOCK_AFTER_MS - 1, true, RELOCK_AFTER_MS), false);
   assert.equal(shouldRelock(0, RELOCK_AFTER_MS, true, RELOCK_AFTER_MS), true);
   assert.equal(shouldRelock(0, RELOCK_AFTER_MS * 10, false, RELOCK_AFTER_MS), false);
-});
-
-test("pull to refresh fires only for a real downward pull that starts at the top", () => {
-  assert.equal(damp(-5), 0);
-  assert.equal(damp(100), 50);
-  assert.equal(damp(10_000), PULL_MAX);
-
-  const t = new PullTracker();
-  // Far enough down from the top: refresh.
-  t.start(100, 100, 0);
-  assert.deepEqual(t.move(101, 104, 0), { pull: 0, capture: false }, "inside the slop");
-  const far = t.move(102, 100 + 8 + PULL_TRIGGER * 2, 0);
-  assert.equal(far.capture, true);
-  assert.equal(far.pull, PULL_TRIGGER);
-  assert.equal(t.end(), true);
-
-  // Let go too early: nothing.
-  t.start(100, 100, 0);
-  t.move(100, 160, 0);
-  assert.equal(t.end(), false);
-
-  // Started while scrolled down: an ordinary scroll, however far the finger goes.
-  t.start(100, 100, 40);
-  assert.deepEqual(t.move(100, 400, 0), { pull: 0, capture: false });
-  assert.equal(t.end(), false);
-
-  // A sideways swipe (row actions) or an upward scroll is left alone.
-  t.start(100, 100, 0);
-  assert.equal(t.move(160, 110, 0).capture, false);
-  assert.equal(t.move(160, 400, 0).capture, false, "decided for this touch");
-  assert.equal(t.end(), false);
-  t.start(100, 100, 0);
-  assert.equal(t.move(100, 60, 0).capture, false);
-  assert.equal(t.end(), false);
-
-  // A cancelled touch never refreshes.
-  t.start(100, 100, 0);
-  t.move(100, 400, 0);
-  assert.equal(t.end(true), false);
 });

@@ -84,7 +84,6 @@ import {
 } from "../utils/usage-utils";
 import { MarkdownView } from "./MarkdownView";
 import { StreamingMarkdownView } from "./StreamingMarkdownView";
-import { PullIndicator, usePullToRefresh } from "./PullToRefresh";
 import {
   GlassMenu,
   IOSButton,
@@ -225,8 +224,6 @@ interface ChatViewProps {
   /** The computer removed this phone's pairing. */
   linkRevoked?: boolean;
   onRetryLink?: () => void;
-  /** Pull down at the top of the conversation to reconnect and reload. */
-  onRefresh?: () => Promise<void> | void;
   skills: SlashCommandItem[];
   onSwitchDevice: (deviceId: string) => void;
   onOpenDrawer: () => void;
@@ -391,7 +388,6 @@ export function ChatView({
   onOpenPermissionSession,
   linkRevoked = false,
   onRetryLink,
-  onRefresh,
   skills,
   onSwitchDevice,
   onOpenDrawer,
@@ -468,13 +464,6 @@ export function ChatView({
   }, [zoomImg]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  // At the top of a conversation a pull means "load older turns" while there are any; only
-  // once the whole history is on screen does it mean "refresh".
-  const chatPull = usePullToRefresh(
-    scrollRef,
-    onRefresh,
-    !hasMoreHistory && !loadingHistory && !loadingSession
-  );
   const isNearBottomRef = useRef(true);
   const prevFirstMsgIdRef = useRef<string | undefined>(undefined);
   const prevLastMsgIdRef = useRef<string | undefined>(undefined);
@@ -1780,8 +1769,6 @@ export function ChatView({
       )}
 
       {/* Message stream */}
-      <div className="relative flex-1 min-h-0 flex flex-col">
-      <PullIndicator {...chatPull} />
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -2320,7 +2307,6 @@ export function ChatView({
             </div>
           )}
         </div>
-      </div>
       </div>
 
       {/* Scroll to bottom */}

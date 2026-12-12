@@ -42,7 +42,6 @@ import {
   type SwipeAction
 } from "./ios";
 import { acquireTopOverlay } from "../utils/top-surface";
-import { PullIndicator, usePullToRefresh } from "./PullToRefresh";
 
 const DEFAULT_VISIBLE_SESSIONS = 3;
 const ARCHIVE_COLOR = "color-mix(in srgb, var(--ios-blue) 32%, var(--ios-gray))";
@@ -85,8 +84,6 @@ interface SessionDrawerProps {
   relayConnected?: boolean;
   /** Conversations with an approval request that is waiting for an answer. */
   pendingApprovalSessionIds?: ReadonlySet<string>;
-  /** Pull down at the top of the list to reconnect and reload. */
-  onRefresh?: () => Promise<void> | void;
 }
 
 type FilterTab = "all" | "unread" | "starred" | "archived";
@@ -390,8 +387,7 @@ export function SessionDrawer({
   deviceName = null,
   deviceOnline,
   relayConnected,
-  pendingApprovalSessionIds,
-  onRefresh
+  pendingApprovalSessionIds
 }: SessionDrawerProps) {
   const effectiveReadingId =
     readingSessionId !== undefined ? readingSessionId : activeSessionId;
@@ -417,7 +413,6 @@ export function SessionDrawer({
   const [collapsed, setCollapsed] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const pullState = usePullToRefresh(scrollRef, onRefresh);
 
   const isSidebar = mode === "sidebar";
   const isOverlay = mode === "drawer";
@@ -1193,7 +1188,6 @@ export function SessionDrawer({
       )}
     >
       {navBar}
-      <PullIndicator {...pullState} top={topPad} />
 
       <div
         ref={scrollRef}

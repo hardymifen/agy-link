@@ -3135,25 +3135,6 @@ export function App() {
     }
   }
 
-  /** Pull to refresh: make sure the link works, then reload the list and the open conversation. */
-  async function handleRefreshAll() {
-    if (!client) return;
-    const alive = await client.ensureAliveAndResume(1500);
-    const devId = activeDeviceIdRef.current;
-    if (!alive) {
-      showToast("还没有连上中继服务器，稍后再试");
-      return;
-    }
-    if (!devId) return;
-    if (!activeOnlineRef.current) {
-      showToast(client.isRevoked(devId) ? "电脑已取消这台手机的配对" : "电脑端不在线，暂时无法刷新");
-      return;
-    }
-    hotReloadActiveSession(devId, { force: true, alsoRefreshList: false });
-    setOverviewDirtyPulse((v) => v + 1);
-    await refreshDeviceData(devId, { resyncActiveSession: false });
-  }
-
   async function handleRespondPermission(
     requestId: string,
     optionId: string | null
@@ -4486,7 +4467,6 @@ export function App() {
           deviceOnline={activeOnline}
           relayConnected={relayConnected}
           pendingApprovalSessionIds={pendingApprovalSessionIds}
-          onRefresh={handleRefreshAll}
           onOpenDevices={() => setDevicesOpen(true)}
           onQuickNewSession={() =>
             handleStartNewDraft(
@@ -4538,7 +4518,6 @@ export function App() {
             deviceOnline={activeOnline}
             relayConnected={relayConnected}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
-            onRefresh={handleRefreshAll}
             onOpenDevices={() => setDevicesOpen(true)}
             onQuickNewSession={() =>
               handleStartNewDraft(
@@ -4674,7 +4653,6 @@ export function App() {
             onOpenPermissionSession={handleOpenApprovalSession}
             linkRevoked={activeRevoked}
             onRetryLink={handleRetryLink}
-            onRefresh={handleRefreshAll}
             skills={skills}
             onSwitchDevice={handleSwitchDevice}
             onOpenDrawer={() => goBackToList()}
