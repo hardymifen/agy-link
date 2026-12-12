@@ -93,14 +93,14 @@ interface DeviceSessionState {
   waiters: Array<(s: SecureSession | null) => void>;
 }
 
-const HANDSHAKE_TIMEOUT_MS = 8000;
-const HELLO_CHALLENGE_WAIT_MS = 1200;
+const HANDSHAKE_TIMEOUT_MS = 15_000;
+const HELLO_CHALLENGE_WAIT_MS = 4500;
 const PAIR_CONFIRM_WAIT_MS = 150_000;
 
 const RECONNECT_DELAYS_MS = [250, 600, 1400, 2800];
 const OFFLINE_GRACE_MS = 3000;
 const DEVICE_OFFLINE_GRACE_MS = 2500;
-const RPC_RECONNECT_WAIT_MS = 3500;
+const RPC_RECONNECT_WAIT_MS = 10_000;
 
 export class AgyLinkClient {
   private ws: WebSocket | null = null;
@@ -482,8 +482,9 @@ export class AgyLinkClient {
     this.connect();
   }
 
-  async ensureAliveAndResume(probeTimeoutMs = 650): Promise<boolean> {
+  async ensureAliveAndResume(probeTimeoutMs = 2500): Promise<boolean> {
     if (this.destroyed) return false;
+    const openWaitMs = Math.max(probeTimeoutMs, 6000);
     const ws = this.ws;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
       if (this.reconnectTimer) {
@@ -491,15 +492,15 @@ export class AgyLinkClient {
         this.reconnectTimer = null;
       }
       this.connect();
-      return this.waitForOpen(Math.max(probeTimeoutMs, 1500));
+      return this.waitForOpen(openWaitMs);
     }
     if (ws.readyState === WebSocket.CONNECTING) {
-      return this.waitForOpen(Math.max(probeTimeoutMs, 1500));
+      return this.waitForOpen(openWaitMs);
     }
     if (
       ws.readyState === WebSocket.OPEN &&
       this.lastInboundAt > 0 &&
-      Date.now() - this.lastInboundAt < 3000
+      Date.now() - this.lastInboundAt < 5000
     ) {
       return true;
     }
@@ -508,7 +509,7 @@ export class AgyLinkClient {
       ws.send(JSON.stringify({ kind: "control", type: "ping", ts: Date.now() }));
     } catch {
       this.forceReconnect();
-      return this.waitForOpen(Math.max(probeTimeoutMs, 1500));
+      return this.waitForOpen(openWaitMs);
     }
 
     const alive = await new Promise<boolean>((resolve) => {
@@ -526,8 +527,11 @@ export class AgyLinkClient {
     });
 
     if (!alive) {
+      if (this.pendingRpc.size > 0 && ws.readyState === WebSocket.OPEN) {
+        return true;
+      }
       this.forceReconnect();
-      return this.waitForOpen(Math.max(probeTimeoutMs, 1500));
+      return this.waitForOpen(openWaitMs);
     }
     return true;
   }
@@ -589,10 +593,13 @@ export class AgyLinkClient {
     }
     this.pingTimeoutTimer = window.setTimeout(() => {
       this.pingTimeoutTimer = null;
+      if (this.lastInboundAt > 0 && Date.now() - this.lastInboundAt < 15_000) {
+        return;
+      }
       if (this.ws === ws && !this.destroyed) {
         this.forceReconnect();
       }
-    }, 6000);
+    }, 18_000);
   }
 
   private resolvePongWaiters(alive: boolean): void {
@@ -934,7 +941,7 @@ export class AgyLinkClient {
     deviceId: string,
     method: string,
     params: Record<string, unknown> = {},
-    timeoutMs = 25_000
+    timeoutMs = 45_000
   ): Promise<T> {
     const device = this.findDevice(deviceId);
     if (!device) throw new Error("未找到已配对设备");

@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import WebSocket from "ws";
 import {
   generateIdentityKeyPair,
@@ -419,5 +421,62 @@ test("sockets that never say hello are closed", async () => {
     assert.equal(code, 4001);
   } finally {
     await handle.close();
+  }
+});
+
+test("relay gzips compressible static assets and HTML when Accept-Encoding includes gzip", async () => {
+  const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), "agy-relay-gzip-"));
+  const assetDir = path.join(tmpDist, "assets");
+  fs.mkdirSync(assetDir, { recursive: true });
+  const jsBody = `export const msg = ${JSON.stringify("Antigravity gzip check ".repeat(180))};\n`;
+  fs.writeFileSync(path.join(assetDir, "index-abc123.js"), jsBody, "utf8");
+  fs.writeFileSync(
+    path.join(tmpDist, "index.html"),
+    `<!doctype html><html><head><title>Test</title><!-- ${"pad ".repeat(300)} --></head><body><script type="module" src="./assets/index-abc123.js"></script></body></html>`,
+    "utf8"
+  );
+
+  const { handle, port } = await startRelay({ basePath: "/agy", pwaDistDir: tmpDist });
+  const rawGet = (urlPath: string, headers: Record<string, string>) =>
+    new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+      const req = http.get({ host: "127.0.0.1", port, path: urlPath, headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () =>
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) })
+        );
+      });
+      req.on("error", reject);
+    });
+
+  try {
+    const gzAsset = await rawGet("/agy/assets/index-abc123.js", { "Accept-Encoding": "gzip, br" });
+    assert.equal(gzAsset.status, 200);
+    assert.equal(gzAsset.headers["content-encoding"], "gzip");
+    assert.match(String(gzAsset.headers.vary), /Accept-Encoding/i);
+    assert.ok(gzAsset.body.length < Buffer.byteLength(jsBody) * 0.5);
+    assert.equal(zlib.gunzipSync(gzAsset.body).toString("utf8"), jsBody);
+
+    // Repeat fetch hits immutable asset cache cleanly
+    const gzAssetCached = await rawGet("/agy/assets/index-abc123.js", { "Accept-Encoding": "gzip" });
+    assert.equal(gzAssetCached.status, 200);
+    assert.equal(gzAssetCached.headers["content-encoding"], "gzip");
+    assert.deepEqual(gzAssetCached.body, gzAsset.body);
+
+    // Identity request without gzip still serves plain JS with Vary header
+    const plainAsset = await rawGet("/agy/assets/index-abc123.js", {});
+    assert.equal(plainAsset.status, 200);
+    assert.equal(plainAsset.headers["content-encoding"], undefined);
+    assert.match(String(plainAsset.headers.vary), /Accept-Encoding/i);
+    assert.equal(plainAsset.body.toString("utf8"), jsBody);
+
+    // HTML shell also compresses cleanly
+    const gzHtml = await rawGet("/agy/", { "Accept-Encoding": "gzip" });
+    assert.equal(gzHtml.status, 200);
+    assert.equal(gzHtml.headers["content-encoding"], "gzip");
+    assert.ok(zlib.gunzipSync(gzHtml.body).toString("utf8").includes("window.__AGY_LINK_BASE__=\"/agy\""));
+  } finally {
+    await handle.close();
+    fs.rmSync(tmpDist, { recursive: true, force: true });
   }
 });

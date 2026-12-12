@@ -590,39 +590,7 @@ export function App() {
     ? Boolean(presence[activeDevice.deviceId]?.online)
     : false;
 
-  // Fetch the next page of older turns shortly after a conversation settles, so that reaching
-  // the top of the list shows it at once instead of waiting for a round trip.
-  const prefetchDeviceId = activeDevice?.deviceId;
-  useEffect(() => {
-    if (!client || !prefetchDeviceId || !activeOnline) return;
-    const sid = historyState.sessionId;
-    const before = historyState.oldestLineIdx;
-    if (
-      !sid ||
-      sid !== activeSessionId ||
-      !historyState.hasMore ||
-      historyState.loading ||
-      before <= 0
-    ) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      if (activeSessionRef.current === sid && document.visibilityState === "visible") {
-        void fetchHistoryPage(prefetchDeviceId, sid, before).catch(() => undefined);
-      }
-    }, 900);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    client,
-    prefetchDeviceId,
-    activeOnline,
-    activeSessionId,
-    historyState.sessionId,
-    historyState.hasMore,
-    historyState.loading,
-    historyState.oldestLineIdx
-  ]);
+  // Older history pages are fetched on demand via "加载更早历史" (do not auto-prefetch on slow links).
 
   // Resolve push-notification / ?device=&session= deep links once device & sessions ready
   useEffect(() => {

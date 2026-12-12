@@ -2065,20 +2065,28 @@ export class DaemonRuntime {
             };
           }
 
+          const updatedAtMs = Date.parse(item.updatedAt);
+          const shouldProbeActive =
+            Boolean(item.running) ||
+            (Number.isFinite(updatedAtMs) && nowMs - updatedAtMs <= 2 * 60 * 60 * 1000);
           const activeSubagentCount = Math.max(
             activeSubagentsByParent.get(item.sessionId) ?? 0,
-            this.brainWatcher.getActiveSubagentCount(
-              item.sessionId,
-              Boolean(item.running)
-            )
+            shouldProbeActive
+              ? this.brainWatcher.getActiveSubagentCount(
+                  item.sessionId,
+                  Boolean(item.running)
+                )
+              : 0
           );
           if (activeSubagentCount > 0) {
             item.activeSubagentCount = activeSubagentCount;
           }
-          const activeTaskCount = this.brainWatcher.getActiveTaskCount(
-            item.sessionId,
-            Boolean(item.running)
-          );
+          const activeTaskCount = shouldProbeActive
+            ? this.brainWatcher.getActiveTaskCount(
+                item.sessionId,
+                Boolean(item.running)
+              )
+            : 0;
           if (activeTaskCount > 0) {
             item.activeTaskCount = activeTaskCount;
           }
@@ -2259,7 +2267,7 @@ export class DaemonRuntime {
         }
 
         const buildCursorTranscriptAndWatch = (effRunning: boolean) => {
-          const ownSnap = this.brainWatcher.readTranscript(sessionId, 35);
+          const ownSnap = this.brainWatcher.readTranscript(sessionId, 15);
           const mergedOwn = mergeChronologicalTranscripts(
             ownSnap.items,
             this.codexTranscripts.readItems(sessionId)

@@ -300,6 +300,79 @@ export async function computeSafetyCode(
   return `${hex.slice(0, 5)}-${hex.slice(5, 10)}-${hex.slice(10, 15)}`;
 }
 
+const GZIP_MIN_BYTES = 1024;
+const MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+
+function isGzipBytes(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+function concatChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+async function maybeGzipBytes(raw: Uint8Array): Promise<Uint8Array> {
+  if (raw.byteLength < GZIP_MIN_BYTES || typeof CompressionStream !== "function") {
+    return raw;
+  }
+  try {
+    const stream = new Blob([toArrayBuffer(raw)]).stream().pipeThrough(
+      new CompressionStream("gzip") as unknown as ReadableWritablePair<Uint8Array, Uint8Array>
+    );
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        total += chunk.byteLength;
+        if (total >= raw.byteLength) {
+          await reader.cancel().catch(() => undefined);
+          return raw;
+        }
+        chunks.push(chunk);
+      }
+    }
+    return concatChunks(chunks, total);
+  } catch {
+    return raw;
+  }
+}
+
+async function gunzipBytes(compressed: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("DecompressionStream is unavailable in this runtime");
+  }
+  const stream = new Blob([toArrayBuffer(compressed)]).stream().pipeThrough(
+    new DecompressionStream("gzip") as unknown as ReadableWritablePair<Uint8Array, Uint8Array>
+  );
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value) {
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += chunk.byteLength;
+      if (total > MAX_DECOMPRESSED_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("Decompressed payload exceeds limit");
+      }
+      chunks.push(chunk);
+    }
+  }
+  return concatChunks(chunks, total);
+}
+
 export async function encryptEnvelope(
   aesKey: CryptoKey,
   payload: unknown,
@@ -309,7 +382,8 @@ export async function encryptEnvelope(
   const subtle = getSubtle();
   const iv = new Uint8Array(12);
   globalThis.crypto.getRandomValues(iv);
-  const plaintext = textEncoder.encode(JSON.stringify(payload));
+  const rawPlaintext = textEncoder.encode(JSON.stringify(payload));
+  const plaintext = await maybeGzipBytes(rawPlaintext);
   const aadBytes = textEncoder.encode(aad);
   const cipherBuffer = await subtle.encrypt(
     {
@@ -358,6 +432,8 @@ export async function decryptEnvelope<T = unknown>(
     aesKey,
     toArrayBuffer(ct)
   );
-  const jsonText = textDecoder.decode(new Uint8Array(plainBuffer));
+  const rawBytes = new Uint8Array(plainBuffer);
+  const plainBytes = isGzipBytes(rawBytes) ? await gunzipBytes(rawBytes) : rawBytes;
+  const jsonText = textDecoder.decode(plainBytes);
   return JSON.parse(jsonText) as T;
 }

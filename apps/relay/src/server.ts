@@ -1,11 +1,29 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
+import { promisify } from "node:util";
 import { WebSocketServer } from "ws";
 import { loadRelayConfig, type RelayConfig } from "./config.js";
 import { PairingRegistry } from "./pairing.js";
 import { RelayHub } from "./hub.js";
 import { RateLimiter } from "./rate-limit.js";
+
+const gzipAsync = promisify(zlib.gzip);
+const GZIP_HTTP_MIN_BYTES = 1024;
+const COMPRESSIBLE_EXTS = new Set([
+  ".html",
+  ".js",
+  ".mjs",
+  ".css",
+  ".json",
+  ".svg",
+  ".webmanifest"
+]);
+
+function acceptsGzip(req: http.IncomingMessage): boolean {
+  return /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
+}
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -121,6 +139,7 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
 
   const base = config.basePath; // "" or "/agy"
   const distRoot = path.resolve(config.pwaDistDir);
+  const gzipAssetCache = new Map<string, { mtimeMs: number; size: number; gz: Buffer }>();
 
   const server = http.createServer((req, res) => {
     // Nothing a client sends may take the process down.
@@ -234,13 +253,22 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
       } else {
         html = baseScript + html;
       }
-      res.writeHead(200, {
+      const rawBuf = Buffer.from(html, "utf8");
+      const canGzip = acceptsGzip(req) && rawBuf.length >= GZIP_HTTP_MIN_BYTES;
+      const body = canGzip ? await gzipAsync(rawBuf, { level: 6 }) : rawBuf;
+      const headers: Record<string, string> = {
         "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": String(body.length),
         "Cache-Control": "no-store, no-cache, must-revalidate",
         Pragma: "no-cache",
+        Vary: "Accept-Encoding",
         ...SECURITY_HEADERS
-      });
-      res.end(req.method === "HEAD" ? undefined : html);
+      };
+      if (canGzip) {
+        headers["Content-Encoding"] = "gzip";
+      }
+      res.writeHead(200, headers);
+      res.end(req.method === "HEAD" ? undefined : body);
     };
 
     const fileStat = insideDist ? await statFile(candidate) : null;
@@ -253,17 +281,68 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
       const mime = MIME_TYPES[ext] ?? "application/octet-stream";
       const isNoStoreShell =
         cleanPath === "/sw.js" || cleanPath === "/version.json";
+      const isImmutableAsset = cleanPath.startsWith("/assets/");
       const cache = isNoStoreShell
         ? "no-store, no-cache, must-revalidate"
-        : cleanPath.startsWith("/assets/")
+        : isImmutableAsset
           ? "public, max-age=31536000, immutable"
           : "no-cache";
+      const compressible = COMPRESSIBLE_EXTS.has(ext);
+      const shouldGzip =
+        compressible && fileStat.size >= GZIP_HTTP_MIN_BYTES && acceptsGzip(req);
+
+      if (shouldGzip) {
+        let gz: Buffer | undefined;
+        if (isImmutableAsset) {
+          const cached = gzipAssetCache.get(candidate);
+          if (
+            cached &&
+            cached.mtimeMs === fileStat.mtimeMs &&
+            cached.size === fileStat.size
+          ) {
+            gz = cached.gz;
+          }
+        }
+        if (!gz) {
+          const rawBuf = await fs.promises.readFile(candidate);
+          gz = await gzipAsync(rawBuf, { level: 6 });
+          if (isImmutableAsset) {
+            if (gzipAssetCache.size >= 64) {
+              const oldestKey = gzipAssetCache.keys().next().value;
+              if (oldestKey !== undefined) gzipAssetCache.delete(oldestKey);
+            }
+            gzipAssetCache.set(candidate, {
+              mtimeMs: fileStat.mtimeMs,
+              size: fileStat.size,
+              gz
+            });
+          }
+        }
+        const headers: Record<string, string> = {
+          "Content-Type": mime,
+          "Content-Encoding": "gzip",
+          "Content-Length": String(gz.length),
+          "Cache-Control": cache,
+          Vary: "Accept-Encoding",
+          "X-Content-Type-Options": "nosniff"
+        };
+        if (isNoStoreShell) {
+          headers.Pragma = "no-cache";
+        }
+        res.writeHead(200, headers);
+        res.end(req.method === "HEAD" ? undefined : gz);
+        return;
+      }
+
       const headers: Record<string, string> = {
         "Content-Type": mime,
         "Content-Length": String(fileStat.size),
         "Cache-Control": cache,
         "X-Content-Type-Options": "nosniff"
       };
+      if (compressible) {
+        headers.Vary = "Accept-Encoding";
+      }
       if (isNoStoreShell) {
         headers.Pragma = "no-cache";
       }

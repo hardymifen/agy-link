@@ -340,7 +340,8 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".gif": "image/gif"
 };
 const MAX_SINGLE_IMAGE_BYTES = 4 * 1024 * 1024;
-const MAX_TRANSCRIPT_IMAGE_BYTES = 2.5 * 1024 * 1024;
+const MAX_TRANSCRIPT_IMAGE_BYTES = 600 * 1024;
+const MAX_LATEST_SINGLE_IMAGE_BYTES = 1.2 * 1024 * 1024;
 const MAX_IMAGES_PER_MESSAGE = 6;
 const MAX_IMAGE_CACHE_ENTRIES = 48;
 
@@ -923,7 +924,10 @@ function enforceTranscriptImageBudget(items: TranscriptItem[]): void {
     const droppedNames: string[] = [];
     for (const img of item.images) {
       const approxBytes = Math.ceil((img.dataBase64.length * 3) / 4);
-      if (usedBytes + approxBytes <= MAX_TRANSCRIPT_IMAGE_BYTES) {
+      if (
+        usedBytes + approxBytes <= MAX_TRANSCRIPT_IMAGE_BYTES ||
+        (usedBytes === 0 && approxBytes <= MAX_LATEST_SINGLE_IMAGE_BYTES)
+      ) {
         usedBytes += approxBytes;
         kept.push(img);
       } else {
@@ -1208,12 +1212,12 @@ export function aggregateTranscriptLines(
     }
     if (assistantIndices.length > recentFullTurns) {
       const cutoff = assistantIndices[assistantIndices.length - recentFullTurns];
-      const diffKeepIdx = assistantIndices[Math.max(0, assistantIndices.length - 3)];
+      const diffKeepIdx = assistantIndices[Math.max(0, assistantIndices.length - 2)];
       for (const idx of assistantIndices) {
         if (idx >= cutoff) break;
         const item = result[idx];
-        if (item.thinking && item.thinking.length > 1000) {
-          item.thinking = item.thinking.slice(0, 1000) + "\n... [earlier thoughts omitted]";
+        if (item.thinking && item.thinking.length > 600) {
+          item.thinking = item.thinking.slice(0, 600) + "\n... [earlier thoughts omitted]";
         }
         if (item.toolCalls && item.toolCalls.length > 0) {
           item.toolCalls = item.toolCalls.map((tc) => ({
@@ -1223,21 +1227,8 @@ export function aggregateTranscriptLines(
           }));
         }
         if (item.steps && item.steps.length > 0) {
-          item.steps = item.steps.map((st) =>
-            st.kind === "thought"
-              ? {
-                  ...st,
-                  text:
-                    st.text && st.text.length > 480
-                      ? st.text.slice(0, 480) + "\n... [omitted]"
-                      : st.text
-                }
-              : {
-                  ...st,
-                  input: slimToolInput(st.toolName, st.input, 100),
-                  output: undefined
-                }
-          );
+          // Older turns fall back cleanly to compacted `thinking` + `toolCalls` in TurnProcess.
+          item.steps = undefined;
         }
         if (item.fileChanges && item.fileChanges.length > 0) {
           const keepDiffs = idx >= diffKeepIdx;
@@ -1246,11 +1237,11 @@ export function aggregateTranscriptLines(
             hunks: keepDiffs
               ? fc.hunks.slice(0, 2).map((h) => ({
                   ...h,
-                  lines: h.lines.length > 16 ? h.lines.slice(0, 16) : h.lines
+                  lines: h.lines.length > 12 ? h.lines.slice(0, 12) : h.lines
                 }))
               : fc.hunks.slice(0, 1).map((h) => ({
                   ...h,
-                  lines: h.lines.length > 8 ? h.lines.slice(0, 8) : h.lines
+                  lines: h.lines.length > 6 ? h.lines.slice(0, 6) : h.lines
                 }))
           }));
         }
@@ -2288,7 +2279,7 @@ export class BrainWatcher {
 
   readTranscript(
     convId: string,
-    maxTurns = 35
+    maxTurns = 15
   ): {
     items: TranscriptItem[];
     byteOffset: number;
@@ -2316,7 +2307,7 @@ export class BrainWatcher {
     }
     try {
       const scanned = readScannedTranscript(tPath);
-      const effectiveTurns = maxTurns === 250 ? 35 : maxTurns;
+      const effectiveTurns = maxTurns === 250 ? 15 : maxTurns;
       const { startIdx, totalTurns } = findTurnWindowStartIdx(
         scanned.lines,
         scanned.lines.length,
@@ -2664,7 +2655,7 @@ export class BrainWatcher {
             oldestLineIdx: 0,
             hasMoreHistory: false
           }
-        : this.readTranscript(convId, 35);
+        : this.readTranscript(convId, 15);
 
       if (
         options.skipInitial &&
@@ -2709,7 +2700,7 @@ export class BrainWatcher {
             oldestLineIdx: 0,
             hasMoreHistory: false
           }
-        : this.readTranscript(convId, 35);
+        : this.readTranscript(convId, 15);
 
     let initialIno = 0;
     let initialHeadHash = "";
@@ -2980,7 +2971,7 @@ export class BrainWatcher {
           if (generationMismatch) {
             const fileBuf = fs.readFileSync(fd);
             const fresh = scanCompleteTranscriptBuffer(fileBuf);
-            const win = findTurnWindowStartIdx(fresh.lines, fresh.lines.length, 35);
+            const win = findTurnWindowStartIdx(fresh.lines, fresh.lines.length, 15);
             const slice = fresh.lines.slice(win.startIdx);
             const resetItems = aggregateTranscriptLines(
               slice.map((l) => l.text),

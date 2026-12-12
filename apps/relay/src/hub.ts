@@ -62,7 +62,7 @@ export interface HubLimits {
 }
 
 export const DEFAULT_HUB_LIMITS: HubLimits = {
-  helloTimeoutMs: 10_000,
+  helloTimeoutMs: 20_000,
   maxMessagesPer10s: 1500,
   pairClaimsPerMinute: 10,
   maxBufferedBytes: 48 * 1024 * 1024
