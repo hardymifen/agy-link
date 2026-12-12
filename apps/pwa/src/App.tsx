@@ -24,7 +24,13 @@ import type {
   TranscriptItem,
   TurnFileChange
 } from "@agy-link/protocol";
-import { Lock } from "lucide-react";
+import { Lock, ScanFace } from "lucide-react";
+import { IOSButton } from "./components/ios";
+import {
+  formatBiometricError,
+  getSavedBiometricLock,
+  verifyBiometricUnlock
+} from "./store/webauthn-lock";
 import {
   clearDeviceKeyCache,
   getActiveDeviceId,
@@ -275,7 +281,10 @@ export function App() {
     mimeType: string;
   } | null>(null);
 
-  const [locked, setLocked] = useState(() => Boolean(getSavedPinHash()));
+  const [locked, setLocked] = useState(() => Boolean(getSavedBiometricLock() || getSavedPinHash()));
+  const [unlockingBiometric, setUnlockingBiometric] = useState(false);
+  const [biometricError, setBiometricError] = useState<string | null>(null);
+  const [showPinFallback, setShowPinFallback] = useState(() => !getSavedBiometricLock());
   const [pinAttempt, setPinAttempt] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
 
@@ -4013,7 +4022,72 @@ export function App() {
     })();
   }
 
+  async function triggerBiometricUnlock() {
+    if (unlockingBiometric) return;
+    setUnlockingBiometric(true);
+    setBiometricError(null);
+    try {
+      const ok = await verifyBiometricUnlock();
+      if (ok) {
+        setLocked(false);
+        setBiometricError(null);
+      } else {
+        setBiometricError("面容 ID 验证未通过，请重试");
+      }
+    } catch (err) {
+      setBiometricError(formatBiometricError(err));
+    } finally {
+      setUnlockingBiometric(false);
+    }
+  }
+
   if (locked) {
+    const hasBio = Boolean(getSavedBiometricLock());
+    const hasPin = Boolean(getSavedPinHash());
+    if (hasBio && !showPinFallback) {
+      return (
+        <div
+          className="fixed inset-0 flex flex-col items-center justify-center bg-[var(--bg-system)] text-[var(--label)] px-6 select-none"
+          style={{
+            paddingTop: "env(safe-area-inset-top, 0px)",
+            paddingBottom: "max(env(safe-area-inset-bottom, 0px), 24px)"
+          }}
+        >
+          <div className="w-full max-w-[320px] flex flex-col items-center text-center gap-4">
+            <div className="w-16 h-16 rounded-2xl bg-[var(--fill-3)] flex items-center justify-center">
+              <ScanFace className="w-8 h-8 text-[var(--ios-blue)]" strokeWidth={1.8} />
+            </div>
+            <div className="space-y-1">
+              <h2 className="ios-title3">需要面容 ID 解锁</h2>
+              <p className="ios-footnote text-[var(--label-2)]">
+                AGY Link 已开启生物识别保护
+              </p>
+            </div>
+            <IOSButton
+              variant="filled"
+              size="lg"
+              className="w-full mt-2"
+              disabled={unlockingBiometric}
+              onClick={() => void triggerBiometricUnlock()}
+            >
+              {unlockingBiometric ? "正在核验面容 ID…" : "使用面容 ID 解锁"}
+            </IOSButton>
+            <p className="ios-footnote min-h-[20px] text-[var(--ios-red)]">
+              {biometricError ?? ""}
+            </p>
+            {hasPin && (
+              <button
+                type="button"
+                onClick={() => setShowPinFallback(true)}
+                className="ios-footnote text-[var(--ios-blue)] active:opacity-60"
+              >
+                改用锁屏 PIN 解锁
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
     const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
     const letters: Record<string, string> = {
       "2": "ABC",

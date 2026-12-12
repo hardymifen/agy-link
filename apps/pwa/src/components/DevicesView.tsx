@@ -11,6 +11,7 @@ import {
   Moon,
   Plus,
   RefreshCw,
+  ScanFace,
   ShieldCheck,
   Smartphone,
   Trash2
@@ -22,6 +23,13 @@ import {
   type PairedDevice,
   type ThemeMode
 } from "../store/crypto-store";
+import {
+  clearBiometricLock,
+  enrollBiometricLock,
+  formatBiometricError,
+  getSavedBiometricLock,
+  isWebAuthnSupported
+} from "../store/webauthn-lock";
 import type { AgyLinkClient, DevicePresence } from "../store/link-client";
 import {
   formatCompactTokens,
@@ -164,6 +172,8 @@ export function DevicesView({
   const [notifier, setNotifier] = useState<NotifierConfig | null>(null);
   const [savingNotifier, setSavingNotifier] = useState(false);
   const [testingNotifier, setTestingNotifier] = useState(false);
+  const [biometricEnabled, setBiometricEnabled] = useState(Boolean(getSavedBiometricLock()));
+  const [enrollingBiometric, setEnrollingBiometric] = useState(false);
   const [pinEnabled, setPinEnabled] = useState(Boolean(getSavedPinHash()));
   const [pinSetupOpen, setPinSetupOpen] = useState(false);
   const [pinInput, setPinInput] = useState("");
@@ -264,6 +274,34 @@ export function DevicesView({
     savePinHash(null);
     setPinEnabled(false);
     onToast("已关闭本地 PIN 锁");
+  }
+
+  async function enableBiometric() {
+    if (enrollingBiometric) return;
+    if (!isWebAuthnSupported()) {
+      onToast("当前浏览器不支持面容 ID，请使用 iPhone Safari");
+      return;
+    }
+    setEnrollingBiometric(true);
+    try {
+      await enrollBiometricLock();
+      savePinHash(null);
+      setPinEnabled(false);
+      setPinSetupOpen(false);
+      setPinInput("");
+      setBiometricEnabled(true);
+      onToast("已开启面容 ID 锁屏");
+    } catch (err) {
+      onToast(formatBiometricError(err));
+    } finally {
+      setEnrollingBiometric(false);
+    }
+  }
+
+  function disableBiometric() {
+    clearBiometricLock();
+    setBiometricEnabled(false);
+    onToast("已关闭面容 ID 锁屏");
   }
 
   const bridgeConnected = Boolean(deviceInfo?.desktopBridgeConnected);
@@ -689,69 +727,110 @@ export function DevicesView({
         {/* ------------ Security ------------ */}
         <ListSection
           header="安全"
-          footer="开启后每次打开应用需要输入 PIN，防止手机借用时误触。PIN 只保存在本机。"
+          footer="开启后每次打开应用需通过手机面容 ID 解锁，防止误触。凭证仅保存在本机。"
         >
-          {pinEnabled ? (
+          {biometricEnabled ? (
             <>
               <ListRow
-                icon={<Lock className={iconCls} strokeWidth={2} />}
-                iconBg="bg-[var(--ios-gray)]"
-                title="锁屏 PIN"
+                icon={<ScanFace className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-green)]"
+                title="面容 ID 锁屏"
                 detail="已开启"
               />
               <ActionRow
                 destructive
-                onClick={() => confirm.trigger("pin", clearPin)}
+                onClick={() => confirm.trigger("biometric", disableBiometric)}
               >
-                {confirm.isArmed("pin") ? "再次点击确认清除 PIN" : "清除 PIN"}
+                {confirm.isArmed("biometric") ? "再次点击确认关闭面容 ID" : "关闭面容 ID 锁屏"}
               </ActionRow>
             </>
           ) : (
             <>
               <ListRow
-                icon={<Lock className={iconCls} strokeWidth={2} />}
-                iconBg="bg-[var(--ios-gray)]"
-                title="锁屏 PIN"
+                icon={<ScanFace className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-green)]"
+                title="面容 ID 锁屏"
+                detail={enrollingBiometric ? "正在验证…" : undefined}
                 accessory={
                   <IOSSwitch
-                    label="开启锁屏 PIN"
-                    checked={pinSetupOpen}
+                    label="开启面容 ID 锁屏"
+                    checked={false}
+                    disabled={enrollingBiometric}
                     onChange={(v) => {
-                      setPinSetupOpen(v);
-                      if (!v) setPinInput("");
+                      if (v) void enableBiometric();
                     }}
                   />
                 }
               />
-              {pinSetupOpen && (
-                <div className="ios-list-row flex items-center pl-4 min-h-[44px] ios-anim-fade">
-                  <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-2 pr-2 self-stretch">
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      autoComplete="off"
-                      maxLength={6}
-                      autoFocus
-                      value={pinInput}
-                      onChange={(e) =>
-                        setPinInput(e.target.value.replace(/\D/g, "").slice(0, 6))
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void enablePin();
-                      }}
-                      placeholder="输入 4~6 位数字"
-                      className="flex-1 min-w-0 h-[44px] bg-transparent text-[17px] tracking-[0.2em] text-[var(--label)] placeholder:tracking-normal placeholder:text-[var(--label-3)] outline-none tabular-nums"
-                    />
-                    <SheetTextButton
-                      bold
-                      disabled={!/^\d{4,6}$/.test(pinInput)}
-                      onClick={() => void enablePin()}
-                    >
-                      启用
-                    </SheetTextButton>
-                  </span>
-                </div>
+              {pinEnabled ? (
+                <>
+                  <ListRow
+                    icon={<Lock className={iconCls} strokeWidth={2} />}
+                    iconBg="bg-[var(--ios-gray)]"
+                    title="锁屏 PIN"
+                    detail="已开启"
+                  />
+                  <ActionRow
+                    onClick={() => void enableBiometric()}
+                    disabled={enrollingBiometric}
+                  >
+                    {enrollingBiometric ? "正在绑定面容 ID…" : "升级为面容 ID 并停用 PIN"}
+                  </ActionRow>
+                  <ActionRow
+                    destructive
+                    onClick={() => confirm.trigger("pin", clearPin)}
+                  >
+                    {confirm.isArmed("pin") ? "再次点击确认清除 PIN" : "清除 PIN"}
+                  </ActionRow>
+                </>
+              ) : (
+                <>
+                  <ListRow
+                    icon={<Lock className={iconCls} strokeWidth={2} />}
+                    iconBg="bg-[var(--ios-gray)]"
+                    title="锁屏 PIN（备用）"
+                    accessory={
+                      <IOSSwitch
+                        label="开启锁屏 PIN"
+                        checked={pinSetupOpen}
+                        onChange={(v) => {
+                          setPinSetupOpen(v);
+                          if (!v) setPinInput("");
+                        }}
+                      />
+                    }
+                  />
+                  {pinSetupOpen && (
+                    <div className="ios-list-row flex items-center pl-4 min-h-[44px] ios-anim-fade">
+                      <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-2 pr-2 self-stretch">
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          autoComplete="off"
+                          maxLength={6}
+                          autoFocus
+                          value={pinInput}
+                          onChange={(e) =>
+                            setPinInput(e.target.value.replace(/\D/g, "").slice(0, 6))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void enablePin();
+                          }}
+                          placeholder="输入 4~6 位数字"
+                          className="flex-1 min-w-0 h-[44px] bg-transparent text-[17px] tracking-[0.2em] text-[var(--label)] placeholder:tracking-normal placeholder:text-[var(--label-3)] outline-none tabular-nums"
+                        />
+                        <SheetTextButton
+                          bold
+                          disabled={!/^\d{4,6}$/.test(pinInput)}
+                          onClick={() => void enablePin()}
+                        >
+                          启用
+                        </SheetTextButton>
+                      </span>
+                    </div>
+                  )}
+                </>
               )}
             </>
           )}
