@@ -3,6 +3,7 @@ import {
   computeHelloProof,
   computePairProof,
   generateEphemeralKeyPair,
+  localCapabilities,
   openHandshake,
   publicKeyThumbprint,
   randomToken,
@@ -101,6 +102,11 @@ const RECONNECT_DELAYS_MS = [250, 600, 1400, 2800];
 const OFFLINE_GRACE_MS = 3000;
 const DEVICE_OFFLINE_GRACE_MS = 2500;
 const RPC_RECONNECT_WAIT_MS = 10_000;
+/**
+ * How long the relay connection may stay completely silent before it is treated as dead.
+ * The relay answers a ping every 20 s, so a healthy idle link is never silent for longer.
+ */
+const LINK_SILENCE_LIMIT_MS = 25_000;
 
 export class AgyLinkClient {
   private ws: WebSocket | null = null;
@@ -114,6 +120,7 @@ export class AgyLinkClient {
   private offlineGraceTimer: number | null = null;
   private pingTimer: number | null = null;
   private pingTimeoutTimer: number | null = null;
+  private stallWatchdogTimer: number | null = null;
   private pongWaiters = new Set<(alive: boolean) => void>();
   private openWaiters = new Set<(opened: boolean) => void>();
   private deviceOfflineTimers = new Map<string, number>();
@@ -233,7 +240,7 @@ export class AgyLinkClient {
       const staticKey = await getDeviceAesKey(this.profile, device);
       const hello = await sealHandshake(
         staticKey,
-        { t: "hello", sid: st.sid, eph: eph.publicJwk },
+        { t: "hello", sid: st.sid, eph: eph.publicJwk, caps: localCapabilities() },
         device.deviceId,
         this.profile.clientId,
         "c2d"
@@ -293,7 +300,8 @@ export class AgyLinkClient {
         deviceId: device.deviceId,
         clientId: this.profile.clientId,
         myEphemeralPrivate: st.ephPrivate,
-        peerEphemeralPublic: frame.eph
+        peerEphemeralPublic: frame.eph,
+        peerCaps: frame.caps
       });
       if (this.sessions.get(device.deviceId) !== st) return;
       st.state = "ready";
@@ -482,7 +490,17 @@ export class AgyLinkClient {
     this.connect();
   }
 
-  async ensureAliveAndResume(probeTimeoutMs = 2500): Promise<boolean> {
+  /**
+   * Called when the app comes back to the foreground or the network changes: makes sure the
+   * relay connection really works, reconnecting if it does not.
+   *
+   * `silenceLimitMs` is how long the link may have been silent and still get the benefit of the
+   * doubt after a missed pong (see below); tests pass a shorter value.
+   */
+  async ensureAliveAndResume(
+    probeTimeoutMs = 2500,
+    silenceLimitMs = LINK_SILENCE_LIMIT_MS
+  ): Promise<boolean> {
     if (this.destroyed) return false;
     const openWaitMs = Math.max(probeTimeoutMs, 6000);
     const ws = this.ws;
@@ -527,13 +545,40 @@ export class AgyLinkClient {
     });
 
     if (!alive) {
-      if (this.pendingRpc.size > 0 && ws.readyState === WebSocket.OPEN) {
+      // A missed pong does not prove the link is dead: on a slow connection a large reply that
+      // is still downloading holds the pong up behind it, and reconnecting would throw that
+      // download away. It does not prove the link is alive either: a connection that died while
+      // the phone was asleep looks exactly the same. So the benefit of the doubt is limited. It
+      // is only given while the link has delivered something recently, and it ends with a
+      // reconnect if the silence lasts past the limit. A link that has been silent for longer
+      // than that already (the usual case after the app was in the background) is replaced now.
+      const silentFor =
+        this.lastInboundAt > 0 ? Date.now() - this.lastInboundAt : Number.POSITIVE_INFINITY;
+      if (
+        this.pendingRpc.size > 0 &&
+        this.ws === ws &&
+        ws.readyState === WebSocket.OPEN &&
+        silentFor < silenceLimitMs
+      ) {
+        this.armStallWatchdog(ws, silenceLimitMs - silentFor);
         return true;
       }
       this.forceReconnect();
       return this.waitForOpen(openWaitMs);
     }
     return true;
+  }
+
+  /** Reconnects if `ws` has still delivered nothing at all when `delayMs` has passed. */
+  private armStallWatchdog(ws: WebSocket, delayMs: number): void {
+    if (this.stallWatchdogTimer) window.clearTimeout(this.stallWatchdogTimer);
+    const lastSeen = this.lastInboundAt;
+    this.stallWatchdogTimer = window.setTimeout(() => {
+      this.stallWatchdogTimer = null;
+      if (this.destroyed || this.ws !== ws) return;
+      if (this.lastInboundAt !== lastSeen) return; // something arrived: the link works
+      this.forceReconnect();
+    }, Math.max(0, delayMs));
   }
 
   private clearOfflineGraceTimer(): void {
@@ -584,6 +629,10 @@ export class AgyLinkClient {
     if (this.pingTimeoutTimer) {
       window.clearTimeout(this.pingTimeoutTimer);
       this.pingTimeoutTimer = null;
+    }
+    if (this.stallWatchdogTimer) {
+      window.clearTimeout(this.stallWatchdogTimer);
+      this.stallWatchdogTimer = null;
     }
   }
 

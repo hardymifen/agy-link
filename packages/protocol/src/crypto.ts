@@ -373,17 +373,39 @@ async function gunzipBytes(compressed: Uint8Array): Promise<Uint8Array> {
   return concatChunks(chunks, total);
 }
 
+/** This runtime can read gzip-compressed envelopes. */
+export function canDecompressEnvelopes(): boolean {
+  return typeof DecompressionStream === "function";
+}
+
+/** This runtime can produce gzip-compressed envelopes. */
+export function canCompressEnvelopes(): boolean {
+  return typeof CompressionStream === "function";
+}
+
+export interface EncryptOptions {
+  /**
+   * Gzip the plaintext before encrypting when that makes it smaller.
+   *
+   * Off by default, because a receiver that does not know about compression (an older build,
+   * or a browser without DecompressionStream) cannot read such an envelope at all. Only set
+   * it when the receiver has said it can: sessions negotiate this in their handshake.
+   */
+  compress?: boolean;
+}
+
 export async function encryptEnvelope(
   aesKey: CryptoKey,
   payload: unknown,
   aad = "",
-  version: 1 | 2 = 1
+  version: 1 | 2 = 1,
+  options: EncryptOptions = {}
 ): Promise<EncryptedEnvelope> {
   const subtle = getSubtle();
   const iv = new Uint8Array(12);
   globalThis.crypto.getRandomValues(iv);
   const rawPlaintext = textEncoder.encode(JSON.stringify(payload));
-  const plaintext = await maybeGzipBytes(rawPlaintext);
+  const plaintext = options.compress ? await maybeGzipBytes(rawPlaintext) : rawPlaintext;
   const aadBytes = textEncoder.encode(aad);
   const cipherBuffer = await subtle.encrypt(
     {

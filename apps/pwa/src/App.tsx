@@ -4153,6 +4153,19 @@ export function App() {
             ))}
           </div>
           <p className="ios-footnote h-5 text-[var(--ios-red)]">{pinError ?? ""}</p>
+          {hasBio && (
+            <button
+              type="button"
+              onClick={() => {
+                setPinAttempt("");
+                setPinError(null);
+                setShowPinFallback(false);
+              }}
+              className="ios-footnote text-[var(--ios-blue)] active:opacity-60"
+            >
+              改用面容 ID 解锁
+            </button>
+          )}
         </div>
         <div className="grid grid-cols-3 gap-x-6 gap-y-4">
           {keys.map((k, idx) =>

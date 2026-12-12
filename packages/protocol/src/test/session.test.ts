@@ -9,9 +9,22 @@ import {
   importPrivateKey,
   randomToken
 } from "../crypto.js";
-import { SecureSession, openHandshake, sealHandshake } from "../session.js";
+import {
+  CAP_GZIP,
+  SecureSession,
+  localCapabilities,
+  openHandshake,
+  sealHandshake
+} from "../session.js";
 
-async function pairOfSessions() {
+/**
+ * Runs the handshake. `phoneCaps` / `desktopCaps` are what each side announces: `undefined`
+ * stands for a build that predates capabilities and sends no `caps` field at all.
+ */
+async function pairOfSessions(
+  phoneCaps: string[] | undefined = undefined,
+  desktopCaps: string[] | undefined = undefined
+) {
   const desktop = await generateIdentityKeyPair();
   const phone = await generateIdentityKeyPair();
   const phonePriv = await importPrivateKey(phone.privateJwk);
@@ -20,12 +33,24 @@ async function pairOfSessions() {
 
   const sid = randomToken(16);
   const ephC = await generateEphemeralKeyPair();
-  const hello = await sealHandshake(staticPhone, { t: "hello", sid, eph: ephC.publicJwk }, "dev", "cli", "c2d");
+  const hello = await sealHandshake(
+    staticPhone,
+    { t: "hello", sid, eph: ephC.publicJwk, ...(phoneCaps ? { caps: phoneCaps } : {}) },
+    "dev",
+    "cli",
+    "c2d"
+  );
   const gotHello = await openHandshake(staticDesktop, hello, "dev", "cli", "c2d");
   assert.equal(gotHello.t, "hello");
 
   const ephD = await generateEphemeralKeyPair();
-  const ack = await sealHandshake(staticDesktop, { t: "ack", sid, eph: ephD.publicJwk }, "dev", "cli", "d2c");
+  const ack = await sealHandshake(
+    staticDesktop,
+    { t: "ack", sid, eph: ephD.publicJwk, ...(desktopCaps ? { caps: desktopCaps } : {}) },
+    "dev",
+    "cli",
+    "d2c"
+  );
   const gotAck = await openHandshake(staticPhone, ack, "dev", "cli", "d2c");
   assert.equal(gotAck.t, "ack");
 
@@ -35,7 +60,8 @@ async function pairOfSessions() {
     deviceId: "dev",
     clientId: "cli",
     myEphemeralPrivate: ephC.privateKey,
-    peerEphemeralPublic: ephD.publicJwk
+    peerEphemeralPublic: ephD.publicJwk,
+    peerCaps: gotAck.t === "ack" ? gotAck.caps : undefined
   });
   const daemon = await SecureSession.establish({
     role: "daemon",
@@ -43,9 +69,10 @@ async function pairOfSessions() {
     deviceId: "dev",
     clientId: "cli",
     myEphemeralPrivate: ephD.privateKey,
-    peerEphemeralPublic: ephC.publicJwk
+    peerEphemeralPublic: ephC.publicJwk,
+    peerCaps: gotHello.t === "hello" ? gotHello.caps : undefined
   });
-  return { client, daemon, hello, staticPhone, staticDesktop };
+  return { client, daemon, hello, gotHello, gotAck, staticPhone, staticDesktop };
 }
 
 test("session roundtrip in both directions", async () => {
@@ -122,4 +149,57 @@ test("hello proof is verifiable by the challenger only for the right key", async
   const other = await generateIdentityKeyPair();
   const wrong = await computeHelloProof(challenge.privateKey, other.publicJwk, nonce, "daemon", "dev-1");
   assert.notEqual(proof, wrong);
+});
+
+const bigPayload = {
+  kind: "rpc.res",
+  items: Array.from({ length: 40 }, (_, i) => ({
+    id: `turn-${i}`,
+    content: "这是一段用于检验压缩协商的会话文本，重复出现以便能被明显压缩。".repeat(6)
+  }))
+};
+const bigPayloadBytes = new TextEncoder().encode(JSON.stringify(bigPayload)).byteLength;
+const ctBytes = (env: { ct: string }) => Math.floor((env.ct.length * 3) / 4);
+
+test("compression is used only towards a peer that announced it can read it", async () => {
+  assert.deepEqual(localCapabilities(), [CAP_GZIP], "this runtime has DecompressionStream");
+
+  // Both sides are current builds: each compresses for the other.
+  const both = await pairOfSessions(localCapabilities(), localCapabilities());
+  assert.equal(both.client.compressesOutbound, true);
+  assert.equal(both.daemon.compressesOutbound, true);
+  const down = await both.daemon.seal(bigPayload);
+  assert.ok(ctBytes(down) < bigPayloadBytes * 0.25, "frame to a capable peer is compressed");
+  assert.deepEqual(await both.client.open(down), bigPayload);
+  const up = await both.client.seal(bigPayload);
+  assert.ok(ctBytes(up) < bigPayloadBytes * 0.25);
+  assert.deepEqual(await both.daemon.open(up), bigPayload);
+
+  // The phone is an older build (or a browser without DecompressionStream): it announces
+  // nothing, so the desktop must send plain frames it can read. The phone may still compress
+  // for the desktop, which did announce it.
+  const oldPhone = await pairOfSessions(undefined, localCapabilities());
+  assert.equal(oldPhone.daemon.compressesOutbound, false);
+  assert.equal(oldPhone.client.compressesOutbound, true);
+  const plainDown = await oldPhone.daemon.seal(bigPayload);
+  assert.ok(ctBytes(plainDown) >= bigPayloadBytes, "frame to a peer without caps is not compressed");
+  assert.deepEqual(await oldPhone.client.open(plainDown), bigPayload);
+
+  // And the other way round: an older desktop gets plain frames from a current phone.
+  const oldDesktop = await pairOfSessions(localCapabilities(), undefined);
+  assert.equal(oldDesktop.client.compressesOutbound, false);
+  const plainUp = await oldDesktop.client.seal(bigPayload);
+  assert.ok(ctBytes(plainUp) >= bigPayloadBytes);
+  assert.deepEqual(await oldDesktop.daemon.open(plainUp), bigPayload);
+});
+
+test("malformed capability lists count as none announced", async () => {
+  const junk = await pairOfSessions(
+    ["x".repeat(200), 7 as unknown as string, CAP_GZIP.toUpperCase()],
+    "gzip" as unknown as string[]
+  );
+  assert.deepEqual(junk.gotHello.t === "hello" ? junk.gotHello.caps : null, ["GZIP"]);
+  assert.equal(junk.gotAck.t === "ack" ? junk.gotAck.caps : null, undefined);
+  assert.equal(junk.client.compressesOutbound, false);
+  assert.equal(junk.daemon.compressesOutbound, false);
 });

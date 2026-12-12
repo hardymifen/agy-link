@@ -65,12 +65,17 @@ test("encryptEnvelope gzips large compressible payloads and stays backward compa
     }
   };
   const rawJsonLen = new TextEncoder().encode(JSON.stringify(largePayload)).byteLength;
-  const env = await encryptEnvelope(keyA, largePayload, aad, 2);
+  const env = await encryptEnvelope(keyA, largePayload, aad, 2, { compress: true });
   assert.equal(env.v, 2);
   assert.ok(env.ct.length < rawJsonLen * 0.25, `expected compressed ct.length (${env.ct.length}) < 25% of ${rawJsonLen}`);
 
   const decoded = await decryptEnvelope<typeof largePayload>(keyB, env, aad);
   assert.deepEqual(decoded, largePayload);
+
+  // Without the option nothing is compressed, so receivers that cannot gunzip stay compatible.
+  const plainEnv = await encryptEnvelope(keyA, largePayload, aad, 2);
+  assert.ok(plainEnv.ct.length > rawJsonLen, "default envelopes must not be compressed");
+  assert.deepEqual(await decryptEnvelope<typeof largePayload>(keyB, plainEnv, aad), largePayload);
 
   // Simulate a legacy uncompressed AES-GCM envelope (without gzip pre-pass)
   const iv = new Uint8Array(12);
