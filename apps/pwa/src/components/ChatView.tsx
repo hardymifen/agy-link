@@ -418,6 +418,8 @@ export function ChatView({
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionEntries, setMentionEntries] = useState<WorkspaceEntry[]>([]);
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
+  const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [modelMoreOpen, setModelMoreOpen] = useState(false);
   const [moreMenuAnchor, setMoreMenuAnchor] = useState<MenuAnchor | null>(null);
   const [deviceMenuAnchor, setDeviceMenuAnchor] = useState<MenuAnchor | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
@@ -439,7 +441,6 @@ export function ChatView({
   const [feedback, setFeedback] = useState<Record<string, "up" | "down">>({});
   const [sending, setSending] = useState(false);
   const [respondingPerm, setRespondingPerm] = useState(false);
-  const [updatingConfig, setUpdatingConfig] = useState(false);
   const [, setNowTick] = useState(0);
 
   useEffect(() => {
@@ -496,16 +497,22 @@ export function ChatView({
     return () => window.clearInterval(id);
   }, []);
 
-  // Close the "+" attachment panel on outside tap / Escape
+  // Close the "+" attachment panel and model popover on outside tap / Escape
   useEffect(() => {
-    if (!attachOpen) return;
+    if (!attachOpen && !modelPopoverOpen) return;
     const onDown = (e: PointerEvent) => {
       if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
         setAttachOpen(false);
+        setModelPopoverOpen(false);
+        setModelMoreOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setAttachOpen(false);
+      if (e.key === "Escape") {
+        setAttachOpen(false);
+        setModelPopoverOpen(false);
+        setModelMoreOpen(false);
+      }
     };
     window.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
@@ -513,7 +520,7 @@ export function ChatView({
       window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [attachOpen]);
+  }, [attachOpen, modelPopoverOpen]);
 
   // Measure the floating glass composer so the message list can scroll beneath it
   const hasComposer = Boolean(activeDevice);
@@ -586,6 +593,8 @@ export function ChatView({
     setAttachOpen(false);
     setSlashOpen(false);
     setMentionOpen(false);
+    setModelPopoverOpen(false);
+    setModelMoreOpen(false);
     setInspectingSkill(null);
     setSubmittingQuestionId(null);
     setLocalAnswers({});
@@ -606,12 +615,12 @@ export function ChatView({
   }, []);
 
   useLayoutEffect(() => {
-    if (!slashOpen && !mentionOpen && !attachOpen) return;
+    if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen) return;
     updatePaletteMaxH();
-  }, [slashOpen, mentionOpen, attachOpen, composerH, text, updatePaletteMaxH]);
+  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, modelMoreOpen, composerH, text, updatePaletteMaxH]);
 
   useEffect(() => {
-    if (!slashOpen && !mentionOpen && !attachOpen) return;
+    if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen) return;
     const onResize = () => updatePaletteMaxH();
     window.addEventListener("resize", onResize);
     const vv = window.visualViewport;
@@ -622,7 +631,7 @@ export function ChatView({
       vv?.removeEventListener("resize", onResize);
       vv?.removeEventListener("scroll", onResize);
     };
-  }, [slashOpen, mentionOpen, attachOpen, updatePaletteMaxH]);
+  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, updatePaletteMaxH]);
 
   // Auto-resize textarea cleanly
   useEffect(() => {
@@ -1132,6 +1141,8 @@ export function ChatView({
       setSlashOpen(false);
       setMentionOpen(false);
       setAttachOpen(false);
+      setModelPopoverOpen(false);
+      setModelMoreOpen(false);
       return;
     }
     sendingRef.current = true;
@@ -1144,6 +1155,8 @@ export function ChatView({
     setSlashOpen(false);
     setMentionOpen(false);
     setAttachOpen(false);
+    setModelPopoverOpen(false);
+    setModelMoreOpen(false);
     isNearBottomRef.current = true;
     try {
       if (btw.isBtw && onAskSideQuestion) {
@@ -1194,6 +1207,14 @@ export function ChatView({
       : sessionConfig?.execPolicy === "plan"
         ? "只读"
         : "全自动";
+  const thoughtShortLabel =
+    sessionConfig?.thoughtLevel === "low"
+      ? "Low"
+      : sessionConfig?.thoughtLevel === "medium"
+        ? "Med"
+        : sessionConfig?.thoughtLevel === "xhigh"
+          ? "XHigh"
+          : "High";
 
 
   const sessionTitle =
@@ -2744,27 +2765,215 @@ export function ChatView({
                 </div>
               )}
 
+              {/* Compact in-place model selector popover */}
+              {modelPopoverOpen && (
+                <div
+                  data-no-edge-back="true"
+                  style={{
+                    transformOrigin: "bottom left",
+                    boxShadow: "var(--pop-shadow)",
+                    maxHeight: `${Math.max(paletteMaxH, 180)}px`
+                  }}
+                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 mb-1.5 z-40 w-[min(324px,calc(100%-24px))] rounded-[16px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
+                >
+                  <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+                    {models.map((m, i) => {
+                      const active = activeModelId === m.id;
+                      const isCodexOpt = m.id === "codex" || m.id.startsWith("codex:");
+                      const quotaGroup = findQuotaGroupForModel(modelUsage, m.id, m.name);
+                      const quotaBucket5h = quotaGroup?.buckets.find((b) => b.window === "5h");
+                      const quotaBucketWeek = quotaGroup?.buckets.find((b) => b.window === "weekly");
+                      const minQuota = quotaGroup ? getPrimaryRemainingFraction(quotaGroup) : null;
+                      const codexToday = isCodexOpt
+                        ? modelUsage?.windows.today.byModel.find((it) => it.source === "codex")
+                        : undefined;
+                      const compactQuota =
+                        quotaBucket5h && quotaBucketWeek ? (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[11px] tabular-nums whitespace-nowrap ${
+                              getQuotaTone(minQuota ?? 1).badge
+                            }`}
+                          >
+                            5h {formatQuotaPercent(quotaBucket5h.remainingFraction)}% · 周{" "}
+                            {formatQuotaPercent(quotaBucketWeek.remainingFraction)}%
+                          </span>
+                        ) : minQuota !== null ? (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[11px] tabular-nums whitespace-nowrap ${
+                              getQuotaTone(minQuota).badge
+                            }`}
+                          >
+                            余 {formatQuotaPercent(minQuota)}%
+                          </span>
+                        ) : isCodexOpt && codexToday ? (
+                          <span className="px-1.5 py-0.5 rounded-full bg-[var(--fill-3)] text-[11px] text-[var(--label-2)] tabular-nums whitespace-nowrap">
+                            今日 {formatCompactTokens(codexToday.totalTokens)}
+                          </span>
+                        ) : null;
+                      return (
+                        <div key={m.id}>
+                          {i > 0 && <div className="ios-sep ml-3" />}
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              setModelPopoverOpen(false);
+                              setModelMoreOpen(false);
+                              if (m.id !== activeModelId) {
+                                void onUpdateConfig({ model: m.id });
+                              }
+                            }}
+                            className="w-full min-h-[42px] px-3 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center justify-between gap-2"
+                          >
+                            <span className="min-w-0 inline-flex items-center gap-1.5">
+                              <span
+                                className={`text-[14.5px] leading-[20px] truncate ${
+                                  active
+                                    ? "font-semibold text-[var(--ios-blue)]"
+                                    : "text-[var(--label)]"
+                                }`}
+                              >
+                                {m.name}
+                              </span>
+                              {isCodexOpt && (
+                                <span className="px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[10.5px] leading-[15px] font-medium shrink-0">
+                                  本机 CLI
+                                </span>
+                              )}
+                            </span>
+                            <span className="flex items-center gap-1.5 shrink-0">
+                              {compactQuota}
+                              <span className="w-4 flex justify-center">
+                                {active && (
+                                  <Check className="w-4 h-4 text-[var(--ios-blue)]" strokeWidth={2.7} />
+                                )}
+                              </span>
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Collapsible low-frequency settings footer */}
+                  <div className="shrink-0 ios-hairline-t">
+                    <div className="min-h-[38px] px-3 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => setModelMoreOpen((v) => !v)}
+                        aria-expanded={modelMoreOpen}
+                        className="ios-press flex-1 min-w-0 py-2 flex items-center gap-1.5 text-left"
+                      >
+                        <SlidersHorizontal
+                          className="w-3.5 h-3.5 text-[var(--label-2)] shrink-0"
+                          strokeWidth={2}
+                        />
+                        <span className="text-[12.5px] font-medium text-[var(--label)] shrink-0">
+                          更多设置
+                        </span>
+                        <span className="text-[12px] text-[var(--label-2)] truncate">
+                          {policyLabel} · {thoughtShortLabel}
+                        </span>
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 text-[var(--label-3)] shrink-0 transition-transform duration-150 ${
+                            modelMoreOpen ? "rotate-180" : ""
+                          }`}
+                          strokeWidth={2.2}
+                        />
+                      </button>
+                      {onOpenUsage && (
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setModelPopoverOpen(false);
+                            setModelMoreOpen(false);
+                            onOpenUsage();
+                          }}
+                          className="ios-press py-2 pl-2 text-[12.5px] font-medium text-[var(--ios-blue)] shrink-0"
+                        >
+                          用量
+                        </button>
+                      )}
+                    </div>
+
+                    {modelMoreOpen && (
+                      <div className="px-3 pb-3 pt-2 space-y-2.5 ios-hairline-t bg-[var(--fill-4)]/45 ios-anim-fade">
+                        <div>
+                          <div className="text-[11.5px] font-medium text-[var(--label-2)] mb-1">
+                            执行模式
+                          </div>
+                          <SegmentedControl<ExecPolicy>
+                            options={[
+                              { value: "auto", label: "全自动" },
+                              { value: "ask", label: "交互审批" },
+                              { value: "plan", label: "只读规划" }
+                            ]}
+                            value={sessionConfig?.execPolicy ?? "auto"}
+                            onChange={(p) => {
+                              if (p === (sessionConfig?.execPolicy ?? "auto")) return;
+                              void onUpdateConfig({ execPolicy: p });
+                            }}
+                          />
+                        </div>
+                        <div>
+                          <div className="text-[11.5px] font-medium text-[var(--label-2)] mb-1">
+                            思考深度
+                          </div>
+                          <SegmentedControl<ThoughtLevel>
+                            options={[
+                              { value: "low", label: "Low" },
+                              { value: "medium", label: "Med" },
+                              { value: "high", label: "High" },
+                              { value: "xhigh", label: "XHigh" }
+                            ]}
+                            value={sessionConfig?.thoughtLevel ?? "high"}
+                            onChange={(lvl) => {
+                              if (lvl === (sessionConfig?.thoughtLevel ?? "high")) return;
+                              void onUpdateConfig({ thoughtLevel: lvl });
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {(activeDevice || draftParsedSkills.invoked.length > 0) && (
                 <div className="flex flex-wrap items-center gap-1.5 pb-1.5 pl-0.5">
                   {activeDevice && (
                     <button
                       type="button"
                       disabled={!canOpenConfig}
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         setAttachOpen(false);
                         setSlashOpen(false);
                         setMentionOpen(false);
-                        setConfigSheetOpen(true);
+                        setModelPopoverOpen((open) => {
+                          if (!open) setModelMoreOpen(false);
+                          return !open;
+                        });
                       }}
+                      aria-expanded={modelPopoverOpen}
                       aria-label={`切换模型或执行权限，当前：${subtitleModel}`}
-                      className="ios-press h-[26px] pl-2 pr-2 rounded-full bg-[var(--fill-3)] text-[12.5px] font-medium text-[var(--label)] inline-flex items-center gap-1 max-w-full disabled:opacity-45"
+                      className={`ios-press h-[26px] pl-2 pr-2 rounded-full text-[12.5px] font-medium text-[var(--label)] inline-flex items-center gap-1 max-w-full disabled:opacity-45 transition-colors ${
+                        modelPopoverOpen ? "bg-[var(--fill-2)]" : "bg-[var(--fill-3)]"
+                      }`}
                     >
                       <Sparkles className="w-3.5 h-3.5 text-[var(--ios-blue)] shrink-0" strokeWidth={2.1} />
                       <span className="truncate">{subtitleModel}</span>
                       {sessionConfig?.execPolicy && sessionConfig.execPolicy !== "auto" && (
                         <span className="text-[var(--label-2)] shrink-0">· {policyLabel}</span>
                       )}
-                      <ChevronDown className="w-3.5 h-3.5 text-[var(--label-3)] shrink-0" strokeWidth={2.2} />
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-[var(--label-3)] shrink-0 transition-transform duration-150 ${
+                          modelPopoverOpen ? "rotate-180" : ""
+                        }`}
+                        strokeWidth={2.2}
+                      />
                     </button>
                   )}
                 </div>
@@ -2818,6 +3027,8 @@ export function ChatView({
                     setAttachOpen((v) => !v);
                     setSlashOpen(false);
                     setMentionOpen(false);
+                    setModelPopoverOpen(false);
+                    setModelMoreOpen(false);
                   }}
                   aria-label={attachOpen ? "收起附件面板" : "添加图片、引用文件或快捷指令"}
                   aria-expanded={attachOpen}
@@ -2842,6 +3053,8 @@ export function ChatView({
                         blurTimerRef.current = null;
                       }
                       setAttachOpen(false);
+                      setModelPopoverOpen(false);
+                      setModelMoreOpen(false);
                       onComposerFocusChange?.(true);
                     }}
                     onBlur={() => {
@@ -3013,11 +3226,8 @@ export function ChatView({
                 ]}
                 value={sessionConfig?.execPolicy ?? "auto"}
                 onChange={(p) => {
-                  if (updatingConfig || p === (sessionConfig?.execPolicy ?? "auto")) return;
-                  setUpdatingConfig(true);
-                  void Promise.resolve(onUpdateConfig({ execPolicy: p })).finally(() =>
-                    setUpdatingConfig(false)
-                  );
+                  if (p === (sessionConfig?.execPolicy ?? "auto")) return;
+                  void onUpdateConfig({ execPolicy: p });
                 }}
               />
             </div>
@@ -3042,11 +3252,8 @@ export function ChatView({
                 ]}
                 value={sessionConfig?.thoughtLevel ?? "high"}
                 onChange={(lvl) => {
-                  if (updatingConfig || lvl === (sessionConfig?.thoughtLevel ?? "high")) return;
-                  setUpdatingConfig(true);
-                  void Promise.resolve(onUpdateConfig({ thoughtLevel: lvl })).finally(() =>
-                    setUpdatingConfig(false)
-                  );
+                  if (lvl === (sessionConfig?.thoughtLevel ?? "high")) return;
+                  void onUpdateConfig({ thoughtLevel: lvl });
                 }}
               />
             </div>
@@ -3106,15 +3313,10 @@ export function ChatView({
               return (
                 <ListRow
                   key={m.id}
-                  disabled={updatingConfig}
-                  onClick={async () => {
-                    if (updatingConfig) return;
-                    setUpdatingConfig(true);
-                    try {
-                      const ok = await onUpdateConfig({ model: m.id });
-                      if (ok !== false) setConfigSheetOpen(false);
-                    } finally {
-                      setUpdatingConfig(false);
+                  onClick={() => {
+                    setConfigSheetOpen(false);
+                    if (m.id !== activeModelId) {
+                      void onUpdateConfig({ model: m.id });
                     }
                   }}
                   title={

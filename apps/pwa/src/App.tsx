@@ -351,6 +351,7 @@ export function App() {
   messagesRef.current = messages;
   const sessionConfigRef = useRef<SessionConfigState | null>(null);
   sessionConfigRef.current = sessionConfig;
+  const configUpdateSeqRef = useRef(0);
   const pwaUpdate = usePwaUpdate();
   const loadingSessionRef = useRef(false);
   loadingSessionRef.current = loadingSession;
@@ -2903,8 +2904,24 @@ export function App() {
         thoughtLevel: nextCfg.thoughtLevel,
         execPolicy: nextCfg.execPolicy
       });
-      showToast("已设为默认配置，新对话立即生效");
       return true;
+    }
+    const reqSeq = ++configUpdateSeqRef.current;
+    const prevCfg = sessionConfigRef.current;
+    if (prevCfg) {
+      const optimisticCfg: SessionConfigState = {
+        ...prevCfg,
+        ...(patch.model !== undefined ? { model: patch.model } : {}),
+        ...(patch.thoughtLevel !== undefined ? { thoughtLevel: patch.thoughtLevel } : {}),
+        ...(patch.execPolicy !== undefined ? { execPolicy: patch.execPolicy } : {})
+      };
+      sessionConfigRef.current = optimisticCfg;
+      setSessionConfig(optimisticCfg);
+      saveDefaultModelPrefs(devId, {
+        model: optimisticCfg.model,
+        thoughtLevel: optimisticCfg.thoughtLevel,
+        execPolicy: optimisticCfg.execPolicy
+      });
     }
     try {
       const res = await client.call<{ config: SessionConfigState }>(
@@ -2915,7 +2932,8 @@ export function App() {
       if (
         activeDeviceIdRef.current !== devId ||
         contextEpochRef.current !== reqEpoch ||
-        activeSessionRef.current !== sid
+        activeSessionRef.current !== sid ||
+        configUpdateSeqRef.current !== reqSeq
       ) {
         return false;
       }
@@ -2926,14 +2944,23 @@ export function App() {
         thoughtLevel: res.config.thoughtLevel,
         execPolicy: res.config.execPolicy
       });
-      showToast("会话配置已更新");
       return true;
     } catch (err) {
       if (
         activeDeviceIdRef.current === devId &&
         contextEpochRef.current === reqEpoch &&
-        activeSessionRef.current === sid
+        activeSessionRef.current === sid &&
+        configUpdateSeqRef.current === reqSeq
       ) {
+        if (prevCfg) {
+          sessionConfigRef.current = prevCfg;
+          setSessionConfig(prevCfg);
+          saveDefaultModelPrefs(devId, {
+            model: prevCfg.model,
+            thoughtLevel: prevCfg.thoughtLevel,
+            execPolicy: prevCfg.execPolicy
+          });
+        }
         showToast(err instanceof Error ? err.message : "更新会话配置失败");
       }
       return false;
