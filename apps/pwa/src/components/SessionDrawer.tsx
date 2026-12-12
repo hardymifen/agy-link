@@ -1,0 +1,1353 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { ModelUsageReport, SessionMeta, SessionSummary } from "@agy-link/protocol";
+import {
+  Archive,
+  ArchiveRestore,
+  BarChart3,
+  ChevronDown,
+  ChevronRight,
+  Ellipsis,
+  Folder,
+  FolderPlus,
+  Laptop,
+  Loader2,
+  Mail,
+  MailOpen,
+  MessagesSquare,
+  Pencil,
+  Pin,
+  PinOff,
+  Plus,
+  Search,
+  SquarePen,
+  Star,
+  StarOff,
+  Trash2,
+  X
+} from "lucide-react";
+import {
+  GlassMenu,
+  IOSButton,
+  IOSSheet,
+  ListRow,
+  ListSection,
+  SegmentedControl,
+  SheetTextButton,
+  SwipeableRow,
+  cx,
+  useLongPress,
+  type GlassMenuItem,
+  type SwipeAction
+} from "./ios";
+import { acquireTopOverlay } from "../utils/top-surface";
+
+const DEFAULT_VISIBLE_SESSIONS = 3;
+const ARCHIVE_COLOR = "color-mix(in srgb, var(--ios-blue) 32%, var(--ios-gray))";
+
+function isSessionUnread(s: SessionSummary, activeSessionId: string | null): boolean {
+  if (s.running) return false;
+  if (s.meta.markedAsUnread === true) return true;
+  return Boolean(s.unread) && s.sessionId !== activeSessionId;
+}
+
+interface SessionDrawerProps {
+  open: boolean;
+  mode?: "drawer" | "sidebar" | "page";
+  activeDeviceId?: string | null;
+  sessions: SessionSummary[];
+  activeSessionId: string | null;
+  /** Session ID currently visible for reading (null when mobile list is shown). */
+  readingSessionId?: string | null;
+  workspaceRoots: string[];
+  defaultCwd: string;
+  loading: boolean;
+  modelUsage?: ModelUsageReport | null;
+  loadingUsage?: boolean;
+  onOpenUsage?: () => void;
+  onClose: () => void;
+  onSelectSession: (session: SessionSummary) => void;
+  onCreateSession: (
+    cwd: string,
+    projectId?: string,
+    projectName?: string
+  ) => Promise<void> | void;
+  onUpdateMeta: (sessionId: string, patch: Partial<SessionMeta>) => Promise<void>;
+  onDeleteSession: (sessionId: string) => Promise<void>;
+  /** Opens the device / settings screen (avatar button in the nav bar). */
+  onOpenDevices?: () => void;
+  /** Compose button handler; falls back to creating in the selected project. */
+  onQuickNewSession?: () => void;
+  deviceName?: string | null;
+  deviceOnline?: boolean;
+  relayConnected?: boolean;
+}
+
+type FilterTab = "all" | "unread" | "starred" | "archived";
+
+type MenuAnchor = { x: number; y: number; bottom?: number };
+
+interface ProjectGroup {
+  key: string;
+  projectId?: string;
+  name: string;
+  cwd: string;
+  sessions: SessionSummary[];
+  latestAt: string;
+  hasPinned: boolean;
+  hasRunning: boolean;
+  hasUnread: boolean;
+}
+
+const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+
+/** iOS Messages-style timestamp: today → 14:05, yesterday → 昨天, this week → 星期二, else 12/3. */
+function formatListTime(iso: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  const ts = d.getTime();
+  if (Number.isNaN(ts)) return "";
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dayMs = 86_400_000;
+  if (ts >= startOfToday) {
+    return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+  if (ts >= startOfToday - dayMs) return "昨天";
+  if (ts >= startOfToday - 6 * dayMs) return WEEKDAYS[d.getDay()];
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}/${d.getDate()}`;
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function pathTail(p: string | undefined | null, segments = 2): string {
+  if (!p) return "";
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  if (parts.length === 0) return p;
+  return parts.slice(-segments).join("/");
+}
+
+function formatTokens(n?: number): string | null {
+  if (!n) return null;
+  return n > 1000 ? `${(n / 1000).toFixed(1)}k tok` : `${n} tok`;
+}
+
+function menuAlignFor(x: number): "left" | "right" {
+  return x > window.innerWidth / 2 ? "right" : "left";
+}
+
+/* ------------------------------------------------------------------ */
+/* Session row (iOS Messages style)                                    */
+/* ------------------------------------------------------------------ */
+
+interface SessionRowProps {
+  session: SessionSummary;
+  unread: boolean;
+  highlighted: boolean;
+  hoverOnlyMore: boolean;
+  onOpen: () => void;
+  onOpenMenu: (anchor: MenuAnchor, align: "left" | "right") => void;
+  onToggleUnread: () => void;
+  onTogglePin: () => void;
+  onToggleArchive: () => void;
+  onRequestDelete: () => void;
+}
+
+function SessionRow({
+  session: s,
+  unread,
+  highlighted,
+  hoverOnlyMore,
+  onOpen,
+  onOpenMenu,
+  onToggleUnread,
+  onTogglePin,
+  onToggleArchive,
+  onRequestDelete
+}: SessionRowProps) {
+  const longPress = useLongPress((pos) => onOpenMenu({ x: pos.x, y: pos.y, bottom: pos.y + 4 }, menuAlignFor(pos.x)));
+  const { consumeClick, ...pressHandlers } = longPress;
+
+  const leading: SwipeAction[] = [];
+  if (!s.running) {
+    leading.push({
+      key: "unread",
+      label: unread ? "已读" : "未读",
+      icon: unread ? <MailOpen className="w-[20px] h-[20px]" /> : <Mail className="w-[20px] h-[20px]" />,
+      color: "var(--ios-blue)",
+      onAction: onToggleUnread
+    });
+  }
+  leading.push({
+    key: "pin",
+    label: s.meta.pinned ? "取消置顶" : "置顶",
+    icon: s.meta.pinned ? <PinOff className="w-[20px] h-[20px]" /> : <Pin className="w-[20px] h-[20px]" />,
+    color: "var(--ios-orange)",
+    onAction: onTogglePin
+  });
+
+  const trailing: SwipeAction[] = [
+    {
+      key: "archive",
+      label: s.meta.archived ? "恢复" : "归档",
+      icon: s.meta.archived ? (
+        <ArchiveRestore className="w-[20px] h-[20px]" />
+      ) : (
+        <Archive className="w-[20px] h-[20px]" />
+      ),
+      color: ARCHIVE_COLOR,
+      onAction: onToggleArchive
+    },
+    {
+      key: "delete",
+      label: "删除",
+      icon: <Trash2 className="w-[20px] h-[20px]" />,
+      color: "var(--ios-red)",
+      onAction: onRequestDelete
+    }
+  ];
+
+  const subCount = s.activeSubagentCount ?? 0;
+  const taskCount = s.activeTaskCount ?? 0;
+  const hasBackgroundActivity = subCount > 0 || taskCount > 0;
+  const secondary: ReactNode[] = [];
+  if (s.running) {
+    secondary.push(
+      <span key="run" className="text-[var(--ios-green)] font-medium">
+        运行中
+      </span>
+    );
+  }
+  if (subCount > 0) {
+    secondary.push(
+      <span
+        key="sub"
+        className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full bg-[rgba(88,86,214,0.14)] dark:bg-[rgba(94,92,230,0.25)] text-[var(--ios-indigo)] font-semibold text-[11px] leading-[15px]"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-indigo)] animate-pulse" />
+        {subCount} 个子代理运行中
+      </span>
+    );
+  }
+  if (taskCount > 0) {
+    secondary.push(
+      <span key="task" className="text-[var(--ios-blue)] font-medium">
+        {taskCount} 后台任务
+      </span>
+    );
+  }
+  if (s.isCliTemp) secondary.push(<span key="cli">CLI 临时会话</span>);
+  const tail = pathTail(s.cwd || s.projectPath);
+  if (tail) secondary.push(<span key="path">{tail}</span>);
+  const tok = formatTokens(s.meta.totalTokens);
+  if (tok) secondary.push(<span key="tok" className="tabular-nums">{tok}</span>);
+
+  return (
+    <SwipeableRow leadingActions={leading} trailingActions={trailing}>
+      <div
+        role="button"
+        tabIndex={0}
+        aria-current={highlighted ? "true" : undefined}
+        {...pressHandlers}
+        onClick={() => {
+          if (consumeClick()) return;
+          onOpen();
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onOpen();
+          }
+        }}
+        className={cx(
+          "group relative flex items-stretch min-h-[64px] select-none cursor-default outline-none transition-colors",
+          "focus-visible:bg-[var(--fill-4)]",
+          highlighted ? "bg-[var(--fill-3)]" : "ios-row-press"
+        )}
+        style={{ WebkitTouchCallout: "none" }}
+      >
+        {/* Leading status slot */}
+        <span className="w-[26px] shrink-0 flex justify-center pt-[17px]" aria-hidden>
+          {s.running ? (
+            <Loader2 className="w-[14px] h-[14px] text-[var(--ios-green)] animate-spin" strokeWidth={2.6} />
+          ) : unread ? (
+            <span className="mt-[2px] w-[10px] h-[10px] rounded-full bg-[var(--ios-blue)]" />
+          ) : hasBackgroundActivity ? (
+            <Loader2 className="w-[14px] h-[14px] text-[var(--ios-indigo)] animate-spin" strokeWidth={2.4} />
+          ) : null}
+        </span>
+
+        <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-1 py-[10px] pr-1.5">
+          <span className="flex-1 min-w-0">
+            <span className="flex items-baseline gap-2 min-w-0">
+              <span
+                className={cx(
+                  "flex-1 min-w-0 truncate text-[17px] leading-[22px] tracking-[-0.02em] text-[var(--label)]",
+                  unread ? "font-semibold" : "font-normal"
+                )}
+              >
+                {s.title}
+              </span>
+              <span className="shrink-0 flex items-center gap-1 text-[15px] leading-[20px] text-[var(--label-2)] tabular-nums">
+                {s.meta.pinned && (
+                  <Pin
+                    className="w-[12px] h-[12px] text-[var(--label-3)] -rotate-45"
+                    strokeWidth={2.4}
+                    aria-label="已置顶"
+                  />
+                )}
+                {s.meta.starred && (
+                  <Star
+                    className="w-[12px] h-[12px] text-[var(--ios-orange)]"
+                    fill="currentColor"
+                    strokeWidth={2}
+                    aria-label="已收藏"
+                  />
+                )}
+                <span>{formatListTime(s.updatedAt)}</span>
+              </span>
+            </span>
+            {secondary.length > 0 && (
+              <span className="mt-[2px] flex items-center gap-1 min-w-0 text-[15px] leading-[20px] text-[var(--label-2)]">
+                <span className="truncate">
+                  {secondary.map((node, i) => (
+                    <span key={i}>
+                      {i > 0 && <span className="text-[var(--label-3)]"> · </span>}
+                      {node}
+                    </span>
+                  ))}
+                </span>
+              </span>
+            )}
+          </span>
+
+          <button
+            type="button"
+            aria-label="会话操作"
+            title="会话操作"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              const r = e.currentTarget.getBoundingClientRect();
+              onOpenMenu({ x: r.right, y: r.top, bottom: r.bottom + 4 }, "right");
+            }}
+            className={cx(
+              "ios-press shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-[var(--label-3)] active:bg-[var(--fill-3)]",
+              hoverOnlyMore &&
+                "[@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+            )}
+          >
+            <Ellipsis className="w-[18px] h-[18px]" strokeWidth={2.2} />
+          </button>
+        </span>
+      </div>
+    </SwipeableRow>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Main component                                                      */
+/* ------------------------------------------------------------------ */
+
+export function SessionDrawer({
+  open,
+  mode = "drawer",
+  activeDeviceId = null,
+  sessions,
+  activeSessionId,
+  readingSessionId,
+  workspaceRoots,
+  defaultCwd,
+  loading,
+  modelUsage = null,
+  loadingUsage = false,
+  onOpenUsage,
+  onClose,
+  onSelectSession,
+  onCreateSession,
+  onUpdateMeta,
+  onDeleteSession,
+  onOpenDevices,
+  onQuickNewSession,
+  deviceName = null,
+  deviceOnline,
+  relayConnected
+}: SessionDrawerProps) {
+  const effectiveReadingId =
+    readingSessionId !== undefined ? readingSessionId : activeSessionId;
+
+  const [query, setQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [tab, setTab] = useState<FilterTab>("all");
+  const [showCliTemp, setShowCliTemp] = useState(false);
+  const [creatingProject, setCreatingProject] = useState<string | null>(null);
+  const [selectedCwd, setSelectedCwd] = useState(defaultCwd);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [showAllByGroup, setShowAllByGroup] = useState<Record<string, boolean>>({});
+  const [menu, setMenu] = useState<{
+    sessionId: string;
+    anchor: MenuAnchor;
+    align: "left" | "right";
+  } | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const isSidebar = mode === "sidebar";
+  const isOverlay = mode === "drawer";
+
+  useEffect(() => {
+    if (!isOverlay || !open) return;
+    return acquireTopOverlay("sheet");
+  }, [isOverlay, open]);
+
+  useEffect(() => {
+    setExpandedGroups({});
+    setShowAllByGroup({});
+    setMenu(null);
+    setRenamingId(null);
+    setConfirmDeleteId(null);
+    setProjectPickerOpen(false);
+    setQuery("");
+  }, [activeDeviceId]);
+
+  const createOptions = useMemo(() => {
+    const map = new Map<
+      string,
+      { cwd: string; label: string; projectId?: string; projectName: string }
+    >();
+    for (const s of sessions) {
+      if (s.isCliTemp) continue;
+      const cwd = s.projectPath || s.cwd;
+      if (!cwd || cwd === "/") continue;
+      const pid =
+        s.projectId && s.projectId !== "default-cli-project" ? s.projectId : undefined;
+      if (!map.has(cwd)) {
+        const name = s.projectName || cwd.split(/[\\/]/).filter(Boolean).pop() || cwd;
+        map.set(cwd, { cwd, label: `${name} (${cwd})`, projectId: pid, projectName: name });
+      } else if (pid && !map.get(cwd)?.projectId) {
+        map.get(cwd)!.projectId = pid;
+      }
+    }
+    for (const r of workspaceRoots.length > 0 ? workspaceRoots : [defaultCwd]) {
+      if (!r || map.has(r)) continue;
+      const name = r.split(/[\\/]/).filter(Boolean).pop() || r;
+      map.set(r, { cwd: r, label: `${name} (${r})`, projectName: name });
+    }
+    return Array.from(map.values());
+  }, [sessions, workspaceRoots, defaultCwd]);
+
+  useEffect(() => {
+    if (createOptions.length > 0 && !createOptions.some((o) => o.cwd === selectedCwd)) {
+      setSelectedCwd(createOptions[0].cwd);
+    } else if (!selectedCwd && defaultCwd) {
+      setSelectedCwd(defaultCwd);
+    }
+  }, [createOptions, defaultCwd]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (tab === "archived") {
+        if (!s.meta.archived) return false;
+      } else {
+        if (s.meta.archived) return false;
+      }
+      if (tab === "unread" && !isSessionUnread(s, effectiveReadingId)) return false;
+      if (tab === "starred" && !s.meta.starred) return false;
+      if (!showCliTemp && s.isCliTemp && s.sessionId !== activeSessionId) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        s.title.toLowerCase().includes(q) ||
+        (s.projectName ?? "").toLowerCase().includes(q) ||
+        s.cwd.toLowerCase().includes(q) ||
+        s.sessionId.toLowerCase().includes(q)
+      );
+    });
+  }, [sessions, query, tab, showCliTemp, activeSessionId, effectiveReadingId]);
+
+  const unreadCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          !s.meta.archived &&
+          (!s.isCliTemp || s.sessionId === activeSessionId) &&
+          isSessionUnread(s, effectiveReadingId)
+      ).length,
+    [sessions, activeSessionId, effectiveReadingId]
+  );
+
+  const groups = useMemo<ProjectGroup[]>(() => {
+    const map = new Map<string, ProjectGroup>();
+    for (const s of filtered) {
+      const name = s.projectName || "未分类项目";
+      const cwd = s.projectPath || s.cwd || defaultCwd;
+      const pid =
+        s.projectId && s.projectId !== "default-cli-project" ? s.projectId : undefined;
+      const key = pid ? `pid:${pid}` : `name:${name}:${cwd}`;
+
+      const existing = map.get(key);
+      const isUnread = isSessionUnread(s, effectiveReadingId);
+      if (!existing) {
+        map.set(key, {
+          key,
+          projectId: pid,
+          name,
+          cwd,
+          sessions: [s],
+          latestAt: s.updatedAt,
+          hasPinned: Boolean(s.meta.pinned),
+          hasRunning: Boolean(s.running),
+          hasUnread: isUnread
+        });
+      } else {
+        existing.sessions.push(s);
+        if (!existing.projectId && pid) existing.projectId = pid;
+        if (s.updatedAt > existing.latestAt) existing.latestAt = s.updatedAt;
+        if (s.meta.pinned) existing.hasPinned = true;
+        if (s.running) existing.hasRunning = true;
+        if (isUnread) existing.hasUnread = true;
+      }
+    }
+
+    const list = Array.from(map.values());
+    for (const g of list) {
+      g.sessions.sort((a, b) => {
+        const pinDiff = Number(Boolean(b.meta.pinned)) - Number(Boolean(a.meta.pinned));
+        if (pinDiff !== 0) return pinDiff;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+    }
+    list.sort((a, b) => {
+      if (a.hasRunning !== b.hasRunning) return a.hasRunning ? -1 : 1;
+      if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
+      return b.latestAt.localeCompare(a.latestAt);
+    });
+    return list;
+  }, [filtered, defaultCwd, effectiveReadingId]);
+
+  // Auto-expand active project + top 3 projects by default
+  const isGroupExpanded = (g: ProjectGroup, idx: number): boolean => {
+    if (query.trim()) return true;
+    if (g.key in expandedGroups) return expandedGroups[g.key];
+    const containsActive = g.sessions.some((s) => s.sessionId === activeSessionId);
+    if (containsActive) return true;
+    return idx < 3;
+  };
+
+  const toggleGroup = (key: string, current: boolean) => {
+    setExpandedGroups((prev) => ({ ...prev, [key]: !current }));
+  };
+
+  const cliTempCount = useMemo(
+    () => sessions.filter((s) => s.isCliTemp && !s.meta.archived).length,
+    [sessions]
+  );
+
+  const quotaPills = useMemo(() => {
+    if (!modelUsage?.quotaGroups?.length) return [];
+    const pills: Array<{
+      id: string;
+      label: string;
+      pct: number;
+      dotColor: string;
+    }> = [];
+    for (const g of modelUsage.quotaGroups) {
+      if (!g.buckets || g.buckets.length === 0) continue;
+      let minFrac = 1;
+      for (const b of g.buckets) {
+        if (typeof b.remainingFraction === "number") {
+          minFrac = Math.min(minFrac, Math.max(0, Math.min(1, b.remainingFraction)));
+        }
+      }
+      const lower = g.name.toLowerCase();
+      const short = lower.includes("gemini")
+        ? "Gemini"
+        : lower.includes("claude")
+          ? "Claude"
+          : g.source === "codex"
+            ? "Codex"
+            : g.name;
+      const pct = Math.round(minFrac * 100);
+      const dotColor =
+        minFrac < 0.15
+          ? "var(--ios-red)"
+          : minFrac < 0.4
+            ? "var(--ios-orange)"
+            : "var(--ios-green)";
+      pills.push({ id: g.id, label: short, pct, dotColor });
+    }
+    return pills;
+  }, [modelUsage]);
+
+  const composeLongPress = useLongPressSafe(() => setProjectPickerOpen(true));
+
+  if (mode === "drawer" && !open) return null;
+
+  /* ---------------- actions ---------------- */
+  const createIn = async (cwd: string, projectId?: string, projectName?: string) => {
+    setCreatingProject(cwd);
+    try {
+      await onCreateSession(cwd, projectId, projectName);
+      if (isOverlay) onClose();
+    } finally {
+      setCreatingProject(null);
+    }
+  };
+
+  const handleCompose = () => {
+    if (creatingProject !== null) return;
+    if (onQuickNewSession) {
+      onQuickNewSession();
+      if (isOverlay) onClose();
+      return;
+    }
+    const target = selectedCwd || createOptions[0]?.cwd || defaultCwd;
+    const opt = createOptions.find((o) => o.cwd === target);
+    void createIn(target, opt?.projectId, opt?.projectName);
+  };
+
+  const openSession = (s: SessionSummary) => {
+    onSelectSession(s);
+    if (isOverlay) onClose();
+  };
+
+  const toggleUnread = (s: SessionSummary) => {
+    const unread = isSessionUnread(s, effectiveReadingId);
+    void onUpdateMeta(s.sessionId, { markedAsUnread: !unread });
+  };
+  const togglePin = (s: SessionSummary) => {
+    void onUpdateMeta(s.sessionId, { pinned: !s.meta.pinned });
+  };
+  const toggleStar = (s: SessionSummary) => {
+    void onUpdateMeta(s.sessionId, { starred: !s.meta.starred });
+  };
+  const toggleArchive = (s: SessionSummary) => {
+    void onUpdateMeta(s.sessionId, { archived: !s.meta.archived });
+  };
+  const startRename = (s: SessionSummary) => {
+    setRenameDraft(s.meta.customTitle || s.title);
+    setRenamingId(s.sessionId);
+  };
+  const submitRename = () => {
+    if (!renamingId) return;
+    void onUpdateMeta(renamingId, { customTitle: renameDraft.trim() });
+    setRenamingId(null);
+  };
+  const confirmDelete = async () => {
+    if (!confirmDeleteId) return;
+    const id = confirmDeleteId;
+    setDeletingId(id);
+    try {
+      await onDeleteSession(id);
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const menuSession = menu ? sessions.find((x) => x.sessionId === menu.sessionId) ?? null : null;
+  const renameSession = renamingId ? sessions.find((x) => x.sessionId === renamingId) ?? null : null;
+  const deleteSession = confirmDeleteId
+    ? sessions.find((x) => x.sessionId === confirmDeleteId) ?? null
+    : null;
+
+  const menuItems: GlassMenuItem[] = (() => {
+    if (!menuSession) return [];
+    const s = menuSession;
+    const unread = isSessionUnread(s, effectiveReadingId);
+    const iconCls = "w-[19px] h-[19px]";
+    return [
+      {
+        key: "rename",
+        label: "重命名",
+        icon: <Pencil className={iconCls} />,
+        onSelect: () => startRename(s)
+      },
+      {
+        key: "star",
+        label: s.meta.starred ? "取消收藏" : "收藏",
+        icon: s.meta.starred ? <StarOff className={iconCls} /> : <Star className={iconCls} />,
+        onSelect: () => toggleStar(s)
+      },
+      {
+        key: "pin",
+        label: s.meta.pinned ? "取消置顶" : "置顶",
+        icon: s.meta.pinned ? <PinOff className={iconCls} /> : <Pin className={iconCls} />,
+        onSelect: () => togglePin(s)
+      },
+      {
+        key: "unread",
+        label: unread ? "标为已读" : "标为未读",
+        icon: unread ? <MailOpen className={iconCls} /> : <Mail className={iconCls} />,
+        disabled: Boolean(s.running),
+        onSelect: () => toggleUnread(s)
+      },
+      {
+        key: "archive",
+        label: s.meta.archived ? "恢复" : "归档",
+        icon: s.meta.archived ? (
+          <ArchiveRestore className={iconCls} />
+        ) : (
+          <Archive className={iconCls} />
+        ),
+        onSelect: () => toggleArchive(s)
+      },
+      {
+        key: "delete",
+        label: "删除",
+        icon: <Trash2 className={iconCls} />,
+        destructive: true,
+        dividerBefore: true,
+        onSelect: () => setConfirmDeleteId(s.sessionId)
+      }
+    ];
+  })();
+
+  /* ---------------- nav bar ---------------- */
+  const online = Boolean(deviceOnline) && relayConnected !== false;
+  const deviceInitial = deviceName?.trim().charAt(0).toUpperCase() || "";
+
+  const avatarButton = onOpenDevices ? (
+    <button
+      type="button"
+      onClick={onOpenDevices}
+      aria-label={deviceName ? `设备：${deviceName}（${online ? "在线" : "离线"}）` : "设备与设置"}
+      title={deviceName ? `${deviceName} · ${online ? "在线" : "离线"}` : "设备与设置"}
+      className="ios-press relative w-11 h-11 flex items-center justify-center shrink-0"
+    >
+      <span
+        className="w-[30px] h-[30px] rounded-full flex items-center justify-center text-white text-[13px] font-semibold"
+        style={{ background: "linear-gradient(180deg, #A6ABB7 0%, #868A96 100%)" }}
+      >
+        {deviceInitial || <Laptop className="w-[16px] h-[16px]" strokeWidth={2.2} />}
+      </span>
+      <span
+        aria-hidden
+        className="absolute right-[6px] bottom-[7px] w-[11px] h-[11px] rounded-full border-2 border-[var(--bg-grouped)]"
+        style={{ background: online ? "var(--ios-green)" : "var(--ios-gray)" }}
+      />
+    </button>
+  ) : null;
+
+  const composeButton = (
+    <button
+      type="button"
+      aria-label="新建对话"
+      title="新建对话（长按选择项目）"
+      disabled={creatingProject !== null}
+      {...composeLongPress.handlers}
+      onClick={() => {
+        if (composeLongPress.consumeClick()) return;
+        handleCompose();
+      }}
+      className="ios-press w-11 h-11 rounded-full flex items-center justify-center text-[var(--ios-blue)] disabled:opacity-35 shrink-0"
+      style={{ WebkitTouchCallout: "none" }}
+    >
+      {creatingProject !== null ? (
+        <Loader2 className="w-[20px] h-[20px] animate-spin" />
+      ) : (
+        <SquarePen className="w-[22px] h-[22px]" strokeWidth={1.9} />
+      )}
+    </button>
+  );
+
+  const showGlassBar = isSidebar || collapsed;
+
+  const navBar = (
+    <header
+      className={cx(
+        "absolute top-0 inset-x-0 z-20 transition-[background-color,box-shadow] duration-200 bg-[var(--bg-grouped)]",
+        showGlassBar && "ios-hairline-b"
+      )}
+      style={{ paddingTop: isSidebar ? undefined : "env(safe-area-inset-top, 0px)" }}
+    >
+      <div className="relative h-11 px-1.5 flex items-center justify-between gap-1">
+        <div className="flex items-center min-w-0">
+          {isOverlay ? (
+            <SheetTextButton onClick={onClose}>关闭</SheetTextButton>
+          ) : isSidebar ? (
+            <h2 className="pl-2.5 ios-headline text-[var(--label)] truncate">对话</h2>
+          ) : null}
+        </div>
+        {!isSidebar && (
+          <div
+            className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 ios-headline text-[var(--label)] transition-opacity duration-200"
+            style={{ opacity: collapsed ? 1 : 0 }}
+            aria-hidden={!collapsed}
+          >
+            对话
+          </div>
+        )}
+        <div className="flex items-center justify-end shrink-0">
+          {avatarButton}
+          {composeButton}
+        </div>
+      </div>
+    </header>
+  );
+
+  /* ---------------- list content ---------------- */
+  const sectionMx = isSidebar ? "mx-3" : "mx-4";
+  const hasQuery = Boolean(query.trim());
+  const showSearchCancel = !isSidebar && (searchFocused || hasQuery);
+
+  const searchField = (
+    <div className={cx("flex items-center gap-2 pb-2.5", isSidebar ? "px-3 pt-2" : "px-4")}>
+      <label className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--fill-3)] flex items-center gap-1.5 pl-2 pr-1 cursor-text">
+        <Search className="w-[17px] h-[17px] text-[var(--label-2)] shrink-0" strokeWidth={2.2} />
+        <input
+          ref={searchRef}
+          type="search"
+          inputMode="search"
+          enterKeyHint="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => setSearchFocused(false)}
+          placeholder="搜索"
+          aria-label="搜索对话"
+          className="flex-1 min-w-0 h-full bg-transparent outline-none border-0 text-[17px] leading-[22px] tracking-[-0.02em] text-[var(--label)] placeholder:text-[var(--label-2)] [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
+        />
+        {query && (
+          <button
+            type="button"
+            aria-label="清除搜索"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => setQuery("")}
+            className="w-7 h-7 flex items-center justify-center shrink-0"
+          >
+            <span className="w-[17px] h-[17px] rounded-full bg-[var(--label-3)] flex items-center justify-center">
+              <X className="w-[11px] h-[11px] text-[var(--bg-grouped-2)]" strokeWidth={3.2} />
+            </span>
+          </button>
+        )}
+      </label>
+      {showSearchCancel && (
+        <button
+          type="button"
+          onPointerDown={(e) => e.preventDefault()}
+          onClick={() => {
+            setQuery("");
+            searchRef.current?.blur();
+            setSearchFocused(false);
+          }}
+          className="ios-press h-9 pl-1 ios-body text-[var(--ios-blue)] shrink-0 ios-anim-fade"
+        >
+          取消
+        </button>
+      )}
+    </div>
+  );
+
+  const filterControl = (
+    <div className={cx("pb-2", isSidebar ? "px-3" : "px-4")}>
+      <SegmentedControl<FilterTab>
+        value={tab}
+        onChange={setTab}
+        options={[
+          { value: "all", label: "全部" },
+          { value: "unread", label: "未读", badge: unreadCount },
+          { value: "starred", label: "收藏" },
+          { value: "archived", label: "归档" }
+        ]}
+      />
+    </div>
+  );
+
+  const newInProjectRow = (
+    <div className={cx("pb-1", isSidebar ? "px-3" : "px-4")}>
+      <button
+        type="button"
+        onClick={() => setProjectPickerOpen(true)}
+        disabled={creatingProject !== null}
+        className="ios-press h-9 -ml-0.5 px-0.5 inline-flex items-center gap-1.5 text-[15px] text-[var(--ios-blue)] disabled:opacity-40"
+      >
+        <FolderPlus className="w-[17px] h-[17px]" strokeWidth={2} />
+        <span>新建到项目…</span>
+      </button>
+    </div>
+  );
+
+  const skeleton = (
+    <section className={cx(sectionMx, "mt-4")} aria-busy="true" aria-label="正在加载对话">
+      <div className="px-4 pb-1.5 pt-1">
+        <span className="block h-3 w-24 rounded agy-skeleton" />
+      </div>
+      <div className="rounded-[10px] bg-[var(--bg-grouped-2)] overflow-hidden ios-list-group">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="flex items-stretch min-h-[64px]">
+            <span className="w-[26px] shrink-0" />
+            <span className="ios-list-row-body flex-1 min-w-0 py-3 pr-4 flex flex-col justify-center gap-2">
+              <span className="flex items-center gap-3">
+                <span
+                  className="h-[14px] rounded-full agy-skeleton"
+                  style={{ width: `${[62, 48, 70, 55, 40, 66][i]}%` }}
+                />
+                <span className="ml-auto h-[12px] w-9 rounded-full agy-skeleton" />
+              </span>
+              <span
+                className="h-[12px] rounded-full agy-skeleton"
+                style={{ width: `${[38, 52, 30, 44, 58, 34][i]}%` }}
+              />
+            </span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+
+  const emptyFootnote = hasQuery
+    ? `没有与“${query.trim()}”匹配的对话`
+    : tab === "unread"
+      ? "所有对话都已读"
+      : tab === "starred"
+        ? "长按对话并选择“收藏”即可在这里找到"
+        : tab === "archived"
+          ? "向左轻扫对话即可归档"
+          : "轻点右上角的新建按钮开始一段对话";
+
+  const emptyState = (
+    <div className="flex flex-col items-center text-center px-10 pt-16 pb-10 ios-anim-fade">
+      <MessagesSquare className="w-[52px] h-[52px] text-[var(--label-3)]" strokeWidth={1.5} />
+      <div className="mt-4 ios-title3 text-[var(--label)]">暂无对话</div>
+      <div className="mt-1.5 ios-footnote text-[var(--label-2)] max-w-[260px]">{emptyFootnote}</div>
+      {!hasQuery && tab === "all" && (
+        <IOSButton
+          variant="tinted"
+          size="sm"
+          className="mt-5"
+          disabled={creatingProject !== null}
+          onClick={handleCompose}
+        >
+          <SquarePen className="w-[15px] h-[15px]" />
+          新建对话
+        </IOSButton>
+      )}
+    </div>
+  );
+
+  const groupSections = groups.map((g, gIdx) => {
+    const expanded = isGroupExpanded(g, gIdx);
+    const canFoldSessions = !hasQuery && g.sessions.length > DEFAULT_VISIBLE_SESSIONS;
+    const isShowingAll = !canFoldSessions || Boolean(showAllByGroup[g.key]);
+
+    let visibleSessions = g.sessions;
+    let hiddenSessions: SessionSummary[] = [];
+    if (!isShowingAll) {
+      const vis: SessionSummary[] = [];
+      const hid: SessionSummary[] = [];
+      g.sessions.forEach((s, idx) => {
+        if (
+          idx < DEFAULT_VISIBLE_SESSIONS ||
+          s.sessionId === activeSessionId ||
+          Boolean(s.running)
+        ) {
+          vis.push(s);
+        } else {
+          hid.push(s);
+        }
+      });
+      visibleSessions = vis;
+      hiddenSessions = hid;
+    }
+    const hiddenUnreadCount = hiddenSessions.filter((s) =>
+      isSessionUnread(s, effectiveReadingId)
+    ).length;
+    const showFoldRow = canFoldSessions && (!isShowingAll ? hiddenSessions.length > 0 : true);
+
+    return (
+      <section key={g.key} className={cx(sectionMx, gIdx === 0 ? "mt-3" : expanded ? "mt-5" : "mt-1")}>
+        <div className="flex items-center h-11 -mb-1">
+          <button
+            type="button"
+            onClick={() => toggleGroup(g.key, expanded)}
+            aria-expanded={expanded}
+            className="flex-1 min-w-0 h-full pl-4 flex items-center gap-1.5 text-left"
+          >
+            <span className="ios-section-header truncate" style={{ textTransform: "none" }}>
+              {g.name}
+            </span>
+            {g.hasRunning ? (
+              <span
+                aria-label="有对话运行中"
+                className="w-[7px] h-[7px] rounded-full bg-[var(--ios-green)] animate-pulse shrink-0"
+              />
+            ) : g.hasUnread ? (
+              <span aria-label="有未读" className="w-[7px] h-[7px] rounded-full bg-[var(--ios-blue)] shrink-0" />
+            ) : null}
+            <span className="ios-footnote text-[var(--label-3)] tabular-nums shrink-0">
+              {g.sessions.length}
+            </span>
+            <ChevronDown
+              className={cx(
+                "ml-auto w-[16px] h-[16px] text-[var(--label-3)] shrink-0 transition-transform duration-200",
+                !expanded && "-rotate-90"
+              )}
+              strokeWidth={2.4}
+            />
+          </button>
+          <button
+            type="button"
+            disabled={creatingProject !== null}
+            aria-label={`在「${g.name}」下新建对话`}
+            title={`在「${g.name}」下新建对话`}
+            onClick={() => void createIn(g.cwd, g.projectId, g.name)}
+            className="ios-press w-11 h-11 -mr-1.5 flex items-center justify-center text-[var(--ios-blue)] disabled:opacity-35 shrink-0"
+          >
+            {creatingProject === g.cwd ? (
+              <Loader2 className="w-[18px] h-[18px] animate-spin" />
+            ) : (
+              <Plus className="w-[20px] h-[20px]" strokeWidth={2.2} />
+            )}
+          </button>
+        </div>
+
+        {expanded && (
+          <div className="rounded-[10px] bg-[var(--bg-grouped-2)] overflow-hidden ios-list-group">
+            {visibleSessions.map((s) => {
+              const unread = isSessionUnread(s, effectiveReadingId);
+              return (
+                <SessionRow
+                  key={s.sessionId}
+                  session={s}
+                  unread={unread}
+                  highlighted={isSidebar && s.sessionId === activeSessionId}
+                  hoverOnlyMore={isSidebar}
+                  onOpen={() => openSession(s)}
+                  onOpenMenu={(anchor, align) => setMenu({ sessionId: s.sessionId, anchor, align })}
+                  onToggleUnread={() => toggleUnread(s)}
+                  onTogglePin={() => togglePin(s)}
+                  onToggleArchive={() => toggleArchive(s)}
+                  onRequestDelete={() => setConfirmDeleteId(s.sessionId)}
+                />
+              );
+            })}
+            {showFoldRow && (
+              <button
+                type="button"
+                onClick={() =>
+                  setShowAllByGroup((prev) => ({ ...prev, [g.key]: !isShowingAll }))
+                }
+                className="ios-list-row ios-row-press w-full min-h-[44px] pl-[26px] flex items-center text-left"
+              >
+                <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-1.5 pr-4 py-[11px] self-stretch text-[15px] text-[var(--ios-blue)]">
+                  {!isShowingAll ? (
+                    <>
+                      <span className="truncate">展开其余 {hiddenSessions.length} 个对话</span>
+                      {hiddenUnreadCount > 0 && (
+                        <span className="shrink-0 inline-flex items-center gap-1 text-[var(--label-2)] tabular-nums">
+                          <span className="w-[7px] h-[7px] rounded-full bg-[var(--ios-blue)]" />
+                          {hiddenUnreadCount} 未读
+                        </span>
+                      )}
+                      <ChevronDown className="ml-auto w-[16px] h-[16px] shrink-0" strokeWidth={2.4} />
+                    </>
+                  ) : (
+                    <>
+                      <span className="truncate">收起，仅显示最近 {DEFAULT_VISIBLE_SESSIONS} 条</span>
+                      <ChevronDown className="ml-auto w-[16px] h-[16px] shrink-0 rotate-180" strokeWidth={2.4} />
+                    </>
+                  )}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
+      </section>
+    );
+  });
+
+  const cliToggle =
+    cliTempCount > 0 ? (
+      <div className="flex justify-center pt-5">
+        <button
+          type="button"
+          onClick={() => setShowCliTemp((v) => !v)}
+          title="显示或隐藏无标题的 CLI 临时探测会话"
+          className="ios-press min-h-[44px] px-4 ios-footnote text-[var(--ios-blue)] tabular-nums"
+        >
+          {showCliTemp ? `隐藏 CLI 临时会话（${cliTempCount}）` : `显示 CLI 临时会话（${cliTempCount}）`}
+        </button>
+      </div>
+    ) : null;
+
+  /* ---------------- usage footer ---------------- */
+  const usageFooter = onOpenUsage ? (
+    <div
+      className="absolute bottom-0 inset-x-0 z-20 ios-glass-grouped ios-hairline-t"
+      style={{
+        paddingBottom: isSidebar ? undefined : "env(safe-area-inset-bottom, 0px)"
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => {
+          if (isOverlay) onClose();
+          onOpenUsage();
+        }}
+        className="ios-row-press w-full h-12 px-4 flex items-center gap-2 text-left"
+      >
+        <BarChart3 className="w-[19px] h-[19px] text-[var(--ios-blue)] shrink-0" strokeWidth={2} />
+        <span className="ios-subhead text-[var(--label)] shrink-0">用量</span>
+        <span className="flex-1 min-w-0 flex items-center justify-end gap-1.5 overflow-hidden">
+          {quotaPills.length > 0 ? (
+            quotaPills.slice(0, isSidebar ? 2 : 3).map((p) => (
+              <span
+                key={p.id}
+                className="inline-flex items-center gap-1 h-6 px-2 rounded-full bg-[var(--fill-3)] text-[12px] text-[var(--label-2)] tabular-nums whitespace-nowrap shrink-0"
+              >
+                <span className="w-[6px] h-[6px] rounded-full" style={{ background: p.dotColor }} />
+                <span>{p.label}</span>
+                <span className="font-semibold text-[var(--label)]">{p.pct}%</span>
+              </span>
+            ))
+          ) : (
+            <span className="ios-footnote text-[var(--label-2)] inline-flex items-center gap-1.5">
+              {loadingUsage && <Loader2 className="w-[13px] h-[13px] animate-spin" />}
+              {loadingUsage ? "同步中" : "查看明细"}
+            </span>
+          )}
+        </span>
+        <ChevronRight className="w-[17px] h-[17px] text-[var(--label-3)] shrink-0" strokeWidth={2.4} />
+      </button>
+    </div>
+  ) : null;
+
+  const topPad = isSidebar ? "44px" : "calc(env(safe-area-inset-top, 0px) + 44px)";
+  const bottomPad = onOpenUsage
+    ? isSidebar
+      ? "64px"
+      : "calc(env(safe-area-inset-bottom, 0px) + 68px)"
+    : isSidebar
+      ? "16px"
+      : "calc(env(safe-area-inset-bottom, 0px) + 24px)";
+
+  const showSkeleton = loading && groups.length === 0;
+  const showEmpty = !loading && groups.length === 0;
+
+  const panelBody = (
+    <div
+      className={cx(
+        "relative h-full flex flex-col bg-[var(--bg-grouped)] overflow-hidden",
+        isSidebar ? "w-[320px] shrink-0" : isOverlay ? "w-[86%] max-w-sm shadow-2xl" : "w-full"
+      )}
+    >
+      {navBar}
+
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          if (isSidebar) return;
+          const next = e.currentTarget.scrollTop > 36;
+          if (next !== collapsed) setCollapsed(next);
+        }}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
+        style={{ paddingTop: topPad, paddingBottom: bottomPad }}
+      >
+        {!isSidebar && (
+          <h1 className="px-4 pt-0.5 pb-2 ios-large-title text-[var(--label)]">对话</h1>
+        )}
+        {searchField}
+        {filterControl}
+        {newInProjectRow}
+
+        {showSkeleton && skeleton}
+        {showEmpty && emptyState}
+        {groupSections}
+        {cliToggle}
+      </div>
+
+      {usageFooter}
+
+      {isSidebar && (
+        <span
+          aria-hidden
+          className="absolute top-0 right-0 bottom-0 w-[0.5px] z-30 bg-[var(--separator)]"
+        />
+      )}
+    </div>
+  );
+
+  /* ---------------- sheets & menus (portals) ---------------- */
+  const overlays = (
+    <>
+      <GlassMenu
+        open={Boolean(menu && menuSession)}
+        onClose={() => setMenu(null)}
+        anchor={menu?.anchor ?? null}
+        align={menu?.align ?? "right"}
+        header={menuSession ? <span className="block truncate">{menuSession.title}</span> : undefined}
+        items={menuItems}
+      />
+
+      <IOSSheet
+        open={Boolean(renamingId)}
+        onClose={() => setRenamingId(null)}
+        title="重命名对话"
+        grouped
+        maxHeight="70dvh"
+        left={<SheetTextButton onClick={() => setRenamingId(null)}>取消</SheetTextButton>}
+        right={
+          <SheetTextButton bold onClick={submitRename}>
+            完成
+          </SheetTextButton>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitRename();
+          }}
+          className="pt-3"
+        >
+          <ListSection footer="留空并完成即可恢复默认标题。桌面端将同步更新。">
+            <div className="flex items-center min-h-[44px] pl-4 pr-2">
+              <input
+                type="text"
+                autoFocus
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                placeholder={renameSession?.title || "对话标题"}
+                enterKeyHint="done"
+                className="flex-1 min-w-0 h-11 bg-transparent outline-none border-0 text-[17px] tracking-[-0.02em] text-[var(--label)] placeholder:text-[var(--label-3)]"
+              />
+              {renameDraft && (
+                <button
+                  type="button"
+                  aria-label="清除"
+                  onClick={() => setRenameDraft("")}
+                  className="w-8 h-8 flex items-center justify-center shrink-0"
+                >
+                  <span className="w-[17px] h-[17px] rounded-full bg-[var(--label-3)] flex items-center justify-center">
+                    <X className="w-[11px] h-[11px] text-[var(--bg-grouped-2)]" strokeWidth={3.2} />
+                  </span>
+                </button>
+              )}
+            </div>
+          </ListSection>
+          <button type="submit" className="hidden" aria-hidden tabIndex={-1} />
+        </form>
+      </IOSSheet>
+
+      <IOSSheet
+        open={Boolean(confirmDeleteId)}
+        onClose={() => {
+          if (!deletingId) setConfirmDeleteId(null);
+        }}
+        grouped
+        maxHeight="60dvh"
+      >
+        <div className="px-4 pt-2">
+          <div className="text-center px-4 pb-4">
+            <div className="ios-headline text-[var(--label)]">删除这个对话？</div>
+            <div className="mt-1 ios-footnote text-[var(--label-2)]">
+              {deleteSession ? `“${deleteSession.title}”` : "此对话"}
+              将被永久删除，桌面端同步删除，无法撤销。
+            </div>
+          </div>
+          <div className="space-y-2">
+            <IOSButton
+              variant="destructive"
+              disabled={Boolean(deletingId)}
+              onClick={() => void confirmDelete()}
+            >
+              {deletingId ? (
+                <Loader2 className="w-[18px] h-[18px] animate-spin" />
+              ) : (
+                <Trash2 className="w-[18px] h-[18px]" />
+              )}
+              确认删除
+            </IOSButton>
+            <IOSButton
+              variant="gray"
+              disabled={Boolean(deletingId)}
+              onClick={() => setConfirmDeleteId(null)}
+            >
+              取消
+            </IOSButton>
+          </div>
+        </div>
+      </IOSSheet>
+
+      <IOSSheet
+        open={projectPickerOpen}
+        onClose={() => setProjectPickerOpen(false)}
+        title="新建对话到…"
+        grouped
+        maxHeight="80dvh"
+        left={<SheetTextButton onClick={() => setProjectPickerOpen(false)}>取消</SheetTextButton>}
+      >
+        <div className="pt-2 pb-2">
+          {createOptions.length === 0 ? (
+            <div className="px-8 py-10 text-center ios-footnote text-[var(--label-2)]">
+              暂无可用项目目录
+            </div>
+          ) : (
+            <ListSection header="选择项目" footer="新对话将在所选项目目录下启动。">
+              {createOptions.map((opt) => (
+                <ListRow
+                  key={opt.cwd}
+                  icon={<Folder className="w-[17px] h-[17px]" strokeWidth={2.2} />}
+                  iconBg="bg-[var(--ios-blue)]"
+                  title={opt.projectName}
+                  subtitle={opt.cwd}
+                  disabled={creatingProject !== null}
+                  accessory={
+                    creatingProject === opt.cwd ? (
+                      <Loader2 className="w-[17px] h-[17px] text-[var(--label-2)] animate-spin shrink-0" />
+                    ) : opt.cwd === selectedCwd ? (
+                      <span className="ios-footnote text-[var(--label-2)] shrink-0">上次</span>
+                    ) : undefined
+                  }
+                  chevron
+                  onClick={async () => {
+                    setSelectedCwd(opt.cwd);
+                    try {
+                      await createIn(opt.cwd, opt.projectId, opt.projectName);
+                    } finally {
+                      setProjectPickerOpen(false);
+                    }
+                  }}
+                />
+              ))}
+            </ListSection>
+          )}
+        </div>
+      </IOSSheet>
+    </>
+  );
+
+  if (mode === "sidebar" || mode === "page") {
+    return (
+      <>
+        {panelBody}
+        {overlays}
+      </>
+    );
+  }
+
+  return (
+    <div className="fixed inset-0 z-40 flex">
+      {panelBody}
+      <div className="flex-1 bg-black/35 ios-anim-fade" onClick={onClose} aria-hidden />
+      {overlays}
+    </div>
+  );
+}
+
+/**
+ * Wrapper around the shared long-press hook that separates DOM handlers from
+ * `consumeClick` so they can be spread onto a button.
+ */
+function useLongPressSafe(cb: () => void) {
+  const lp = useLongPress(() => cb());
+  const { consumeClick, ...handlers } = lp;
+  return { handlers, consumeClick };
+}

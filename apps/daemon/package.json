@@ -1,0 +1,27 @@
+{
+  "name": "@agy-link/daemon",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "agy-link": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx watch src/index.ts start",
+    "start": "node dist/index.js start",
+    "test": "tsc -p tsconfig.json && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@agy-link/protocol": "workspace:*",
+    "qrcode-terminal": "^0.12.0",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/qrcode-terminal": "^0.12.2",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.3"
+  }
+}

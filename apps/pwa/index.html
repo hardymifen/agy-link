@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" id="agy-theme-color" content="#ffffff" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="AgyLink" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg?v=2" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=2" />
+    <title>AgyLink · Antigravity 多端控制台</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("agy_link_theme_v1") || "system";
+          var d = t === "dark" || (t === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          if (d) document.documentElement.classList.add("dark");
+          var hasPin = false;
+          try { hasPin = Boolean(localStorage.getItem("agy_link_pin_hash_v1")); } catch (e) {}
+          var hasPaired = false;
+          try {
+            var devs = JSON.parse(localStorage.getItem("agy_link_paired_devices_v1") || "[]");
+            hasPaired = Array.isArray(devs) && devs.length > 0;
+          } catch (e) {}
+          var lastView = "";
+          try { lastView = localStorage.getItem("agy_link_last_mobile_view_v1") || ""; } catch (e) {}
+          var hasSessionParam = false;
+          try { hasSessionParam = new URLSearchParams(window.location.search).has("session"); } catch (e) {}
+          var isGroupedLanding = !d && !hasPin && hasPaired && window.innerWidth < 1024 && lastView !== "chat" && !hasSessionParam;
+          var bg = d ? "#000000" : (isGroupedLanding ? "#f2f2f7" : "#ffffff");
+          document.documentElement.style.setProperty("--agy-base-top-bg", bg);
+          document.documentElement.style.setProperty("--agy-effective-top-bg", bg);
+          document.documentElement.style.backgroundColor = bg;
+          var tc = document.getElementById("agy-theme-color");
+          if (tc) tc.setAttribute("content", bg);
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      #agy-boot-splash {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        background: var(--agy-base-top-bg, #ffffff);
+        color: #000000;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        padding: env(safe-area-inset-top, 0px) 24px env(safe-area-inset-bottom, 0px);
+      }
+      html.dark #agy-boot-splash {
+        background: #000000;
+        color: #ffffff;
+      }
+      .agy-boot-icon {
+        width: 72px;
+        height: 72px;
+        border-radius: 16px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+      }
+      .agy-boot-title {
+        display: none;
+      }
+      .agy-boot-sub {
+        font-size: 13px;
+        color: rgba(60, 60, 67, 0.6);
+      }
+      html.dark .agy-boot-sub {
+        color: rgba(235, 235, 245, 0.6);
+      }
+      .agy-boot-track {
+        width: 112px;
+        height: 3px;
+        border-radius: 999px;
+        background: rgba(118, 118, 128, 0.16);
+        overflow: hidden;
+      }
+      html.dark .agy-boot-track {
+        background: rgba(118, 118, 128, 0.3);
+      }
+      .agy-boot-bar {
+        width: 40%;
+        height: 100%;
+        border-radius: 999px;
+        background: #007aff;
+        animation: agy-boot-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+      html.dark .agy-boot-bar {
+        background: #0a84ff;
+      }
+      @keyframes agy-boot-slide {
+        0% { transform: translateX(-120%); }
+        100% { transform: translateX(260%); }
+      }
+      @keyframes agy-boot-pulse {
+        0%, 100% { transform: scale(1); opacity: 1; }
+        50% { transform: scale(0.96); opacity: 0.88; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .agy-boot-icon, .agy-boot-bar { animation: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div id="agy-boot-splash">
+        <img class="agy-boot-icon" src="./icons/icon-192.png?v=2" alt="AgyLink" width="72" height="72" />
+        <div class="agy-boot-title">AgyLink</div>
+        <div class="agy-boot-track"><div class="agy-boot-bar"></div></div>
+        <div class="agy-boot-sub">正在加载…</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

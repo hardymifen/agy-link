@@ -1,0 +1,784 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import readline from "node:readline";
+import crypto from "node:crypto";
+import type {
+  ExecPolicy,
+  ModelOption,
+  PermissionRequestEvent,
+  PromptImage,
+  SessionConfigState,
+  SlashCommandItem,
+  ThoughtLevel
+} from "@agy-link/protocol";
+import { SessionMetaStore } from "./config.js";
+import { NotifierService } from "./notifier.js";
+
+export interface AcpSessionInfo {
+  sessionId: string;
+  cwd: string;
+  title: string;
+  updatedAt: string;
+}
+
+interface PendingRpc {
+  resolve: (val: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface PendingPermission {
+  rpcId: number | string;
+  sessionId: string;
+  resolveChoice: (optionId: string | null) => void;
+  timer: NodeJS.Timeout;
+}
+
+export interface AcpBridgeHooks {
+  onSessionEvent: (eventName: string, data: unknown) => void;
+  getInstalledSkills: () => SlashCommandItem[];
+  defaultExecPolicy: () => ExecPolicy;
+  getDeepLinkUrl?: (sessionId: string) => string | undefined;
+}
+
+export function decodeCwd(raw: string): string {
+  if (!raw || !raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export class AcpBridge {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private nextId = 1;
+  private pending = new Map<number, PendingRpc>();
+  private pendingPermissions = new Map<string, PendingPermission>();
+  private sessionPolicies = new Map<string, ExecPolicy>();
+  private sessionConfigs = new Map<string, SessionConfigState>();
+  private runningSessions = new Set<string>();
+  private acpCommands = new Map<string, SlashCommandItem[]>();
+
+  constructor(
+    private readonly getAgyBin: () => string,
+    private readonly metaStore: SessionMetaStore,
+    private readonly notifier: NotifierService,
+    private readonly hooks: AcpBridgeHooks,
+    private readonly appDataDir = "antigravity"
+  ) {}
+
+  async ensureStarted(): Promise<void> {
+    if (this.proc && this.initialized) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = this.startInternal().finally(() => {
+      this.initPromise = null;
+    });
+    return this.initPromise;
+  }
+
+  private async startInternal(): Promise<void> {
+    const bin = this.getAgyBin();
+    const proc = spawn(
+      bin,
+      ["acp", "--stdio", "--app-data-dir", this.appDataDir],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: process.env
+      }
+    );
+    this.proc = proc;
+    this.initialized = false;
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on("line", (line) => this.handleLine(line));
+
+    proc.stderr.on("data", (chunk: Buffer) => {
+      const msg = chunk.toString("utf8").trim();
+      if (msg) {
+        // Keep stderr non-intrusive
+        console.warn(`[agy-acp stderr] ${msg.slice(0, 400)}`);
+      }
+    });
+
+    proc.on("exit", (code, signal) => {
+      this.proc = null;
+      this.initialized = false;
+      for (const [id, p] of this.pending.entries()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(`agy acp exited (${code ?? signal})`));
+        this.pending.delete(id);
+      }
+      for (const [reqId, perm] of this.pendingPermissions.entries()) {
+        clearTimeout(perm.timer);
+        perm.resolveChoice(null);
+        this.pendingPermissions.delete(reqId);
+      }
+    });
+
+    await this.rawRpc("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false }
+      },
+      clientInfo: { name: "agy-link-daemon", version: "0.1.0" }
+    });
+    this.initialized = true;
+  }
+
+  stop(): void {
+    if (this.proc) {
+      this.proc.kill("SIGTERM");
+      this.proc = null;
+    }
+    this.initialized = false;
+  }
+
+  isRunningSession(sessionId: string): boolean {
+    return this.runningSessions.has(sessionId);
+  }
+
+  hasSessionLoaded(sessionId: string): boolean {
+    return this.sessionConfigs.has(sessionId);
+  }
+
+  private writeJsonLine(obj: unknown): void {
+    if (!this.proc || !this.proc.stdin.writable) {
+      throw new Error("agy acp stdin is not writable");
+    }
+    this.proc.stdin.write(JSON.stringify(obj) + "\n");
+  }
+
+  private rawRpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 30_000
+  ): Promise<unknown> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ACP RPC timeout: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.writeJsonLine({ jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private async rpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 30_000
+  ): Promise<unknown> {
+    await this.ensureStarted();
+    return this.rawRpc(method, params, timeoutMs);
+  }
+
+  private handleLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    // Response to our RPC request
+    if ("id" in msg && !("method" in msg)) {
+      const id = Number(msg.id);
+      const pending = this.pending.get(id);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pending.delete(id);
+      if (msg.error && typeof msg.error === "object") {
+        const errObj = msg.error as { message?: string; code?: unknown };
+        pending.reject(
+          new Error(errObj.message || `ACP error ${String(errObj.code ?? "")}`)
+        );
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Server-to-client request (e.g. session/request_permission)
+    if ("id" in msg && typeof msg.method === "string") {
+      const rpcId = msg.id as number | string;
+      const params = (msg.params ?? {}) as Record<string, unknown>;
+      if (msg.method === "session/request_permission") {
+        void this.handlePermissionRequest(rpcId, params);
+      } else {
+        this.writeJsonLine({
+          jsonrpc: "2.0",
+          id: rpcId,
+          error: { code: -32601, message: `Unsupported client method: ${msg.method}` }
+        });
+      }
+      return;
+    }
+
+    // Server notification (session/update)
+    if (msg.method === "session/update" && msg.params && typeof msg.params === "object") {
+      this.handleSessionUpdate(msg.params as Record<string, unknown>);
+    }
+  }
+
+  private async handlePermissionRequest(
+    rpcId: number | string,
+    params: Record<string, unknown>
+  ): Promise<void> {
+    const sessionId = String(params.sessionId ?? "");
+    const optionsRaw = Array.isArray(params.options) ? params.options : [];
+    const options = optionsRaw.map((o) => {
+      const rec = (o ?? {}) as Record<string, unknown>;
+      return {
+        optionId: String(rec.optionId ?? rec.id ?? ""),
+        name: String(rec.name ?? rec.label ?? rec.optionId ?? "Allow"),
+        kind: typeof rec.kind === "string" ? rec.kind : undefined
+      };
+    });
+
+    const meta = this.metaStore.get(sessionId);
+    const policy =
+      this.sessionPolicies.get(sessionId) ??
+      meta.execPolicy ??
+      this.hooks.defaultExecPolicy();
+
+    const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
+    const title = String(
+      toolCall.title ?? params.title ?? toolCall.name ?? "请求执行操作"
+    );
+
+    if (meta.isSideQuestion) {
+      this.writeJsonLine({
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: { outcome: { outcome: "cancelled" } }
+      });
+      return;
+    }
+
+    if (policy === "auto") {
+      const preferred =
+        options.find((o) => o.optionId.includes("allow_once")) ??
+        options.find((o) => o.kind === "allow_once" || o.kind === "allow") ??
+        options.find((o) => o.optionId.toLowerCase().includes("allow")) ??
+        options[0];
+      if (preferred) {
+        this.writeJsonLine({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: { outcome: { outcome: "selected", optionId: preferred.optionId } }
+        });
+        this.hooks.onSessionEvent("session.event", {
+          sessionId,
+          kind: "permission_auto_approved",
+          title,
+          optionId: preferred.optionId
+        });
+        return;
+      }
+    }
+
+    const requestId = crypto.randomUUID();
+    const reqEvent: PermissionRequestEvent = {
+      requestId,
+      sessionId,
+      title,
+      toolName: typeof toolCall.name === "string" ? toolCall.name : undefined,
+      commandOrPath:
+        typeof toolCall.rawInput === "string"
+          ? toolCall.rawInput
+          : toolCall.rawInput
+            ? JSON.stringify(toolCall.rawInput).slice(0, 300)
+            : undefined,
+      description:
+        typeof params.description === "string" ? params.description : undefined,
+      options:
+        options.length > 0
+          ? options
+          : [
+              { optionId: "allow_once", name: "允许一次", kind: "allow_once" },
+              { optionId: "reject_once", name: "拒绝", kind: "reject_once" }
+            ],
+      createdAt: Date.now()
+    };
+
+    this.hooks.onSessionEvent("permission.request", reqEvent);
+    void this.notifier.send({
+      event: "permission",
+      sessionId,
+      title: `等待手机核准: ${title}`,
+      body: reqEvent.commandOrPath || "请在手机端点击允许或拒绝"
+    });
+
+    const chosen = await new Promise<string | null>((resolveChoice) => {
+      const timer = setTimeout(() => {
+        this.pendingPermissions.delete(requestId);
+        resolveChoice(null);
+      }, 5 * 60 * 1000);
+      this.pendingPermissions.set(requestId, {
+        rpcId,
+        sessionId,
+        resolveChoice,
+        timer
+      });
+    });
+
+    if (chosen) {
+      this.writeJsonLine({
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: { outcome: { outcome: "selected", optionId: chosen } }
+      });
+    } else {
+      this.writeJsonLine({
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: { outcome: { outcome: "cancelled" } }
+      });
+    }
+  }
+
+  respondPermission(requestId: string, optionId: string | null): boolean {
+    const entry = this.pendingPermissions.get(requestId);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    this.pendingPermissions.delete(requestId);
+    entry.resolveChoice(optionId);
+    return true;
+  }
+
+  private handleSessionUpdate(params: Record<string, unknown>): void {
+    const sessionId = String(params.sessionId ?? "");
+    const update = (params.update ?? {}) as Record<string, unknown>;
+    const kind = String(update.sessionUpdate ?? "");
+
+    switch (kind) {
+      case "agent_message_chunk": {
+        const content = (update.content ?? {}) as Record<string, unknown>;
+        const text = typeof content.text === "string" ? content.text : "";
+        if (text) {
+          this.hooks.onSessionEvent("session.event", {
+            sessionId,
+            kind: "text_delta",
+            text,
+            messageId: update.messageId
+          });
+        }
+        break;
+      }
+      case "agent_thought_chunk": {
+        const content = (update.content ?? {}) as Record<string, unknown>;
+        const text = typeof content.text === "string" ? content.text : "";
+        if (text) {
+          this.hooks.onSessionEvent("session.event", {
+            sessionId,
+            kind: "thought_delta",
+            text,
+            messageId: update.messageId
+          });
+        }
+        break;
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        this.hooks.onSessionEvent("session.event", {
+          sessionId,
+          kind,
+          toolCallId: update.toolCallId ?? update.id,
+          title: update.title,
+          toolKind: update.kind,
+          status: update.status,
+          rawInput: update.rawInput,
+          rawOutput: update.rawOutput,
+          content: update.content
+        });
+        break;
+      }
+      case "available_commands_update": {
+        const rawCmds = Array.isArray(update.availableCommands)
+          ? update.availableCommands
+          : [];
+        const cmds: SlashCommandItem[] = rawCmds.map((c) => {
+          const rec = (c ?? {}) as Record<string, unknown>;
+          return {
+            name: String(rec.name ?? ""),
+            description: String(rec.description ?? ""),
+            source: "acp"
+          };
+        });
+        this.acpCommands.set(sessionId, cmds);
+        this.hooks.onSessionEvent("session.event", {
+          sessionId,
+          kind: "commands_update",
+          commands: this.mergeCommands(sessionId)
+        });
+        break;
+      }
+      case "config_option_update": {
+        const options = Array.isArray(update.configOptions)
+          ? (update.configOptions as Array<Record<string, unknown>>)
+          : [];
+        const existing = this.sessionConfigs.get(sessionId);
+        if (existing) {
+          this.applyConfigOptionsToState(existing, options);
+          this.hooks.onSessionEvent("session.event", {
+            sessionId,
+            kind: "config_update",
+            config: existing
+          });
+        }
+        break;
+      }
+      case "session_info_update": {
+        this.hooks.onSessionEvent("session.event", {
+          sessionId,
+          kind: "session_info",
+          title: update.title
+        });
+        break;
+      }
+      case "usage_update": {
+        this.hooks.onSessionEvent("session.event", {
+          sessionId,
+          kind: "usage_update",
+          used: update.used,
+          size: update.size
+        });
+        break;
+      }
+      case "current_mode_update": {
+        this.hooks.onSessionEvent("session.event", {
+          sessionId,
+          kind: "mode_update",
+          modeId: update.currentModeId
+        });
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private mergeCommands(sessionId: string): SlashCommandItem[] {
+    const map = new Map<string, SlashCommandItem>();
+    for (const c of this.acpCommands.get(sessionId) ?? []) {
+      map.set(c.name, c);
+    }
+    for (const s of this.hooks.getInstalledSkills()) {
+      if (!map.has(s.name)) map.set(s.name, s);
+    }
+    return Array.from(map.values());
+  }
+
+  private buildSessionConfigState(
+    sessionId: string,
+    rawResult: Record<string, unknown>
+  ): SessionConfigState {
+    const savedPolicy =
+      this.sessionPolicies.get(sessionId) ??
+      this.metaStore.get(sessionId).execPolicy ??
+      this.hooks.defaultExecPolicy();
+
+    this.sessionPolicies.set(sessionId, savedPolicy);
+
+    const state: SessionConfigState = {
+      sessionId,
+      model: "gemini-4-neon",
+      thoughtLevel: "high",
+      execPolicy: savedPolicy,
+      availableModels: [],
+      availableThoughtLevels: [
+        { id: "low", name: "Low" },
+        { id: "medium", name: "Medium" },
+        { id: "high", name: "High" },
+        { id: "xhigh", name: "Extra" }
+      ],
+      availableCommands: this.mergeCommands(sessionId)
+    };
+
+    if (Array.isArray(rawResult.configOptions)) {
+      this.applyConfigOptionsToState(
+        state,
+        rawResult.configOptions as Array<Record<string, unknown>>
+      );
+    } else if (rawResult.models && typeof rawResult.models === "object") {
+      const mObj = rawResult.models as {
+        currentModelId?: string;
+        availableModels?: Array<{ modelId: string; name: string }>;
+      };
+      if (mObj.currentModelId) state.model = mObj.currentModelId;
+      if (Array.isArray(mObj.availableModels)) {
+        state.availableModels = mObj.availableModels.map((m) => ({
+          id: m.modelId,
+          name: m.name
+        }));
+      }
+    }
+
+    this.sessionConfigs.set(sessionId, state);
+    return state;
+  }
+
+  private applyConfigOptionsToState(
+    state: SessionConfigState,
+    options: Array<Record<string, unknown>>
+  ): void {
+    for (const opt of options) {
+      const id = String(opt.id ?? "");
+      if (id === "model") {
+        if (typeof opt.currentValue === "string") state.model = opt.currentValue;
+        if (Array.isArray(opt.options)) {
+          state.availableModels = opt.options.map((o) => {
+            const r = o as Record<string, unknown>;
+            return {
+              id: String(r.value ?? ""),
+              name: String(r.name ?? r.value ?? "")
+            } satisfies ModelOption;
+          });
+        }
+      } else if (id === "thought_level") {
+        if (typeof opt.currentValue === "string") {
+          state.thoughtLevel = opt.currentValue as ThoughtLevel;
+        }
+        if (Array.isArray(opt.options)) {
+          state.availableThoughtLevels = opt.options.map((o) => {
+            const r = o as Record<string, unknown>;
+            return {
+              id: String(r.value ?? "high") as ThoughtLevel,
+              name: String(r.name ?? r.value ?? "")
+            };
+          });
+        }
+      }
+    }
+  }
+
+  async listSessions(): Promise<AcpSessionInfo[]> {
+    const res = (await this.rpc("session/list", {})) as {
+      sessions?: AcpSessionInfo[];
+    };
+    return (res.sessions ?? []).map((s) => ({
+      ...s,
+      cwd: decodeCwd(s.cwd || "")
+    }));
+  }
+
+  async createSession(
+    cwd: string,
+    execPolicy?: ExecPolicy
+  ): Promise<SessionConfigState> {
+    const cleanCwd = decodeCwd(cwd);
+    const res = (await this.rpc("session/new", {
+      cwd: cleanCwd,
+      mcpServers: []
+    })) as Record<string, unknown>;
+    const sessionId = String(res.sessionId);
+    const chosenPolicy = execPolicy ?? this.hooks.defaultExecPolicy();
+    this.sessionPolicies.set(sessionId, chosenPolicy);
+    this.metaStore.update(sessionId, { execPolicy: chosenPolicy });
+    return this.buildSessionConfigState(sessionId, res);
+  }
+
+  async loadOrResumeSession(
+    sessionId: string,
+    cwd: string
+  ): Promise<SessionConfigState> {
+    const cleanCwd = decodeCwd(cwd);
+    try {
+      const res = (await this.rpc("session/resume", {
+        sessionId,
+        cwd: cleanCwd,
+        mcpServers: []
+      })) as Record<string, unknown>;
+      return this.buildSessionConfigState(sessionId, res);
+    } catch {
+      const res = (await this.rpc("session/load", {
+        sessionId,
+        cwd: cleanCwd,
+        mcpServers: []
+      })) as Record<string, unknown>;
+      return this.buildSessionConfigState(sessionId, res);
+    }
+  }
+
+  async setConfig(
+    sessionId: string,
+    patch: {
+      model?: string;
+      thoughtLevel?: ThoughtLevel;
+      execPolicy?: ExecPolicy;
+    },
+    opts?: { strictMode?: boolean }
+  ): Promise<SessionConfigState> {
+    if (patch.execPolicy) {
+      const effectivePolicy: ExecPolicy = this.metaStore.get(sessionId).isSideQuestion
+        ? "plan"
+        : patch.execPolicy;
+      this.sessionPolicies.set(sessionId, effectivePolicy);
+      this.metaStore.update(sessionId, { execPolicy: effectivePolicy });
+      const acpMode =
+        effectivePolicy === "plan"
+          ? "plan"
+          : effectivePolicy === "ask"
+            ? "default"
+            : "auto";
+      try {
+        await this.rpc("session/set_config_option", {
+          sessionId,
+          configId: "mode",
+          value: acpMode
+        });
+      } catch (err) {
+        if (opts?.strictMode) {
+          throw err instanceof Error ? err : new Error("ACP mode switch failed");
+        }
+        // non-fatal if mode option differs
+      }
+    }
+
+    if (patch.model) {
+      await this.rpc("session/set_config_option", {
+        sessionId,
+        configId: "model",
+        value: patch.model
+      });
+    }
+
+    if (patch.thoughtLevel) {
+      await this.rpc("session/set_config_option", {
+        sessionId,
+        configId: "thought_level",
+        value: patch.thoughtLevel
+      });
+    }
+
+    const current =
+      this.sessionConfigs.get(sessionId) ??
+      this.buildSessionConfigState(sessionId, {});
+    if (patch.model) current.model = patch.model;
+    if (patch.thoughtLevel) current.thoughtLevel = patch.thoughtLevel;
+    if (patch.execPolicy) current.execPolicy = patch.execPolicy;
+    this.sessionConfigs.set(sessionId, current);
+    return current;
+  }
+
+  async sendPrompt(
+    sessionId: string,
+    input: { text: string; images?: PromptImage[]; cwd?: string }
+  ): Promise<{ stopReason: string; usage?: Record<string, unknown>; elapsedMs: number }> {
+    if (!this.sessionConfigs.has(sessionId)) {
+      await this.loadOrResumeSession(sessionId, input.cwd || process.cwd());
+    }
+
+    const promptBlocks: Array<Record<string, unknown>> = [];
+    if (input.text.trim()) {
+      promptBlocks.push({ type: "text", text: input.text });
+    }
+    for (const img of input.images ?? []) {
+      promptBlocks.push({
+        type: "image",
+        mimeType: img.mimeType,
+        data: img.dataBase64
+      });
+    }
+    if (promptBlocks.length === 0) {
+      throw new Error("Prompt must contain text or at least one image");
+    }
+
+    this.runningSessions.add(sessionId);
+    const t0 = Date.now();
+    this.hooks.onSessionEvent("session.event", {
+      sessionId,
+      kind: "turn_start",
+      ts: t0
+    });
+
+    try {
+      const result = (await this.rpc(
+        "session/prompt",
+        { sessionId, prompt: promptBlocks },
+        30 * 60 * 1000 // allow long running tasks up to 30m
+      )) as {
+        stopReason?: string;
+        usage?: { totalTokens?: number; inputTokens?: number; outputTokens?: number };
+      };
+      const elapsedMs = Date.now() - t0;
+      const totalTokens = result.usage?.totalTokens ?? 0;
+      const model = this.sessionConfigs.get(sessionId)?.model;
+      this.metaStore.recordTurnStats(sessionId, {
+        tokens: totalTokens,
+        durationMs: elapsedMs,
+        model
+      });
+
+      this.hooks.onSessionEvent("session.event", {
+        sessionId,
+        kind: "turn_done",
+        stopReason: result.stopReason ?? "end_turn",
+        usage: result.usage,
+        elapsedMs
+      });
+
+      if (!this.metaStore.get(sessionId).isSideQuestion) {
+        void this.notifier.send({
+          event: "done",
+          sessionId,
+          deepLinkUrl: this.hooks.getDeepLinkUrl?.(sessionId),
+          title: "任务已完成",
+          body: `耗时 ${(elapsedMs / 1000).toFixed(1)}s · Tokens ${totalTokens}`
+        });
+      }
+
+      return {
+        stopReason: result.stopReason ?? "end_turn",
+        usage: result.usage as Record<string, unknown> | undefined,
+        elapsedMs
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.hooks.onSessionEvent("session.event", {
+        sessionId,
+        kind: "error",
+        message: msg
+      });
+      if (!this.metaStore.get(sessionId).isSideQuestion) {
+        void this.notifier.send({
+          event: "error",
+          sessionId,
+          deepLinkUrl: this.hooks.getDeepLinkUrl?.(sessionId),
+          title: "任务执行出错",
+          body: msg.slice(0, 200)
+        });
+      }
+      throw err;
+    } finally {
+      this.runningSessions.delete(sessionId);
+    }
+  }
+
+  async cancelSession(sessionId: string): Promise<void> {
+    await this.ensureStarted();
+    this.writeJsonLine({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId }
+    });
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    this.sessionConfigs.delete(sessionId);
+    if (!this.proc || !this.initialized) return;
+    await this.rpc("session/close", { sessionId }, 5000).catch(() => undefined);
+  }
+}

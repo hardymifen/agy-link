@@ -1,0 +1,31 @@
+{
+  "name": "@agy-link/pwa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -p tsconfig.json && vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json --noEmit && node --test test/sync-utils.test.ts"
+  },
+  "dependencies": {
+    "@agy-link/protocol": "workspace:*",
+    "dompurify": "^3.2.4",
+    "highlight.js": "^11.11.1",
+    "lucide-react": "^0.479.0",
+    "marked": "^15.0.7",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.12",
+    "@types/dompurify": "^3.0.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.12",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

@@ -1,0 +1,33 @@
+services:
+  agy-link-relay:
+    build: .
+    container_name: agy-link-relay
+    restart: unless-stopped
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8796
+      # 如挂载在反向代理子路径（例如 https://example.com/agy），可取消下方注释：
+      # - BASE_PATH=/agy
+      - PAIR_TTL_MS=300000
+      - MAX_PAYLOAD_BYTES=15728640
+    ports:
+      - "127.0.0.1:8796:8796"
+
+  # 可选：国内云服务器使用 Caddy 自动申请 HTTPS 证书（需提前把域名解析到服务器）
+  # caddy:
+  #   image: caddy:2-alpine
+  #   restart: unless-stopped
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - caddy_data:/data
+  #     - ./Caddyfile:/etc/caddy/Caddyfile:ro
+  #
+  # Caddyfile 示例:
+  # agy.yourdomain.cn {
+  #   reverse_proxy agy-link-relay:8796
+  # }
+
+# volumes:
+#   caddy_data:

@@ -1,0 +1,24 @@
+{
+  "name": "agy-link",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cindy-inspired E2EE multi-device PWA controller for Antigravity, designed for frictionless mainland China access without VPN.",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@11.24.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm --filter @agy-link/protocol build && pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "dev:relay": "pnpm --filter @agy-link/relay dev",
+    "dev:daemon": "pnpm --filter @agy-link/daemon dev",
+    "dev:pwa": "pnpm --filter @agy-link/pwa dev",
+    "relay": "pnpm --filter @agy-link/relay start",
+    "daemon": "pnpm --filter @agy-link/daemon start"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

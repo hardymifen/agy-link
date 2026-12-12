@@ -1,0 +1,185 @@
+const CACHE_NAME = "agy-link-shell-v38";
+const CACHE_PREFIX = "agy-link-shell-";
+const NAV_NETWORK_TIMEOUT_MS = 1800;
+
+async function precacheHtmlAndAssets(cache, htmlRes, reqUrl) {
+  const html = await htmlRes.clone().text();
+  const assetMatches = html.match(
+    /(?:href|src)=["']([^"']*assets\/[^"'?]+\.(?:js|css))["']/g
+  );
+  if (assetMatches) {
+    const urls = Array.from(
+      new Set(
+        assetMatches
+          .map((m) => m.replace(/^(?:href|src)=["']|["']$/g, ""))
+          .filter(Boolean)
+      )
+    );
+    await Promise.all(
+      urls.map(async (u) => {
+        const res = await fetch(u, { cache: "no-store" });
+        if (!res.ok) {
+          throw new Error(`Failed to precache asset: ${u}`);
+        }
+        await cache.put(u, res);
+      })
+    );
+  }
+  await cache.put(reqUrl || "./", htmlRes.clone());
+}
+
+self.addEventListener("install", (event) => {
+  // Only activate immediately on very first install; upgrades wait for user prompt / explicit apply
+  if (!self.registration.active) {
+    self.skipWaiting();
+  }
+  event.waitUntil(
+    caches.open(CACHE_NAME).then(async (cache) => {
+      const staticUrls = [
+        "./manifest.webmanifest",
+        "./icons/icon.svg?v=2",
+        "./icons/icon-192.png?v=2",
+        "./icons/apple-touch-icon.png?v=2"
+      ];
+      try {
+        await cache.addAll(staticUrls);
+        const res = await fetch("./", { cache: "no-store" });
+        if (!res.ok) {
+          throw new Error(`Shell fetch HTTP ${res.status}`);
+        }
+        await precacheHtmlAndAssets(cache, res, "./");
+      } catch (err) {
+        // On upgrade, abort install if any asset fails so the prior working shell cache remains intact
+        if (self.registration.active) {
+          throw err;
+        }
+      }
+    })
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
+            .map((k) => caches.delete(k))
+        )
+      )
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data = (event.notification && event.notification.data) || {};
+  const sessionId = typeof data.sessionId === "string" ? data.sessionId : "";
+  const deviceId = typeof data.deviceId === "string" ? data.deviceId : "";
+  const targetUrl = new URL("./", self.location.href);
+  if (sessionId) targetUrl.searchParams.set("session", sessionId);
+  if (deviceId) targetUrl.searchParams.set("device", deviceId);
+
+  const scopeUrl = (self.registration && self.registration.scope) || new URL("./", self.location.href).href;
+
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clients) => {
+      for (const client of clients) {
+        if (client.url && client.url.startsWith(scopeUrl) && "focus" in client) {
+          await client.focus();
+          client.postMessage({ type: "OPEN_SESSION", sessionId, deviceId });
+          return undefined;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl.href);
+      }
+      return undefined;
+    })
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (
+    url.pathname.includes("/api/") ||
+    url.pathname.endsWith("/ws") ||
+    url.pathname.endsWith("/sw.js") ||
+    url.pathname.endsWith("/version.json")
+  ) {
+    return;
+  }
+
+  // Explicit version checks bypass cache completely
+  if (req.cache === "no-store") return;
+
+  // Network-First (with fast timeout fallback to cache) for HTML navigation & manifest
+  // so reopening PWA immediately receives updated top-bar styling and bundle refs.
+  if (
+    req.mode === "navigate" ||
+    url.pathname.endsWith(".html") ||
+    url.pathname.endsWith("manifest.webmanifest")
+  ) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = (await cache.match(req)) || (await cache.match("./"));
+        const controller =
+          typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timeoutId = controller
+          ? setTimeout(() => controller.abort(), NAV_NETWORK_TIMEOUT_MS)
+          : null;
+        try {
+          const networkRes = await fetch(
+            req,
+            controller ? { signal: controller.signal } : undefined
+          );
+          if (timeoutId) clearTimeout(timeoutId);
+          if (networkRes && networkRes.ok) {
+            if (req.mode === "navigate" || url.pathname.endsWith(".html")) {
+              event.waitUntil(
+                precacheHtmlAndAssets(cache, networkRes.clone(), req).catch(() => undefined)
+              );
+            } else {
+              event.waitUntil(cache.put(req, networkRes.clone()).catch(() => undefined));
+            }
+            return networkRes;
+          }
+          return cached || networkRes;
+        } catch {
+          if (timeoutId) clearTimeout(timeoutId);
+          if (cached) return cached;
+          return fetch(req);
+        }
+      })
+    );
+    return;
+  }
+
+  if (url.pathname.includes("/assets/") || url.pathname.includes("/icons/")) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then(
+          (cached) =>
+            cached ||
+            fetch(req).then((res) => {
+              if (res && res.ok) {
+                event.waitUntil(cache.put(req, res.clone()).catch(() => undefined));
+              }
+              return res;
+            })
+        )
+      )
+    );
+  }
+});

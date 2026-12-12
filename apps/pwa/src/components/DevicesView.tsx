@@ -1,0 +1,840 @@
+import { useEffect, useState, type ReactNode } from "react";
+import type { DeviceInfo, ModelUsageReport, NotifierConfig } from "@agy-link/protocol";
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  Check,
+  Info,
+  Lock,
+  Monitor,
+  Moon,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  Trash2
+} from "lucide-react";
+import {
+  getSavedPinHash,
+  hashPin,
+  savePinHash,
+  type PairedDevice,
+  type ThemeMode
+} from "../store/crypto-store";
+import type { AgyLinkClient, DevicePresence } from "../store/link-client";
+import {
+  formatCompactTokens,
+  formatQuotaPercent,
+  getPrimaryRemainingFraction,
+  getQuotaTone,
+  localizeBucketLabel,
+  localizeGroupName,
+  sortQuotaBuckets
+} from "../utils/usage-utils";
+import type { PwaUpdateState } from "../store/pwa-update";
+import {
+  IOSNavBar,
+  IOSSwitch,
+  ListRow,
+  ListSection,
+  SegmentedControl,
+  SheetTextButton,
+  cx,
+  useTwoStepConfirm
+} from "./ios";
+
+interface DevicesViewProps {
+  client: AgyLinkClient;
+  devices: PairedDevice[];
+  activeDevice: PairedDevice | null;
+  deviceInfo?: DeviceInfo | null;
+  modelUsage?: ModelUsageReport | null;
+  loadingUsage?: boolean;
+  onOpenUsage?: () => void;
+  presence: Record<string, DevicePresence>;
+  relayConnected: boolean;
+  theme: ThemeMode;
+  onChangeTheme: (t: ThemeMode) => void;
+  onSelectDevice: (deviceId: string) => void;
+  onRemoveDevice: (deviceId: string) => void;
+  onOpenPair: () => void;
+  onClose?: () => void;
+  onToast: (msg: string) => void;
+  pwaUpdate?: PwaUpdateState;
+  onApplyPwaUpdate?: () => void;
+  onCheckPwaUpdate?: () => void;
+}
+
+function platformLabel(p: string): string {
+  if (p === "darwin") return "macOS";
+  if (p === "win32") return "Windows";
+  if (p === "linux") return "Linux";
+  return "未知系统";
+}
+
+/** Settings-style text field row: label on the left, input on the right. */
+function FieldRow({
+  label,
+  value,
+  onChange,
+  placeholder,
+  type = "url"
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  placeholder: string;
+  type?: string;
+}) {
+  return (
+    <label className="ios-list-row flex items-center pl-4 min-h-[44px] cursor-text">
+      <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-3 pr-4 self-stretch">
+        <span className="ios-body text-[var(--label)] w-[84px] shrink-0">{label}</span>
+        <input
+          type={type}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          className="flex-1 min-w-0 h-[44px] bg-transparent text-[17px] text-right text-[var(--label)] placeholder:text-[var(--label-3)] outline-none"
+        />
+      </span>
+    </label>
+  );
+}
+
+/** Centered blue/red action row (like iOS "Sign Out" rows). */
+function ActionRow({
+  children,
+  onClick,
+  disabled,
+  destructive
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  disabled?: boolean;
+  destructive?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="ios-list-row ios-row-press w-full flex items-center pl-4 min-h-[44px] transition-colors disabled:opacity-40"
+    >
+      <span
+        className={cx(
+          "ios-list-row-body flex-1 min-w-0 flex items-center pr-4 py-[11px] self-stretch ios-body",
+          destructive ? "text-[var(--ios-red)]" : "text-[var(--ios-blue)]"
+        )}
+      >
+        {children}
+      </span>
+    </button>
+  );
+}
+
+/** Settings icon square (29px, rounded 7px, white glyph). */
+const iconCls = "w-[18px] h-[18px]";
+
+export function DevicesView({
+  client,
+  devices,
+  activeDevice,
+  deviceInfo,
+  modelUsage = null,
+  loadingUsage = false,
+  onOpenUsage,
+  presence,
+  relayConnected,
+  theme,
+  onChangeTheme,
+  onSelectDevice,
+  onRemoveDevice,
+  onOpenPair,
+  onClose,
+  onToast,
+  pwaUpdate,
+  onApplyPwaUpdate,
+  onCheckPwaUpdate
+}: DevicesViewProps) {
+  const [notifier, setNotifier] = useState<NotifierConfig | null>(null);
+  const [savingNotifier, setSavingNotifier] = useState(false);
+  const [testingNotifier, setTestingNotifier] = useState(false);
+  const [pinEnabled, setPinEnabled] = useState(Boolean(getSavedPinHash()));
+  const [pinSetupOpen, setPinSetupOpen] = useState(false);
+  const [pinInput, setPinInput] = useState("");
+  const [pingResult, setPingResult] = useState<Record<string, string>>({});
+  const [pingingId, setPingingId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const confirm = useTwoStepConfirm(3200);
+
+  const activeOnline = activeDevice
+    ? Boolean(presence[activeDevice.deviceId]?.online)
+    : false;
+
+  useEffect(() => {
+    confirm.reset();
+    if (!activeDevice || !activeOnline) {
+      setNotifier(null);
+      return;
+    }
+    let cancelled = false;
+    setNotifier(null);
+    void client
+      .call<{ notifier: NotifierConfig }>(activeDevice.deviceId, "notifier.get")
+      .then((res) => {
+        if (!cancelled) setNotifier(res.notifier);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDevice?.deviceId, activeOnline]);
+
+  async function pingDevice(deviceId: string) {
+    const t0 = performance.now();
+    setPingingId(deviceId);
+    try {
+      await client.call(deviceId, "device.ping");
+      const ms = Math.round(performance.now() - t0);
+      setPingResult((prev) => ({ ...prev, [deviceId]: `${ms} ms` }));
+      onToast(`端到端往返延迟: ${ms} ms`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Ping 失败");
+    } finally {
+      setPingingId((cur) => (cur === deviceId ? null : cur));
+    }
+  }
+
+  async function saveNotifier() {
+    if (!activeDevice || !notifier) return;
+    setSavingNotifier(true);
+    try {
+      await client.call(activeDevice.deviceId, "notifier.set", { notifier });
+      onToast("通知配置已通过 E2EE 保存到电脑端");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存失败");
+    } finally {
+      setSavingNotifier(false);
+    }
+  }
+
+  async function testNotifier() {
+    if (!activeDevice) return;
+    setTestingNotifier(true);
+    try {
+      const res = await client.call<{ sent: string[]; errors: string[] }>(
+        activeDevice.deviceId,
+        "notifier.test"
+      );
+      if (res.sent.length > 0) {
+        onToast(`已发送测试通知到: ${res.sent.join(", ")}`);
+      } else if (res.errors.length > 0) {
+        onToast(`通知发送失败: ${res.errors.join("; ")}`);
+      } else {
+        onToast("请先填写至少一个通知 Webhook 地址");
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "测试通知失败");
+    } finally {
+      setTestingNotifier(false);
+    }
+  }
+
+  async function enablePin() {
+    const cleanPin = pinInput.trim();
+    if (!/^\d{4,6}$/.test(cleanPin)) {
+      onToast("请输入 4~6 位数字 PIN");
+      return;
+    }
+    const h = await hashPin(cleanPin);
+    savePinHash(h);
+    setPinEnabled(true);
+    setPinSetupOpen(false);
+    setPinInput("");
+    onToast("本地 PIN 锁已开启");
+  }
+
+  function clearPin() {
+    savePinHash(null);
+    setPinEnabled(false);
+    onToast("已关闭本地 PIN 锁");
+  }
+
+  const bridgeConnected = Boolean(deviceInfo?.desktopBridgeConnected);
+
+  const devicesFooter = (
+    <div className="space-y-0.5">
+      {activeDevice && activeOnline && (
+        <div className="flex items-center gap-1.5">
+          <span
+            className={cx(
+              "w-1.5 h-1.5 rounded-full shrink-0",
+              bridgeConnected ? "bg-[var(--ios-green)]" : "bg-[var(--ios-gray)]"
+            )}
+          />
+          <span>
+            {bridgeConnected
+              ? "桌面端实时直连 (Sidecar)"
+              : "后台 ACP 模式（桌面端未连接）"}
+          </span>
+        </div>
+      )}
+      <div>
+        中继服务：{relayConnected ? "已连接，仅转发端到端密文" : "重连中…"}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex-1 min-h-0 h-full w-full flex flex-col bg-[var(--bg-grouped)] text-[var(--label)]">
+      <IOSNavBar
+        grouped
+        title="设置"
+        left={
+          <button
+            type="button"
+            onClick={onOpenPair}
+            className="ios-press h-11 px-2 flex items-center gap-1 text-[var(--ios-blue)] ios-body"
+          >
+            <Plus className="w-[20px] h-[20px]" strokeWidth={2.2} />
+            <span>绑定电脑</span>
+          </button>
+        }
+        right={
+          onClose ? (
+            <SheetTextButton bold onClick={onClose}>
+              完成
+            </SheetTextButton>
+          ) : undefined
+        }
+      />
+
+      <div
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain pt-5 space-y-8"
+        style={{ paddingBottom: "max(env(safe-area-inset-bottom, 0px), 24px)" }}
+      >
+        {/* ------------ Paired computers ------------ */}
+        <ListSection
+          header={`已配对电脑${devices.length > 0 ? `（${devices.length}）` : ""}`}
+          footer={devicesFooter}
+        >
+          {devices.length === 0 ? (
+            <>
+              <div className="px-4 py-4 ios-subhead text-[var(--label-2)] text-center leading-relaxed ios-list-row">
+                <span className="ios-list-row-body block">
+                  暂无绑定电脑。在电脑上获取 6 位配对码后，点下方按钮完成绑定。
+                </span>
+              </div>
+              <ActionRow onClick={onOpenPair}>
+                <span className="flex items-center gap-1.5">
+                  <Plus className="w-[18px] h-[18px]" strokeWidth={2.2} />
+                  绑定电脑
+                </span>
+              </ActionRow>
+            </>
+          ) : (
+            devices.map((d) => {
+              const online = Boolean(presence[d.deviceId]?.online);
+              const isCurrent = activeDevice?.deviceId === d.deviceId;
+              const expanded = expandedId === d.deviceId;
+              const armed = confirm.isArmed(`rm:${d.deviceId}`);
+              const ping = pingResult[d.deviceId];
+              const selectRow = () => {
+                if (isCurrent) {
+                  setExpandedId(expanded ? null : d.deviceId);
+                } else {
+                  onSelectDevice(d.deviceId);
+                }
+              };
+              return (
+                <div key={d.deviceId}>
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label={isCurrent ? `${d.deviceName}（当前电脑）` : `切换到 ${d.deviceName}`}
+                    onClick={selectRow}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        selectRow();
+                      }
+                    }}
+                    className="ios-list-row flex items-center gap-3 pl-4 min-h-[60px] ios-row-press transition-colors cursor-pointer select-none outline-none"
+                  >
+                      <span
+                        className={cx(
+                          "w-[29px] h-[29px] rounded-[7px] flex items-center justify-center shrink-0 text-white",
+                          online ? "bg-[var(--ios-blue)]" : "bg-[var(--ios-gray)]"
+                        )}
+                      >
+                        <Monitor className={iconCls} strokeWidth={2} />
+                      </span>
+                      <span
+                        className="ios-list-row-body flex-1 min-w-0 flex items-center gap-2 py-2 pr-1 self-stretch"
+                        style={
+                          expanded
+                            ? { boxShadow: "inset 0 -0.5px 0 var(--separator)" }
+                            : undefined
+                        }
+                      >
+                        <span className="flex-1 min-w-0">
+                          <span className="block ios-body truncate">{d.deviceName}</span>
+                          <span className="flex items-center gap-1 ios-footnote text-[var(--label-2)] mt-0.5 tabular-nums min-w-0">
+                            <span className="shrink-0">{platformLabel(d.platform)}</span>
+                            <span className="shrink-0">·</span>
+                            <ShieldCheck className="w-3 h-3 shrink-0" strokeWidth={2.2} />
+                            <span className="truncate">安全码 {d.safetyCode}</span>
+                            {ping && (
+                              <>
+                                <span className="shrink-0">·</span>
+                                <span className="shrink-0">{ping}</span>
+                              </>
+                            )}
+                          </span>
+                        </span>
+                        <span
+                          className={cx(
+                            "ios-subhead shrink-0",
+                            online ? "text-[var(--ios-green)]" : "text-[var(--label-2)]"
+                          )}
+                        >
+                          {online ? "在线" : "离线"}
+                        </span>
+                        <span className="w-5 shrink-0 flex justify-center">
+                          {isCurrent && (
+                            <Check
+                              className="w-[18px] h-[18px] text-[var(--ios-blue)]"
+                              strokeWidth={2.8}
+                            />
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={expanded ? "收起设备操作" : "设备操作"}
+                          aria-expanded={expanded}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedId(expanded ? null : d.deviceId);
+                          }}
+                          className="ios-press w-11 h-11 shrink-0 -mr-0.5 flex items-center justify-center text-[var(--ios-blue)]"
+                        >
+                          <Info className="w-[22px] h-[22px]" strokeWidth={1.9} />
+                        </button>
+                      </span>
+                  </div>
+                  {expanded && (
+                    <div className="ios-list-row pl-[60px] ios-anim-fade">
+                      <div className="ios-list-row-body flex items-center gap-2 pr-4 py-2.5">
+                        <button
+                          type="button"
+                          disabled={!online || pingingId === d.deviceId}
+                          onClick={() => void pingDevice(d.deviceId)}
+                          className="ios-press flex-1 h-9 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] ios-subhead font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                        >
+                          <Activity className="w-4 h-4" strokeWidth={2.2} />
+                          {pingingId === d.deviceId ? "测速中…" : "测速"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            confirm.trigger(`rm:${d.deviceId}`, () => {
+                              setExpandedId(null);
+                              onRemoveDevice(d.deviceId);
+                            })
+                          }
+                          title={armed ? "再次点击确认解绑" : "解绑"}
+                          className={cx(
+                            "ios-press flex-1 h-9 rounded-full ios-subhead font-semibold flex items-center justify-center gap-1.5 transition-colors",
+                            armed
+                              ? "bg-[var(--ios-red)] text-white"
+                              : "bg-[rgba(255,59,48,0.12)] text-[var(--ios-red)]"
+                          )}
+                        >
+                          <Trash2 className="w-4 h-4" strokeWidth={2.2} />
+                          {armed ? "确认解绑" : "解绑"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </ListSection>
+
+        {/* ------------ Model usage ------------ */}
+        {activeDevice && onOpenUsage && (
+          <ListSection header="模型用量">
+            {loadingUsage && !modelUsage ? (
+              <div className="ios-list-row px-4">
+                <div className="ios-list-row-body py-3 space-y-2 animate-pulse">
+                  <div className="h-3.5 w-28 rounded bg-[var(--fill-3)]" />
+                  <div className="h-1.5 w-full rounded-full bg-[var(--fill-3)]" />
+                  <div className="ios-footnote text-[var(--label-2)]">
+                    正在拉取当前电脑配额与消耗…
+                  </div>
+                </div>
+              </div>
+            ) : !modelUsage || modelUsage.quotaGroups.length === 0 ? (
+              <ListRow
+                icon={<BarChart3 className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-blue)]"
+                title="暂无配额数据"
+                subtitle={
+                  activeOnline
+                    ? "点「查看明细」获取各模型配额与今日消耗"
+                    : "当前设备离线，暂无缓存用量数据"
+                }
+                multilineSubtitle
+              />
+            ) : (
+              <>
+                {modelUsage.quotaGroups.map((g) => {
+                  const minFrac = getPrimaryRemainingFraction(g);
+                  const sortedBuckets = sortQuotaBuckets(g.buckets);
+                  return (
+                    <div key={g.id} className="ios-list-row pl-4">
+                      <div className="ios-list-row-body pr-4 py-[11px] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="ios-body truncate">{localizeGroupName(g.name)}</span>
+                          {minFrac !== null ? (
+                            <span
+                              className={cx(
+                                "ios-subhead font-semibold tabular-nums shrink-0",
+                                getQuotaTone(minFrac).text
+                              )}
+                            >
+                              最低余 {formatQuotaPercent(minFrac)}%
+                            </span>
+                          ) : (
+                            <span className="ios-subhead text-[var(--label-2)] shrink-0">
+                              无周期限额
+                            </span>
+                          )}
+                        </div>
+                        {sortedBuckets.length > 0 && (
+                          <div className="grid grid-cols-2 gap-x-4 gap-y-2">
+                            {sortedBuckets.map((b) => {
+                              const pct = formatQuotaPercent(b.remainingFraction);
+                              const tone = getQuotaTone(b.remainingFraction);
+                              return (
+                                <div key={b.id} className="min-w-0 space-y-1">
+                                  <div className="flex items-center justify-between gap-1 ios-caption text-[var(--label-2)] tabular-nums">
+                                    <span className="truncate">{localizeBucketLabel(b)}</span>
+                                    <span className={cx("font-semibold shrink-0", tone.text)}>
+                                      {pct}%
+                                    </span>
+                                  </div>
+                                  <div className="h-1 rounded-full bg-[var(--fill-3)] overflow-hidden">
+                                    <div
+                                      className={cx("h-full rounded-full", tone.bar)}
+                                      style={{ width: `${pct === 0 ? 0 : Math.max(2, pct)}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                <ListRow
+                  title="今日有效消耗"
+                  detail={formatCompactTokens(modelUsage.windows.today.totalTokens)}
+                />
+                <ListRow
+                  title="近 7 天"
+                  detail={formatCompactTokens(modelUsage.windows.week.totalTokens)}
+                />
+              </>
+            )}
+            <ListRow
+              title="查看明细"
+              titleClassName="text-[var(--ios-blue)]"
+              chevron
+              onClick={() => {
+                onClose?.();
+                onOpenUsage();
+              }}
+            />
+          </ListSection>
+        )}
+
+        {/* ------------ Push notifications ------------ */}
+        {activeDevice && notifier && (
+          <>
+            <ListSection
+              header="消息推送"
+              footer="由电脑端直接发送，国内网络可用。"
+            >
+              <ListRow
+                icon={<Bell className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-red)]"
+                title="启用推送"
+                accessory={
+                  <IOSSwitch
+                    label="启用推送"
+                    checked={notifier.enabled}
+                    onChange={(v) => setNotifier({ ...notifier, enabled: v })}
+                  />
+                }
+              />
+              <ListRow
+                title="任务完成"
+                accessory={
+                  <IOSSwitch
+                    label="任务完成时推送"
+                    checked={notifier.notifyOnDone}
+                    onChange={(v) => setNotifier({ ...notifier, notifyOnDone: v })}
+                  />
+                }
+              />
+              <ListRow
+                title="等待审批"
+                accessory={
+                  <IOSSwitch
+                    label="等待审批时推送"
+                    checked={notifier.notifyOnPermission}
+                    onChange={(v) => setNotifier({ ...notifier, notifyOnPermission: v })}
+                  />
+                }
+              />
+              <ListRow
+                title="执行报错"
+                accessory={
+                  <IOSSwitch
+                    label="执行报错时推送"
+                    checked={notifier.notifyOnError}
+                    onChange={(v) => setNotifier({ ...notifier, notifyOnError: v })}
+                  />
+                }
+              />
+            </ListSection>
+
+            <ListSection
+              header="推送渠道"
+              footer="至少填写一个机器人地址。配置经端到端加密保存到电脑端。"
+            >
+              <FieldRow
+                label="飞书"
+                value={notifier.feishuWebhook}
+                onChange={(v) => setNotifier({ ...notifier, feishuWebhook: v })}
+                placeholder="open.feishu.cn 机器人地址"
+              />
+              <FieldRow
+                label="企业微信"
+                value={notifier.wecomWebhook}
+                onChange={(v) => setNotifier({ ...notifier, wecomWebhook: v })}
+                placeholder="qyapi.weixin.qq.com 地址"
+              />
+              <FieldRow
+                label="Bark"
+                value={notifier.barkUrl}
+                onChange={(v) => setNotifier({ ...notifier, barkUrl: v })}
+                placeholder="api.day.app/<key>"
+              />
+              <FieldRow
+                label="通用"
+                value={notifier.customWebhook}
+                onChange={(v) => setNotifier({ ...notifier, customWebhook: v })}
+                placeholder="JSON Webhook 地址"
+              />
+            </ListSection>
+
+            <ListSection>
+              <ActionRow
+                disabled={!activeOnline || savingNotifier}
+                onClick={() => void saveNotifier()}
+              >
+                {savingNotifier ? "正在保存…" : "保存推送配置"}
+              </ActionRow>
+              <ActionRow
+                disabled={!activeOnline || testingNotifier}
+                onClick={() => void testNotifier()}
+              >
+                {testingNotifier ? "正在发送…" : "发送测试"}
+              </ActionRow>
+            </ListSection>
+          </>
+        )}
+
+        {/* ------------ Appearance ------------ */}
+        <ListSection header="外观">
+          <div className="ios-list-row px-4 py-3 flex items-center gap-3">
+            <span className="w-[29px] h-[29px] rounded-[7px] flex items-center justify-center shrink-0 text-white bg-[#5856D6]">
+              <Moon className={iconCls} strokeWidth={2} />
+            </span>
+            <SegmentedControl<ThemeMode>
+              className="flex-1"
+              value={theme}
+              onChange={onChangeTheme}
+              options={[
+                { value: "system", label: "跟随系统" },
+                { value: "light", label: "浅色" },
+                { value: "dark", label: "深色" }
+              ]}
+            />
+          </div>
+        </ListSection>
+
+        {/* ------------ Security ------------ */}
+        <ListSection
+          header="安全"
+          footer="开启后每次打开应用需要输入 PIN，防止手机借用时误触。PIN 只保存在本机。"
+        >
+          {pinEnabled ? (
+            <>
+              <ListRow
+                icon={<Lock className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-gray)]"
+                title="锁屏 PIN"
+                detail="已开启"
+              />
+              <ActionRow
+                destructive
+                onClick={() => confirm.trigger("pin", clearPin)}
+              >
+                {confirm.isArmed("pin") ? "再次点击确认清除 PIN" : "清除 PIN"}
+              </ActionRow>
+            </>
+          ) : (
+            <>
+              <ListRow
+                icon={<Lock className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-gray)]"
+                title="锁屏 PIN"
+                accessory={
+                  <IOSSwitch
+                    label="开启锁屏 PIN"
+                    checked={pinSetupOpen}
+                    onChange={(v) => {
+                      setPinSetupOpen(v);
+                      if (!v) setPinInput("");
+                    }}
+                  />
+                }
+              />
+              {pinSetupOpen && (
+                <div className="ios-list-row flex items-center pl-4 min-h-[44px] ios-anim-fade">
+                  <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-2 pr-2 self-stretch">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      autoComplete="off"
+                      maxLength={6}
+                      autoFocus
+                      value={pinInput}
+                      onChange={(e) =>
+                        setPinInput(e.target.value.replace(/\D/g, "").slice(0, 6))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void enablePin();
+                      }}
+                      placeholder="输入 4~6 位数字"
+                      className="flex-1 min-w-0 h-[44px] bg-transparent text-[17px] tracking-[0.2em] text-[var(--label)] placeholder:tracking-normal placeholder:text-[var(--label-3)] outline-none tabular-nums"
+                    />
+                    <SheetTextButton
+                      bold
+                      disabled={!/^\d{4,6}$/.test(pinInput)}
+                      onClick={() => void enablePin()}
+                    >
+                      启用
+                    </SheetTextButton>
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+        </ListSection>
+
+        {/* ------------ Add to Home Screen ------------ */}
+        <ListSection
+          header="添加到主屏幕"
+          footer="添加后可像原生应用一样全屏运行，并接收更稳定的后台刷新。"
+        >
+          <ListRow
+            icon={<Smartphone className={iconCls} strokeWidth={2} />}
+            iconBg="bg-[var(--ios-blue)]"
+            title="iPhone Safari"
+            subtitle="点底部分享按钮 →「添加到主屏幕」"
+            multilineSubtitle
+          />
+          <ListRow
+            icon={<Smartphone className={iconCls} strokeWidth={2} />}
+            iconBg="bg-[var(--ios-green)]"
+            title="Android 浏览器"
+            subtitle="Chrome / Edge / 小米浏览器：右上角菜单 →「安装应用 / 添加到桌面」"
+            multilineSubtitle
+          />
+        </ListSection>
+
+        {/* ------------ App Version & Update ------------ */}
+        {pwaUpdate && (onApplyPwaUpdate || onCheckPwaUpdate) && (
+          <ListSection header="应用更新">
+            {pwaUpdate.available ? (
+              <ListRow
+                icon={
+                  <RefreshCw
+                    className={cx(iconCls, pwaUpdate.updating && "animate-spin")}
+                    strokeWidth={2}
+                  />
+                }
+                iconBg="bg-[var(--ios-blue)]"
+                title="发现新版本"
+                titleClassName="text-[var(--ios-blue)] font-semibold"
+                subtitle="新版已就绪，点击立即切换并重载"
+                detail={pwaUpdate.updating ? "更新中…" : "立即更新"}
+                onClick={pwaUpdate.updating ? undefined : onApplyPwaUpdate}
+              />
+            ) : (
+              <ListRow
+                icon={
+                  <RefreshCw
+                    className={cx(iconCls, pwaUpdate.checking && "animate-spin")}
+                    strokeWidth={2}
+                  />
+                }
+                iconBg="bg-[var(--ios-gray)]"
+                title="检查新版本"
+                subtitle={
+                  pwaUpdate.checkStatus === "failed"
+                    ? "上次检查未连通服务器，点击重试"
+                    : undefined
+                }
+                detail={
+                  pwaUpdate.checking
+                    ? "检查中…"
+                    : pwaUpdate.checkStatus === "up-to-date"
+                      ? "已是最新"
+                      : pwaUpdate.checkStatus === "failed"
+                        ? "检查失败"
+                        : "点击检查"
+                }
+                onClick={pwaUpdate.checking ? undefined : onCheckPwaUpdate}
+              />
+            )}
+          </ListSection>
+        )}
+
+        <div className="px-8 pb-2 text-center ios-footnote text-[var(--label-3)] space-y-0.5">
+          <div>AgyLink · 端到端加密远程控制</div>
+          {deviceInfo?.agyVersion && activeDevice && (
+            <div className="tabular-nums">
+              {activeDevice.deviceName} · Antigravity {deviceInfo.agyVersion}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

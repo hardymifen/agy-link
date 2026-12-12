@@ -1,0 +1,3800 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import WebSocket from "ws";
+import {
+  buildRoutedAad,
+  computeSafetyCode,
+  decryptEnvelope,
+  deriveSessionKey,
+  encryptEnvelope,
+  RpcRequestPayloadSchema,
+  type DeviceInfo,
+  type ExecPolicy,
+  type ModelOption,
+  type NotifierConfig,
+  type PromptImage,
+  type SessionConfigState,
+  type SessionMeta,
+  type SessionSummary,
+  type ThoughtLevel,
+  type TranscriptItem
+} from "@agy-link/protocol";
+import {
+  detectPlatform,
+  getAgyLinkHome,
+  loadOrCreateDaemonConfig,
+  loadOrCreateDeviceIdentity,
+  saveDaemonConfig,
+  saveDeviceIdentity,
+  SessionMetaStore,
+  type DaemonConfigFile,
+  type DeviceIdentityFile
+} from "./config.js";
+import { AcpBridge, decodeCwd } from "./acp-bridge.js";
+import {
+  BrainWatcher,
+  UUID_RE,
+  computeUnreadState,
+  isTempWorkspacePath,
+  unwrapToolArg
+} from "./brain-watcher.js";
+import {
+  DesktopBridgeClient,
+  type DesktopConversationSummary
+} from "./desktop-bridge-client.js";
+import {
+  CODEX_MODEL_ID,
+  FALLBACK_BASE_MODELS,
+  isCodexModel,
+  isInternalWorkerModel,
+  parseAgyModelsOutput,
+  parseModelAndThought,
+  resolveFullModelId
+} from "./model-utils.js";
+import {
+  CodexBridge,
+  CodexTranscriptStore,
+  formatPriorContextForCodex,
+  mergeChronologicalTranscripts
+} from "./codex-bridge.js";
+import { NotifierService } from "./notifier.js";
+import { captureDesktopScreen } from "./screen-capture.js";
+import { scanInstalledSkills } from "./skills-scanner.js";
+import { WorkspaceService } from "./workspace.js";
+import { AudioTranscriber } from "./audio-transcriber.js";
+import { UsageCollector } from "./usage-collector.js";
+
+const execFileAsync = promisify(execFile);
+
+const DAEMON_RECONNECT_DELAYS_MS = [250, 600, 1400, 3000];
+const RPC_DEDUP_METHODS = new Set([
+  "session.prompt",
+  "session.btw",
+  "session.create",
+  "session.delete",
+  "session.cancel",
+  "session.setConfig",
+  "session.updateMeta",
+  "session.meta.update",
+  "session.respondPermission",
+  "session.resumeBrain",
+  "audio.transcribe"
+]);
+const RPC_DEDUP_TTL_MS = 30_000;
+const RPC_DEDUP_MAX_SIZE = 256;
+
+export interface DaemonLockInfo {
+  pid: number;
+  port: number;
+  token: string;
+  deviceId: string;
+  relayUrl: string;
+}
+
+export interface LiveTurnSnapshot {
+  id: string;
+  startedAt: number;
+  userMessage?: {
+    id: string;
+    text: string;
+    images?: PromptImage[];
+    createdAt: string;
+  };
+  thinking: string;
+  content: string;
+  toolCalls: NonNullable<TranscriptItem["toolCalls"]>;
+  model?: string;
+  via?: string;
+}
+
+export interface ParsedAskQuestionItem {
+  question: string;
+  options: string[];
+  isMultiSelect?: boolean;
+}
+
+function toolOutputToText(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (Array.isArray(output)) {
+    return output
+      .map((p) =>
+        typeof p === "string"
+          ? p
+          : p && typeof p === "object" && "text" in p && typeof (p as { text?: unknown }).text === "string"
+            ? String((p as { text: unknown }).text)
+            : ""
+      )
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (output && typeof output === "object") {
+    const rec = output as Record<string, unknown>;
+    for (const k of ["text", "output", "content", "result"]) {
+      if (typeof rec[k] === "string") return rec[k] as string;
+    }
+    try {
+      return JSON.stringify(output);
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+function parseAskQuestionsPayload(input: unknown): ParsedAskQuestionItem[] {
+  let root = unwrapToolArg(input);
+  if (root && typeof root === "object" && !Array.isArray(root)) {
+    root = unwrapToolArg((root as Record<string, unknown>).questions);
+  }
+  if (!Array.isArray(root)) return [];
+  const out: ParsedAskQuestionItem[] = [];
+  for (const rawItem of root) {
+    const item = unwrapToolArg(rawItem);
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const qRaw = unwrapToolArg(rec.question ?? rec.text ?? rec.title);
+    const question = typeof qRaw === "string" ? qRaw.trim() : "";
+    const optsRaw = unwrapToolArg(rec.options ?? rec.choices);
+    const options: string[] = [];
+    if (Array.isArray(optsRaw)) {
+      for (const rawOpt of optsRaw) {
+        const optVal = unwrapToolArg(rawOpt);
+        if (typeof optVal === "string" && optVal.trim()) {
+          options.push(optVal.trim());
+        } else if (typeof optVal === "number" || typeof optVal === "boolean") {
+          options.push(String(optVal));
+        } else if (optVal && typeof optVal === "object") {
+          const o = optVal as Record<string, unknown>;
+          const label = o.label ?? o.text ?? o.title ?? o.value;
+          if (typeof label === "string" && label.trim()) {
+            options.push(label.trim());
+          }
+        }
+      }
+    }
+    const multiRaw = unwrapToolArg(rec.is_multi_select ?? rec.isMultiSelect ?? rec.multiSelect);
+    const isMultiSelect = multiRaw === true || multiRaw === "true";
+    if (!question && options.length === 0) continue;
+    out.push({ question, options, ...(isMultiSelect ? { isMultiSelect: true } : {}) });
+  }
+  return out;
+}
+
+/**
+ * Returns parsed questions if the conversation's latest non-system message
+ * is an assistant turn ending in an unanswered `ask_question` tool call.
+ */
+export function extractUnansweredAskQuestions(
+  items: TranscriptItem[]
+): ParsedAskQuestionItem[] | null {
+  let lastNonSystem: TranscriptItem | null = null;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].role !== "system") {
+      lastNonSystem = items[i];
+      break;
+    }
+  }
+  if (!lastNonSystem || lastNonSystem.role !== "assistant" || !lastNonSystem.toolCalls?.length) {
+    return null;
+  }
+
+  const unanswered: ParsedAskQuestionItem[] = [];
+  for (const tc of lastNonSystem.toolCalls) {
+    if ((tc.name ?? "").trim().toLowerCase() !== "ask_question") continue;
+    if (tc.status === "failed") continue;
+    const outText = toolOutputToText(tc.output).trim();
+    if (outText) continue;
+    const parsed = parseAskQuestionsPayload(tc.input);
+    if (parsed.length > 0) {
+      unanswered.push(...parsed);
+    }
+  }
+  return unanswered.length > 0 ? unanswered : null;
+}
+
+/**
+ * Formats recent prior history and the pending ask_question items into a concise
+ * relay context block when continuing a desktop-blocked session in a fresh session.
+ */
+export function formatRelayContextBlock(
+  priorItems: TranscriptItem[],
+  pendingQuestions: ParsedAskQuestionItem[]
+): string {
+  const sections: string[] = [];
+  const relevant = priorItems
+    .filter((it) => it.role === "user" || it.role === "assistant")
+    .slice(-16);
+
+  if (relevant.length > 0) {
+    const historyLines = relevant.map((it) => {
+      const roleLabel = it.role === "user" ? "[用户]" : "[AI]";
+      const text = (it.content || "").trim();
+      const clipped = text.length > 2500 ? text.slice(0, 2500) + "...(truncated)" : text;
+      return `${roleLabel}: ${clipped || "(见下方提问卡片)"}`;
+    });
+    sections.push(`## 历史对话摘要\n${historyLines.join("\n\n")}`);
+  }
+
+  if (pendingQuestions.length > 0) {
+    const qLines = pendingQuestions.map((q, idx) => {
+      const opts =
+        q.options.length > 0
+          ? q.options.map((o, oi) => `   ${oi + 1}. ${o}`).join("\n")
+          : "   (开放作答)";
+      return `Q${idx + 1}${q.isMultiSelect ? " [可多选]" : ""}: ${q.question}\n${opts}`;
+    });
+    sections.push(`## 上轮待用户回答的问题\n${qLines.join("\n\n")}`);
+  }
+
+  return sections.join("\n\n");
+}
+
+export function buildUniversalChannelPrompt(
+  rawText: string,
+  mode: "grill-me" | "qa-followup" | "general"
+): string {
+  if (!rawText.trim()) return rawText;
+  if (mode === "grill-me") {
+    return (
+      `${rawText}\n\n` +
+      `<AGY_LINK_CHANNEL>\n` +
+      `用户当前正在手机端 PWA 进行 /grill-me 交互式访谈。请不要调用会阻塞桌面端界面的 ask_question 工具（否则手机端无法直接点选）。\n` +
+      `改为直接在你的文本回复末尾附带如下 JSON 代码块并正常结束本轮对话，等待用户点击选择：\n` +
+      "```agy-qa\n" +
+      `{"questions":[{"question":"需要确认的问题","isMultiSelect":false,"options":["选项1 (Recommended)","选项2"]}]}\n` +
+      "```\n" +
+      `规范：每次提出 1~3 个最核心的待定问题，选项简洁明确；收到用户回答（如 A1: ...）后，若仍有未对齐决策继续附带新的 agy-qa 代码块，全部对齐后再给出最终方案总结且不再输出 agy-qa 块。\n` +
+      `</AGY_LINK_CHANNEL>`
+    );
+  }
+  if (mode === "qa-followup") {
+    return (
+      `${rawText}\n\n` +
+      `<AGY_LINK_CHANNEL>\n` +
+      `继续手机端 PWA 交互式访谈：不要调用阻塞桌面的 ask_question 工具。若还需继续追问，请继续在回复末尾附带 \`\`\`agy-qa JSON 代码块（含 questions 数组）并结束本轮等待作答；若已全部对齐，请直接给出最终结论且不再输出 agy-qa 块。\n` +
+      `</AGY_LINK_CHANNEL>`
+    );
+  }
+  return (
+    `${rawText}\n\n` +
+    `<AGY_LINK_CHANNEL>\n` +
+    `当前消息来自手机端 PWA：如需向用户提出选择题或澄清问题，请勿调用会阻塞桌面端弹窗的 ask_question 工具，改为在回复末尾输出 \`\`\`agy-qa JSON 代码块（格式：{"questions":[{"question":"待确认问题","isMultiSelect":false,"options":["选项1 (Recommended)","选项2"]}]}）并正常结束本轮等待手机点选；无需提问时正常回复即可。\n` +
+    `</AGY_LINK_CHANNEL>`
+  );
+}
+
+function diskContainsUserPrompt(
+  diskItems: TranscriptItem[],
+  userText: string,
+  hasImages: boolean
+): boolean {
+  const target = userText.trim();
+  const tail = diskItems.slice(-4);
+  return tail.some((item) => {
+    if (item.role !== "user") return false;
+    if (!target) return hasImages && Boolean(item.images?.length || item.content.includes("[Attached image:"));
+    const cand = item.content.trim();
+    return cand === target || cand.startsWith(target) || target.startsWith(cand);
+  });
+}
+
+export function mergeLiveTurnSnapshot(
+  diskItems: TranscriptItem[],
+  live: LiveTurnSnapshot | undefined,
+  isRunning: boolean,
+  sessionId: string
+): TranscriptItem[] {
+  if (!isRunning) {
+    return diskItems;
+  }
+
+  const out = [...diskItems];
+  if (!live) {
+    const last = out[out.length - 1];
+    if (last && last.role === "user") {
+      out.push({
+        id: `live-pending-${sessionId.slice(0, 8)}`,
+        role: "assistant",
+        content: "",
+        thinking: "",
+        toolCalls: []
+      });
+    }
+    return out;
+  }
+
+  if (
+    live.userMessage &&
+    !diskContainsUserPrompt(
+      out,
+      live.userMessage.text,
+      Boolean(live.userMessage.images?.length)
+    )
+  ) {
+    out.push({
+      id: live.userMessage.id,
+      role: "user",
+      content: live.userMessage.text,
+      images: live.userMessage.images,
+      createdAt: live.userMessage.createdAt
+    });
+  }
+
+  const last = out[out.length - 1];
+  const hasBufferedAssistant =
+    live.content.length > 0 || live.thinking.length > 0 || live.toolCalls.length > 0;
+  if (live.via === "desktop") {
+    if (!last || last.role === "user") {
+      out.push({
+        id: live.id,
+        role: "assistant",
+        content: live.content,
+        thinking: live.thinking || undefined,
+        toolCalls: live.toolCalls.length > 0 ? live.toolCalls : undefined,
+        model: live.model,
+        createdAt: new Date(live.startedAt).toISOString()
+      });
+    }
+  } else if (!last || last.role === "user" || hasBufferedAssistant) {
+    out.push({
+      id: live.id,
+      role: "assistant",
+      content: live.content,
+      thinking: live.thinking || undefined,
+      toolCalls: live.toolCalls.length > 0 ? live.toolCalls : undefined,
+      model: live.model,
+      createdAt: new Date(live.startedAt).toISOString()
+    });
+  }
+
+  return out;
+}
+
+export class DaemonRuntime {
+  private readonly homeDir: string;
+  private identity!: DeviceIdentityFile;
+  private config!: DaemonConfigFile;
+  private metaStore!: SessionMetaStore;
+  private notifier!: NotifierService;
+  private brainWatcher!: BrainWatcher;
+  private workspace!: WorkspaceService;
+  private desktopBridge!: DesktopBridgeClient;
+  private readonly transcriber = new AudioTranscriber();
+  private readonly codexBridge = new CodexBridge();
+  private codexTranscripts!: CodexTranscriptStore;
+  private usageCollector!: UsageCollector;
+  private acpBridges = new Map<string, AcpBridge>();
+  private sessionAppDirs = new Map<string, string>();
+  private desktopRunningSessions = new Map<
+    string,
+    { startedAt: number; timer: NodeJS.Timeout | null; model?: string }
+  >();
+  private desktopSessionModels = new Map<string, string>();
+  private createdDesktopMetadata = new Map<
+    string,
+    { cwd: string; projectId?: string; projectName: string }
+  >();
+  private promptedDesktopSessions = new Map<
+    string,
+    { cwd: string; projectId?: string; projectName: string; title: string; createdAt: string }
+  >();
+  private liveDesktopStates = new Map<string, DesktopConversationSummary>();
+  private liveTurns = new Map<string, LiveTurnSnapshot>();
+  private liveDesktopSignature = "";
+  private lastActiveSubagentsByParent = new Map<string, number>();
+  private lastDesktopSyncAt = 0;
+  private desktopSyncTimer: NodeJS.Timeout | null = null;
+  private desktopSyncInFlight = false;
+  private desktopSyncTick = 0;
+  private availableBaseModels: ModelOption[] = [...FALLBACK_BASE_MODELS];
+  private availableFullModelIds: string[] = [];
+
+  private ws: WebSocket | null = null;
+  private adminServer: http.Server | null = null;
+  private lockPath = "";
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempt = 0;
+  private pingTimer: NodeJS.Timeout | null = null;
+  private stopped = false;
+  private rpcDedupCache = new Map<
+    string,
+    { promise: Promise<unknown>; expiresAt: number }
+  >();
+  private readonly startedAt = Date.now();
+  private cachedAgyVersion: string | null = null;
+  private readonly grillMeSessions = new Set<string>();
+  private aesKeys = new Map<
+    string,
+    { key: CryptoKey; pubJson: string; gen: number }
+  >();
+  private clientAuthGen = new Map<string, number>();
+  private sendQueues = new Map<string, Promise<void>>();
+  private clientBrainSubs = new Map<
+    string,
+    Map<string, { unsub: () => void; token: string }>
+  >();
+  private internalDesktopWatches = new Map<string, () => void>();
+  private sideErrorTurns = new Map<string, TranscriptItem>();
+  private brainEmitSeq = 0;
+  private notifiedDesktopDoneKeys = new Map<string, number>();
+  private pendingPairResolvers = new Map<
+    string,
+    { resolve: (info: { code: string; expiresAt: number }) => void; reject: (e: Error) => void }
+  >();
+
+  constructor(homeDir = getAgyLinkHome()) {
+    this.homeDir = path.resolve(homeDir);
+    this.lockPath = path.join(this.homeDir, "daemon.lock.json");
+  }
+
+  async start(options: { disableAcp?: boolean } = {}): Promise<{
+    deviceId: string;
+    deviceName: string;
+    adminPort: number;
+    relayUrl: string;
+  }> {
+    this.identity = await loadOrCreateDeviceIdentity(this.homeDir);
+    this.config = loadOrCreateDaemonConfig(this.homeDir);
+    this.metaStore = new SessionMetaStore(this.homeDir);
+    this.codexTranscripts = new CodexTranscriptStore(this.homeDir);
+    this.notifier = new NotifierService(() => this.config.notifier);
+    this.brainWatcher = new BrainWatcher();
+    this.desktopBridge = new DesktopBridgeClient(this.homeDir);
+    this.workspace = new WorkspaceService(() => {
+      const merged = new Set<string>(this.config.workspaceRoots);
+      for (const p of this.brainWatcher.getKnownProjectPaths()) {
+        merged.add(p);
+      }
+      return Array.from(merged);
+    });
+
+    this.getAcpBridge("antigravity");
+    this.codexBridge.detectStatus(true);
+    this.usageCollector = new UsageCollector({
+      getAgyBin: () => this.config.agyBin,
+      getBrainDir: () => this.brainWatcher.getBrainDir(),
+      getAvailableModels: () => this.getAvailableModels(),
+      getCodexStatus: () => this.codexBridge.detectStatus(false)
+    });
+    this.brainWatcher.watchSummaries(() => {
+      void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+    });
+
+    if (!options.disableAcp) {
+      void this.probeAgyVersion();
+      void this.probeAgyModels();
+      void this.usageCollector.getUsage(false).catch(() => undefined);
+    }
+
+    this.startDesktopStateSync();
+    const adminPort = await this.startAdminServer();
+    this.connectRelay();
+
+    return {
+      deviceId: this.identity.deviceId,
+      deviceName: this.identity.deviceName,
+      adminPort,
+      relayUrl: this.config.relayUrl
+    };
+  }
+
+  private async probeAgyVersion(): Promise<void> {
+    try {
+      const { stdout } = await execFileAsync(this.config.agyBin, ["--version"], {
+        timeout: 5000
+      });
+      this.cachedAgyVersion = stdout.trim() || null;
+    } catch {
+      this.cachedAgyVersion = null;
+    }
+  }
+
+  private async probeAgyModels(): Promise<void> {
+    try {
+      const { stdout } = await execFileAsync(this.config.agyBin, ["models"], {
+        timeout: 15_000
+      });
+      const parsed = parseAgyModelsOutput(stdout);
+      if (parsed.baseModels.length > 0) {
+        this.availableBaseModels = parsed.baseModels;
+      }
+      if (parsed.fullModelIds.length > 0) {
+        this.availableFullModelIds = parsed.fullModelIds;
+      }
+    } catch {
+      // Keep fallback model options
+    }
+  }
+
+  private buildSessionDeepLink(sessionId?: string): string | undefined {
+    const rawPublic = (process.env.AGY_LINK_PUBLIC_URL || "").trim();
+    let base = rawPublic;
+    if (!base && /^wss:\/\//i.test(this.config.relayUrl)) {
+      base = this.config.relayUrl
+        .replace(/^wss:\/\//i, "https://")
+        .replace(/\/ws\/?$/i, "/");
+    }
+    if (!base || !/^https:\/\//i.test(base)) return undefined;
+    try {
+      const u = new URL(base);
+      u.searchParams.set("device", this.identity.deviceId);
+      if (sessionId) {
+        u.searchParams.set("session", sessionId);
+      }
+      return u.toString();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private isRunStateActive(runState?: string): boolean {
+    const upper = (runState ?? "").toUpperCase();
+    return upper.includes("RUNNING") || upper.includes("CANCELLING");
+  }
+
+  private async syncDesktopStatesNow(): Promise<void> {
+    if (this.stopped || this.desktopSyncInFlight) return;
+    this.desktopSyncInFlight = true;
+    try {
+      if (!(await this.desktopBridge.isAvailable())) {
+        if (this.liveDesktopStates.size > 0 || this.liveDesktopSignature) {
+          this.liveDesktopStates.clear();
+          this.liveDesktopSignature = "";
+          void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        }
+        return;
+      }
+
+      const list = await this.desktopBridge.listConversations(150);
+      const nextMap = new Map<string, DesktopConversationSummary>();
+      const sigParts: string[] = [];
+
+      for (const c of list) {
+        nextMap.set(c.id, c);
+        sigParts.push(
+          `${c.id}|${c.runState ?? ""}|${c.updateTime ?? ""}|${c.archived ?? ""}|${c.pinned ?? ""}|${c.starred ?? ""}|${c.title ?? ""}`
+        );
+        const isWatched = this.brainWatcher.isWatching(c.id);
+        const prev = this.liveDesktopStates.get(c.id);
+        const wasRunning = Boolean(prev && this.isRunStateActive(prev.runState));
+        const isRunning = this.isRunStateActive(c.runState);
+        if (isWatched) {
+          this.brainWatcher.setFastPoll(
+            c.id,
+            isRunning || this.desktopRunningSessions.has(c.id)
+          );
+        }
+        if (
+          prev &&
+          (wasRunning !== isRunning ||
+            (prev.updateTime !== c.updateTime && isWatched))
+        ) {
+          this.brainWatcher.flush(c.id);
+        }
+        if (prev && wasRunning !== isRunning && isWatched) {
+          void this.broadcastEvent("session.event", {
+            sessionId: c.id,
+            kind: "run_state",
+            running: isRunning,
+            via: "desktop"
+          });
+        }
+        if (wasRunning && !isRunning && !this.desktopRunningSessions.has(c.id)) {
+          const meta = this.metaStore.get(c.id);
+          if (!meta.isSideQuestion) {
+            const doneKey = `${c.id}:${c.updateTime ?? ""}`;
+            if (!this.notifiedDesktopDoneKeys.has(doneKey)) {
+              this.notifiedDesktopDoneKeys.set(doneKey, Date.now());
+              if (this.notifiedDesktopDoneKeys.size > 200) {
+                const oldest = this.notifiedDesktopDoneKeys.keys().next().value;
+                if (oldest !== undefined) this.notifiedDesktopDoneKeys.delete(oldest);
+              }
+              void this.broadcastEvent("session.event", {
+                sessionId: c.id,
+                kind: "turn_done",
+                stopReason: "end_turn",
+                via: "desktop"
+              });
+              void this.notifier.send({
+                event: "done",
+                sessionId: c.id,
+                deviceId: this.identity.deviceId,
+                deepLinkUrl: this.buildSessionDeepLink(c.id),
+                title: c.title ? `「${c.title}」已完成` : "桌面端任务已完成",
+                body: "点击立即打开对话查看最新回复"
+              });
+            }
+          }
+        }
+      }
+
+      const { activeSubagentsByParent } = this.brainWatcher.getSqliteSnapshot();
+      const subParts: string[] = [];
+      const changedParents = new Set<string>();
+      for (const [pid, cnt] of activeSubagentsByParent.entries()) {
+        subParts.push(`${pid}:${cnt}`);
+        if ((this.lastActiveSubagentsByParent.get(pid) ?? 0) !== cnt) {
+          changedParents.add(pid);
+        }
+      }
+      for (const pid of this.lastActiveSubagentsByParent.keys()) {
+        if (!activeSubagentsByParent.has(pid)) {
+          changedParents.add(pid);
+        }
+      }
+      subParts.sort();
+      const nextSig = `${sigParts.join(";")}##${subParts.join(",")}`;
+      this.lastDesktopSyncAt = Date.now();
+      this.liveDesktopStates = nextMap;
+      this.lastActiveSubagentsByParent = new Map(activeSubagentsByParent);
+      for (const pid of changedParents) {
+        if (this.brainWatcher.isWatching(pid)) {
+          void this.broadcastEvent("brain.overview.dirty", {
+            sessionId: pid,
+            ts: Date.now()
+          });
+        }
+      }
+      if (nextSig !== this.liveDesktopSignature) {
+        this.liveDesktopSignature = nextSig;
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+      }
+    } catch {
+      // Ignore transient desktop sidecar polling errors
+    } finally {
+      this.desktopSyncInFlight = false;
+    }
+  }
+
+  private startDesktopStateSync(): void {
+    if (this.desktopSyncTimer) clearInterval(this.desktopSyncTimer);
+    this.desktopSyncTick = 0;
+    this.desktopSyncTimer = setInterval(() => {
+      if (this.stopped || this.identity.pairedClients.length === 0) return;
+      this.desktopSyncTick++;
+      const hasActiveWatch =
+        this.clientBrainSubs.size > 0 ||
+        this.desktopRunningSessions.size > 0 ||
+        this.liveTurns.size > 0;
+      if (!hasActiveWatch && this.desktopSyncTick % 2 !== 0) return;
+      void this.syncDesktopStatesNow();
+    }, 650);
+    this.desktopSyncTimer.unref();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.desktopSyncTimer) {
+      clearInterval(this.desktopSyncTimer);
+      this.desktopSyncTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    for (const subMap of this.clientBrainSubs.values()) {
+      for (const sub of subMap.values()) {
+        sub.unsub();
+      }
+      subMap.clear();
+    }
+    this.clientBrainSubs.clear();
+    for (const unsub of this.internalDesktopWatches.values()) {
+      unsub();
+    }
+    this.internalDesktopWatches.clear();
+    this.sendQueues.clear();
+    this.clientAuthGen.clear();
+    this.sideErrorTurns.clear();
+    this.notifiedDesktopDoneKeys.clear();
+    this.brainWatcher?.unwatchAll();
+    this.transcriber.dispose();
+    this.codexBridge.stopAll();
+    for (const entry of this.desktopRunningSessions.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    this.desktopRunningSessions.clear();
+    this.liveTurns.clear();
+    this.rpcDedupCache.clear();
+    for (const bridge of this.acpBridges.values()) {
+      bridge.stop();
+    }
+    this.acpBridges.clear();
+    if (this.ws) {
+      this.ws.close(1000, "Daemon stopping");
+      this.ws = null;
+    }
+    if (this.adminServer) {
+      await new Promise<void>((resolve) =>
+        this.adminServer!.close(() => resolve())
+      );
+      this.adminServer = null;
+    }
+    if (fs.existsSync(this.lockPath)) {
+      try {
+        fs.unlinkSync(this.lockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private startAdminServer(): Promise<number> {
+    const token = crypto.randomBytes(24).toString("hex");
+    this.adminServer = http.createServer(async (req, res) => {
+      const auth = req.headers.authorization;
+      if (auth !== `Bearer ${token}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+
+      if (req.method === "POST" && req.url === "/pair") {
+        try {
+          const info = await this.requestPairingCode();
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              ...info,
+              deviceId: this.identity.deviceId,
+              deviceName: this.identity.deviceName,
+              relayUrl: this.config.relayUrl
+            })
+          );
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err)
+            })
+          );
+        }
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/devices") {
+        const list = await Promise.all(
+          this.identity.pairedClients.map(async (c) => ({
+            clientId: c.clientId,
+            clientName: c.clientName,
+            pairedAt: c.pairedAt,
+            safetyCode: await computeSafetyCode(
+              this.identity.identityKeyPair.publicJwk,
+              c.publicJwk
+            )
+          }))
+        );
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, devices: list }));
+        return;
+      }
+
+      if (req.method === "DELETE" && req.url?.startsWith("/devices/")) {
+        const clientId = decodeURIComponent(req.url.slice("/devices/".length));
+        this.revokeClientAuth(clientId);
+        saveDeviceIdentity(this.identity, this.homeDir);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    return new Promise((resolve, reject) => {
+      this.adminServer!.listen(0, "127.0.0.1", () => {
+        const addr = this.adminServer!.address();
+        if (!addr || typeof addr !== "object") {
+          reject(new Error("Failed to bind daemon admin server"));
+          return;
+        }
+        const lockData: DaemonLockInfo = {
+          pid: process.pid,
+          port: addr.port,
+          token,
+          deviceId: this.identity.deviceId,
+          relayUrl: this.config.relayUrl
+        };
+        fs.mkdirSync(this.homeDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(this.lockPath, JSON.stringify(lockData, null, 2), {
+          encoding: "utf8",
+          mode: 0o600
+        });
+        resolve(addr.port);
+      });
+    });
+  }
+
+  async requestPairingCode(): Promise<{ code: string; expiresAt: number }> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("尚未连接到中继服务器，请确认中继地址可达");
+    }
+    const code = String(crypto.randomInt(100000, 999999));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingPairResolvers.delete(code);
+        reject(new Error("注册配对码超时"));
+      }, 6000);
+
+      this.pendingPairResolvers.set(code, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+
+      this.ws!.send(
+        JSON.stringify({
+          kind: "control",
+          type: "pair.register",
+          code,
+          deviceId: this.identity.deviceId,
+          deviceName: this.identity.deviceName,
+          platform: detectPlatform(),
+          publicJwk: this.identity.identityKeyPair.publicJwk
+        })
+      );
+    });
+  }
+
+  private connectRelay(): void {
+    if (this.stopped) return;
+    if (this.ws) {
+      this.ws.removeAllListeners();
+      this.ws.terminate();
+    }
+
+    const ws = new WebSocket(this.config.relayUrl, {
+      maxPayload: 15 * 1024 * 1024
+    });
+    this.ws = ws;
+
+    ws.on("open", () => {
+      this.reconnectAttempt = 0;
+      console.log(`[agy-link-daemon] connected to ${this.config.relayUrl}`);
+      ws.send(
+        JSON.stringify({
+          kind: "control",
+          type: "daemon.hello",
+          deviceId: this.identity.deviceId,
+          deviceName: this.identity.deviceName,
+          platform: detectPlatform(),
+          publicJwk: this.identity.identityKeyPair.publicJwk,
+          version: "0.1.0"
+        })
+      );
+      if (this.pingTimer) clearInterval(this.pingTimer);
+      this.pingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ kind: "control", type: "ping", ts: Date.now() }));
+        }
+      }, 25_000);
+      this.pingTimer.unref();
+    });
+
+    ws.on("message", (raw) => {
+      void this.handleWsMessage(raw.toString("utf8"));
+    });
+
+    ws.on("close", () => {
+      if (this.pingTimer) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      if (!this.stopped) {
+        this.scheduleReconnect();
+      }
+    });
+
+    ws.on("error", (err) => {
+      console.warn(`[agy-link-daemon] ws error: ${err.message}`);
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer || this.stopped) return;
+    const delay =
+      DAEMON_RECONNECT_DELAYS_MS[
+        Math.min(this.reconnectAttempt++, DAEMON_RECONNECT_DELAYS_MS.length - 1)
+      ] ?? 3000;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectRelay();
+    }, delay);
+    this.reconnectTimer.unref();
+  }
+
+  private revokeClientAuth(clientId: string, keepPairedRecord = false): number {
+    const nextGen = (this.clientAuthGen.get(clientId) ?? 0) + 1;
+    this.clientAuthGen.set(clientId, nextGen);
+    if (!keepPairedRecord) {
+      this.identity.pairedClients = this.identity.pairedClients.filter(
+        (c) => c.clientId !== clientId
+      );
+    }
+    this.aesKeys.delete(clientId);
+    this.sendQueues.delete(clientId);
+    const subMap = this.clientBrainSubs.get(clientId);
+    if (subMap) {
+      this.clientBrainSubs.delete(clientId);
+      for (const sub of subMap.values()) {
+        sub.unsub();
+      }
+      subMap.clear();
+    }
+    return nextGen;
+  }
+
+  private async getClientAesKey(clientId: string): Promise<CryptoKey | null> {
+    const rec = this.identity.pairedClients.find((c) => c.clientId === clientId);
+    if (!rec) {
+      this.aesKeys.delete(clientId);
+      return null;
+    }
+    const gen = this.clientAuthGen.get(clientId) ?? 0;
+    const pubJson = JSON.stringify(rec.publicJwk);
+    const cached = this.aesKeys.get(clientId);
+    if (cached && cached.gen === gen && cached.pubJson === pubJson) {
+      return cached.key;
+    }
+    const key = await deriveSessionKey(
+      this.identity.identityKeyPair.privateJwk,
+      rec.publicJwk
+    );
+    const latestRec = this.identity.pairedClients.find((c) => c.clientId === clientId);
+    if (
+      !latestRec ||
+      (this.clientAuthGen.get(clientId) ?? 0) !== gen ||
+      JSON.stringify(latestRec.publicJwk) !== pubJson
+    ) {
+      return null;
+    }
+    this.aesKeys.set(clientId, { key, pubJson, gen });
+    return key;
+  }
+
+  private sendEncryptedToClient(
+    clientId: string,
+    payload: unknown
+  ): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return Promise.resolve();
+    const enqueuedGen = this.clientAuthGen.get(clientId) ?? 0;
+    if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) {
+      return Promise.resolve();
+    }
+    const prevQueue = this.sendQueues.get(clientId) ?? Promise.resolve();
+    const nextTask = prevQueue
+      .catch(() => undefined)
+      .then(async () => {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if ((this.clientAuthGen.get(clientId) ?? 0) !== enqueuedGen) return;
+        if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) return;
+        const key = await this.getClientAesKey(clientId);
+        if (!key) return;
+        if ((this.clientAuthGen.get(clientId) ?? 0) !== enqueuedGen) return;
+        if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) return;
+        const aad = buildRoutedAad(this.identity.deviceId, clientId);
+        const envelope = await encryptEnvelope(key, payload, aad);
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        if ((this.clientAuthGen.get(clientId) ?? 0) !== enqueuedGen) return;
+        if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) return;
+        this.ws.send(
+          JSON.stringify({
+            kind: "routed",
+            fromRole: "daemon",
+            fromId: this.identity.deviceId,
+            toRole: "client",
+            toId: clientId,
+            envelope
+          })
+        );
+      });
+    this.sendQueues.set(clientId, nextTask);
+    return nextTask;
+  }
+
+  private updateLiveTurnFromSessionEvent(data: unknown): void {
+    if (typeof data !== "object" || data === null) return;
+    const rec = data as Record<string, unknown>;
+    const sid = typeof rec.sessionId === "string" ? rec.sessionId : "";
+    if (!sid) return;
+    const kind = typeof rec.kind === "string" ? rec.kind : "";
+    if (!kind) return;
+
+    const getOrCreate = (): LiveTurnSnapshot => {
+      const existing = this.liveTurns.get(sid);
+      if (existing) return existing;
+      const now = Date.now();
+      const created: LiveTurnSnapshot = {
+        id: `live-${now}`,
+        startedAt: now,
+        thinking: "",
+        content: "",
+        toolCalls: [],
+        model: this.resolveSessionModelSelection(sid).model,
+        via: typeof rec.via === "string" ? rec.via : undefined
+      };
+      this.liveTurns.set(sid, created);
+      return created;
+    };
+
+    switch (kind) {
+      case "turn_start": {
+        const startedAt = typeof rec.ts === "number" ? rec.ts : Date.now();
+        const prev = this.liveTurns.get(sid);
+        const keepUser =
+          prev?.userMessage && Date.now() - prev.startedAt < 10_000
+            ? prev.userMessage
+            : undefined;
+        this.liveTurns.set(sid, {
+          id: `live-${startedAt}`,
+          startedAt,
+          userMessage: keepUser,
+          thinking: "",
+          content: "",
+          toolCalls: [],
+          model: prev?.model ?? this.resolveSessionModelSelection(sid).model,
+          via: typeof rec.via === "string" ? rec.via : undefined
+        });
+        break;
+      }
+      case "thought_delta": {
+        const cur = getOrCreate();
+        cur.thinking += String(rec.text ?? "");
+        break;
+      }
+      case "text_delta": {
+        const cur = getOrCreate();
+        cur.content += String(rec.text ?? "");
+        break;
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        const cur = getOrCreate();
+        const tcId = String(rec.toolCallId ?? "tc");
+        const title = String(rec.title ?? rec.toolKind ?? "tool");
+        const status =
+          (rec.status as "pending" | "running" | "completed" | "failed") ||
+          (kind === "tool_call" ? "running" : "completed");
+        const idx = cur.toolCalls.findIndex((t) => t.id === tcId);
+        if (idx >= 0) {
+          cur.toolCalls[idx] = {
+            ...cur.toolCalls[idx],
+            name: title || cur.toolCalls[idx].name,
+            status,
+            input: rec.rawInput ?? cur.toolCalls[idx].input,
+            output: rec.rawOutput ?? rec.content ?? cur.toolCalls[idx].output
+          };
+        } else {
+          cur.toolCalls.push({
+            id: tcId,
+            name: title,
+            status,
+            input: rec.rawInput,
+            output: rec.rawOutput ?? rec.content
+          });
+        }
+        break;
+      }
+      case "turn_done":
+      case "error": {
+        this.liveTurns.delete(sid);
+        this.usageCollector?.invalidateQuotaCache();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private async broadcastEvent(event: string, data: unknown): Promise<void> {
+    if (event === "session.event") {
+      this.updateLiveTurnFromSessionEvent(data);
+    }
+    const payload = { kind: "rpc.event", event, data };
+    await Promise.all(
+      this.identity.pairedClients.map((c) =>
+        this.sendEncryptedToClient(c.clientId, payload).catch(() => undefined)
+      )
+    );
+  }
+
+  private async handleWsMessage(text: string): Promise<void> {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (msg.kind === "control") {
+      if (msg.type === "ack" && msg.refType === "pair.register") {
+        const data = (msg.data ?? {}) as { code?: string; expiresAt?: number };
+        if (data.code) {
+          const waiter = this.pendingPairResolvers.get(data.code);
+          if (waiter) {
+            this.pendingPairResolvers.delete(data.code);
+            waiter.resolve({
+              code: data.code,
+              expiresAt: data.expiresAt ?? Date.now() + 300_000
+            });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "pair.accepted") {
+        const clientId = String(msg.clientId ?? "");
+        const clientName = String(msg.clientName ?? "Mobile PWA");
+        const publicJwk = msg.publicJwk as JsonWebKey;
+        if (clientId && publicJwk) {
+          this.revokeClientAuth(clientId, false);
+          this.identity.pairedClients.push({
+            clientId,
+            clientName,
+            publicJwk,
+            pairedAt: new Date().toISOString()
+          });
+          saveDeviceIdentity(this.identity, this.homeDir);
+          const safety = await computeSafetyCode(
+            this.identity.identityKeyPair.publicJwk,
+            publicJwk
+          );
+          console.log(
+            `[agy-link-daemon] paired new mobile client "${clientName}" (${clientId}) · Safety Code: ${safety}`
+          );
+        }
+        return;
+      }
+      return;
+    }
+
+    if (msg.kind !== "routed") return;
+    const fromId = String(msg.fromId ?? "");
+    const authGenAtStart = this.clientAuthGen.get(fromId) ?? 0;
+    const key = await this.getClientAesKey(fromId);
+    if (!key) {
+      console.warn(`[agy-link-daemon] rejected message from unpaired client ${fromId}`);
+      return;
+    }
+
+    let decrypted: unknown;
+    try {
+      const aad = buildRoutedAad(this.identity.deviceId, fromId);
+      decrypted = await decryptEnvelope(
+        key,
+        msg.envelope as Parameters<typeof decryptEnvelope>[1],
+        aad
+      );
+    } catch (err) {
+      console.warn(
+        `[agy-link-daemon] failed to decrypt from ${fromId}:`,
+        err instanceof Error ? err.message : err
+      );
+      return;
+    }
+
+    if (
+      (this.clientAuthGen.get(fromId) ?? 0) !== authGenAtStart ||
+      !this.identity.pairedClients.some((c) => c.clientId === fromId)
+    ) {
+      console.warn(`[agy-link-daemon] rejected revoked client ${fromId}`);
+      return;
+    }
+
+    const reqCheck = RpcRequestPayloadSchema.safeParse(decrypted);
+    if (!reqCheck.success) return;
+
+    const { reqId, method, params } = reqCheck.data;
+    try {
+      const result = await this.dispatchRpcWithDedup(reqId, method, params, fromId);
+      if (
+        (this.clientAuthGen.get(fromId) ?? 0) !== authGenAtStart ||
+        !this.identity.pairedClients.some((c) => c.clientId === fromId)
+      ) {
+        return;
+      }
+      await this.sendEncryptedToClient(fromId, {
+        kind: "rpc.res",
+        reqId,
+        ok: true,
+        result
+      });
+    } catch (err) {
+      if (
+        (this.clientAuthGen.get(fromId) ?? 0) !== authGenAtStart ||
+        !this.identity.pairedClients.some((c) => c.clientId === fromId)
+      ) {
+        return;
+      }
+      await this.sendEncryptedToClient(fromId, {
+        kind: "rpc.res",
+        reqId,
+        ok: false,
+        error: {
+          code: "RPC_ERROR",
+          message: err instanceof Error ? err.message : String(err)
+        }
+      });
+    }
+  }
+
+  private dispatchRpcWithDedup(
+    reqId: string,
+    method: string,
+    params: Record<string, unknown>,
+    fromClientId = ""
+  ): Promise<unknown> {
+    if (!reqId || !RPC_DEDUP_METHODS.has(method)) {
+      return this.dispatchRpc(method, params, fromClientId);
+    }
+    const now = Date.now();
+    for (const [k, v] of this.rpcDedupCache) {
+      if (v.expiresAt <= now) {
+        this.rpcDedupCache.delete(k);
+      }
+    }
+    const dedupKey = `${fromClientId}:${reqId}`;
+    const cached = this.rpcDedupCache.get(dedupKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.promise;
+    }
+    while (this.rpcDedupCache.size >= RPC_DEDUP_MAX_SIZE) {
+      const oldestKey = this.rpcDedupCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.rpcDedupCache.delete(oldestKey);
+    }
+    const promise = this.dispatchRpc(method, params, fromClientId).catch((err) => {
+      const current = this.rpcDedupCache.get(dedupKey);
+      if (current?.promise === promise) {
+        this.rpcDedupCache.delete(dedupKey);
+      }
+      throw err;
+    });
+    this.rpcDedupCache.set(dedupKey, {
+      promise,
+      expiresAt: now + RPC_DEDUP_TTL_MS
+    });
+    return promise;
+  }
+
+  private async dispatchRpc(
+    method: string,
+    params: Record<string, unknown>,
+    fromClientId = ""
+  ): Promise<unknown> {
+    switch (method) {
+      case "device.ping":
+        return { pong: true, ts: Date.now() };
+
+      case "device.info": {
+        const desktopBridgeConnected = await this.desktopBridge.isAvailable();
+        this.codexBridge.detectStatus(true);
+        const info: DeviceInfo = {
+          deviceId: this.identity.deviceId,
+          deviceName: this.identity.deviceName,
+          platform: detectPlatform(),
+          hostname: os.hostname(),
+          agyVersion: this.cachedAgyVersion,
+          defaultCwd: this.config.defaultCwd,
+          workspaceRoots: this.workspace.getAllowedRoots(),
+          defaultExecPolicy: this.config.defaultExecPolicy,
+          uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+          desktopBridgeConnected,
+          availableModels: this.getAvailableModels()
+        };
+        return info;
+      }
+
+      case "skills.list":
+        return { skills: scanInstalledSkills() };
+
+      case "notifier.get":
+        return { notifier: this.config.notifier };
+
+      case "notifier.set": {
+        const next = (params.notifier ?? {}) as Partial<NotifierConfig>;
+        this.config.notifier = { ...this.config.notifier, ...next };
+        saveDaemonConfig(this.config, this.homeDir);
+        return { notifier: this.config.notifier };
+      }
+
+      case "notifier.test":
+        return await this.notifier.send({
+          event: "test",
+          title: "测试通知成功",
+          body: `来自电脑端「${this.identity.deviceName}」的推送链路正常`
+        });
+
+      case "session.list": {
+        const [, acpSettled] = await Promise.allSettled([
+          Date.now() - this.lastDesktopSyncAt > 1200
+            ? Promise.race([
+                this.syncDesktopStatesNow(),
+                new Promise<void>((resolve) => setTimeout(resolve, 800))
+              ])
+            : Promise.resolve(),
+          this.getAcpBridge("antigravity").listSessions().catch(() => [])
+        ]);
+        const acpList =
+          acpSettled.status === "fulfilled"
+            ? (acpSettled.value as Array<{
+                sessionId: string;
+                cwd: string;
+                title: string;
+                updatedAt: string;
+              }>)
+            : [];
+        const {
+          summaries: sqlIndex,
+          childIds,
+          activeSubagentsByParent,
+          projectByPath
+        } = this.brainWatcher.getSqliteSnapshot();
+        const brainList = this.brainWatcher.listConversations(200);
+        const merged = new Map<string, SessionSummary>();
+
+        for (const s of acpList) {
+          if (!UUID_RE.test(s.sessionId)) continue;
+          if (childIds.has(s.sessionId)) continue;
+          const sqlMeta = sqlIndex.get(s.sessionId);
+          if (sqlMeta?.isChild || sqlMeta?.isEmptyPlaceholder) continue;
+
+          const appDataDir = sqlMeta?.appDataDir || "antigravity";
+          this.sessionAppDirs.set(s.sessionId, appDataDir);
+          const meta = this.metaStore.get(s.sessionId);
+          const effectiveCwd = decodeCwd(
+            sqlMeta?.projectPath || meta.projectPath || s.cwd || this.config.defaultCwd
+          );
+          const matchedProject = !isTempWorkspacePath(effectiveCwd)
+            ? projectByPath.get(path.resolve(effectiveCwd))
+            : undefined;
+
+          let projectName: string;
+          let projectId = sqlMeta?.projectId ?? matchedProject?.projectId;
+          let isCliTemp: boolean;
+
+          if (sqlMeta) {
+            projectName = sqlMeta.projectName ?? "CLI / 临时会话";
+            isCliTemp = Boolean(sqlMeta.isCliTemp);
+          } else if (meta.projectName) {
+            projectName = meta.projectName;
+            isCliTemp = false;
+          } else if (matchedProject) {
+            projectName = matchedProject.projectName;
+            isCliTemp = false;
+          } else if (!isTempWorkspacePath(effectiveCwd) && s.title?.trim()) {
+            projectName = path.basename(effectiveCwd) || "未分类项目";
+            isCliTemp = false;
+          } else {
+            projectName = "CLI / 临时会话";
+            isCliTemp = true;
+          }
+
+          const cleanAcpTitle = s.title?.trim();
+          const title =
+            meta.customTitle ||
+            (sqlMeta?.title && sqlMeta.title !== s.sessionId.slice(0, 8)
+              ? sqlMeta.title
+              : undefined) ||
+            cleanAcpTitle ||
+            s.sessionId.slice(0, 8);
+
+          merged.set(s.sessionId, {
+            sessionId: s.sessionId,
+            cwd: effectiveCwd,
+            title,
+            updatedAt: sqlMeta?.updatedAt || s.updatedAt || new Date().toISOString(),
+            source: "acp",
+            running:
+              this.isAnyBridgeRunning(s.sessionId) ||
+              this.desktopRunningSessions.has(s.sessionId) ||
+              Boolean(sqlMeta?.running),
+            appDataDir,
+            projectId,
+            projectName,
+            projectPath: sqlMeta?.projectPath || meta.projectPath || effectiveCwd,
+            isCliTemp,
+            meta: {
+              ...meta,
+              archived: meta.archived ?? sqlMeta?.archived
+            }
+          });
+        }
+
+        for (const b of brainList) {
+          if (b.isChild || b.isEmptyPlaceholder || !UUID_RE.test(b.sessionId)) continue;
+          const appDataDir = b.appDataDir || "antigravity";
+          this.sessionAppDirs.set(b.sessionId, appDataDir);
+          const meta = this.metaStore.get(b.sessionId);
+          const existing = merged.get(b.sessionId);
+          if (existing) {
+            existing.source = "both";
+            if (b.projectName) existing.projectName = b.projectName;
+            if (b.projectPath) existing.projectPath = b.projectPath;
+            if (b.projectId) existing.projectId = b.projectId;
+            if (b.appDataDir) existing.appDataDir = b.appDataDir;
+            if (b.isCliTemp !== undefined) existing.isCliTemp = b.isCliTemp;
+            if (b.running) existing.running = true;
+            if (!existing.meta.totalTokens && b.totalTokens > 0) {
+              existing.meta = { ...existing.meta, totalTokens: b.totalTokens };
+            }
+          } else {
+            merged.set(b.sessionId, {
+              sessionId: b.sessionId,
+              cwd: b.projectPath || this.config.defaultCwd,
+              title: meta.customTitle || b.title,
+              updatedAt: b.updatedAt,
+              source: "brain",
+              running:
+                this.isAnyBridgeRunning(b.sessionId) ||
+                this.desktopRunningSessions.has(b.sessionId) ||
+                Boolean(b.running),
+              appDataDir,
+              projectId: b.projectId,
+              projectName: b.projectName ?? "未分类项目",
+              projectPath: b.projectPath,
+              isCliTemp: b.isCliTemp,
+              meta: {
+                ...meta,
+                archived: meta.archived ?? b.archived,
+                totalTokens: meta.totalTokens ?? b.totalTokens,
+                lastModel: meta.lastModel ?? b.model
+              }
+            });
+          }
+        }
+
+        const nowMs = Date.now();
+        for (const [sid, pending] of this.promptedDesktopSessions.entries()) {
+          if (merged.has(sid) || nowMs - Date.parse(pending.createdAt) > 60 * 60 * 1000) {
+            this.promptedDesktopSessions.delete(sid);
+            continue;
+          }
+          const meta = this.metaStore.get(sid);
+          merged.set(sid, {
+            sessionId: sid,
+            cwd: pending.cwd,
+            title: meta.customTitle || pending.title,
+            updatedAt: pending.createdAt,
+            source: "brain",
+            running:
+              this.desktopRunningSessions.has(sid) ||
+              this.isAnyBridgeRunning(sid),
+            appDataDir: "antigravity",
+            projectId: pending.projectId,
+            projectName: pending.projectName,
+            projectPath: pending.cwd,
+            isCliTemp: false,
+            meta
+          });
+        }
+
+        // Preserve sessions that have local Codex turns even if desktop placeholder was empty
+        for (const meta of this.metaStore.listAll()) {
+          if (meta.deleted || !meta.codexUpdatedAt) continue;
+          const existing = merged.get(meta.sessionId);
+          if (existing) {
+            const exMs = Date.parse(existing.updatedAt);
+            const cxMs = Date.parse(meta.codexUpdatedAt);
+            if (Number.isFinite(cxMs) && (!Number.isFinite(exMs) || cxMs > exMs)) {
+              existing.updatedAt = meta.codexUpdatedAt;
+            }
+            continue;
+          }
+          const resolvedCwd = meta.projectPath || this.config.defaultCwd;
+          const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+          const firstCodexUser = this.codexTranscripts
+            .readItems(meta.sessionId)
+            .find((i) => i.role === "user");
+          const derivedTitle =
+            meta.customTitle ||
+            firstCodexUser?.content.trim().replace(/\s+/g, " ").slice(0, 40) ||
+            "Codex 对话";
+          merged.set(meta.sessionId, {
+            sessionId: meta.sessionId,
+            cwd: resolvedCwd,
+            title: derivedTitle,
+            updatedAt: meta.codexUpdatedAt,
+            source: "brain",
+            running:
+              this.desktopRunningSessions.has(meta.sessionId) ||
+              this.isAnyBridgeRunning(meta.sessionId),
+            appDataDir: "antigravity",
+            projectId: fallbackProj?.projectId,
+            projectName:
+              meta.projectName ??
+              fallbackProj?.projectName ??
+              (path.basename(resolvedCwd) || "未分类项目"),
+            projectPath: resolvedCwd,
+            isCliTemp: false,
+            meta
+          });
+        }
+
+        // Overlay live ConversationService state (real-time running, timestamps, annotations, unread)
+        for (const [sid, item] of Array.from(merged.entries())) {
+          if (item.meta.deleted || item.meta.isSideQuestion) {
+            merged.delete(sid);
+            continue;
+          }
+        }
+        for (const [sid, item] of Array.from(merged.entries())) {
+          if (
+            item.meta.supersededBySessionId &&
+            (merged.has(item.meta.supersededBySessionId) ||
+              this.metaStore.get(item.meta.supersededBySessionId).deleted)
+          ) {
+            merged.delete(sid);
+            continue;
+          }
+          if (this.isAnyBridgeRunning(item.sessionId) || this.desktopRunningSessions.has(item.sessionId)) {
+            item.running = true;
+          }
+          const live = this.liveDesktopStates.get(item.sessionId);
+          const sqlMeta = sqlIndex.get(item.sessionId);
+          const ann =
+            sqlMeta &&
+            (sqlMeta.lastUserViewMs !== undefined ||
+              sqlMeta.markedAsUnread !== undefined ||
+              sqlMeta.annotationMtimeMs !== undefined)
+              ? {
+                  lastUserViewMs: sqlMeta.lastUserViewMs,
+                  markedAsUnread: sqlMeta.markedAsUnread,
+                  mtimeMs: sqlMeta.annotationMtimeMs
+                }
+              : this.brainWatcher.readAnnotationMeta(item.sessionId);
+
+          if (live) {
+            item.runState = live.runState;
+            item.running =
+              this.isAnyBridgeRunning(item.sessionId) ||
+              this.desktopRunningSessions.has(item.sessionId) ||
+              this.isRunStateActive(live.runState);
+            if (live.updateTime && Date.parse(live.updateTime) > Date.parse(item.updatedAt)) {
+              item.updatedAt = live.updateTime;
+            }
+            if (!item.meta.customTitle && (live.title || live.summary)) {
+              const liveTitle = live.title || live.summary;
+              if (liveTitle && (item.title === item.sessionId.slice(0, 8) || live.title)) {
+                item.title = liveTitle;
+              }
+            }
+            item.meta = {
+              ...item.meta,
+              archived: live.archived ?? item.meta.archived,
+              pinned: live.pinned ?? item.meta.pinned,
+              starred: live.starred ?? item.meta.starred
+            };
+          }
+
+          const activeSubagentCount = Math.max(
+            activeSubagentsByParent.get(item.sessionId) ?? 0,
+            this.brainWatcher.getActiveSubagentCount(
+              item.sessionId,
+              Boolean(item.running)
+            )
+          );
+          if (activeSubagentCount > 0) {
+            item.activeSubagentCount = activeSubagentCount;
+          }
+          const activeTaskCount = this.brainWatcher.getActiveTaskCount(
+            item.sessionId,
+            Boolean(item.running)
+          );
+          if (activeTaskCount > 0) {
+            item.activeTaskCount = activeTaskCount;
+          }
+
+          item.unread = computeUnreadState({
+            running: item.running,
+            updatedAtMs: Date.parse(item.updatedAt),
+            lastUserViewMs: ann.lastUserViewMs,
+            markedAsUnread: ann.markedAsUnread,
+            annotationMtimeMs: ann.mtimeMs,
+            pwaLastViewedAt: item.meta.lastViewedAt,
+            pwaMarkedAsUnread: item.meta.markedAsUnread,
+            pwaMarkedAsUnreadAt: item.meta.markedAsUnreadAt,
+            isCliTemp: item.isCliTemp,
+            nowMs
+          });
+        }
+
+        const list = Array.from(merged.values()).sort((a, b) => {
+          const pinDiff = Number(Boolean(b.meta.pinned)) - Number(Boolean(a.meta.pinned));
+          if (pinDiff !== 0) return pinDiff;
+          return b.updatedAt.localeCompare(a.updatedAt);
+        });
+        return { sessions: list };
+      }
+
+      case "session.search": {
+        const query = String(params.query ?? "").trim().toLowerCase();
+        const { sessions } = (await this.dispatchRpc("session.list", {})) as {
+          sessions: SessionSummary[];
+        };
+        if (!query) return { sessions };
+        return {
+          sessions: sessions.filter(
+            (s) =>
+              s.title.toLowerCase().includes(query) ||
+              s.cwd.toLowerCase().includes(query) ||
+              s.sessionId.toLowerCase().includes(query)
+          )
+        };
+      }
+
+      case "session.create": {
+        const cwd = decodeCwd(String(params.cwd ?? this.config.defaultCwd));
+        const policy = params.execPolicy as ExecPolicy | undefined;
+        const requestedModel =
+          typeof params.model === "string" && params.model.trim()
+            ? params.model.trim()
+            : "";
+        const requestedThought = params.thoughtLevel as ThoughtLevel | undefined;
+        const parsedReq = requestedModel ? parseModelAndThought(requestedModel) : null;
+        const resolvedBaseModel = requestedModel
+          ? isCodexModel(requestedModel)
+            ? CODEX_MODEL_ID
+            : (parsedReq?.model ?? requestedModel)
+          : undefined;
+        const resolvedThought: ThoughtLevel | undefined =
+          requestedThought ?? parsedReq?.thoughtLevel;
+
+        const explicitProjectId =
+          typeof params.projectId === "string" && params.projectId.trim()
+            ? params.projectId.trim()
+            : undefined;
+        const { projectByPath } = this.brainWatcher.getSqliteSnapshot();
+        const projectInfo = this.brainWatcher.getProjectForPath(cwd);
+        const resolvedProjectId =
+          explicitProjectId ??
+          projectInfo?.projectId ??
+          projectByPath.get(path.resolve(cwd))?.projectId;
+        const resolvedProjectName =
+          projectInfo?.projectName ??
+          projectByPath.get(path.resolve(cwd))?.projectName ??
+          (path.basename(cwd) || "新项目");
+
+        if (await this.desktopBridge.isAvailable()) {
+          try {
+            const created = await this.desktopBridge.createConversation({
+              projectId: resolvedProjectId
+            });
+            if (UUID_RE.test(created.conversationId)) {
+              const sid = created.conversationId;
+              this.sessionAppDirs.set(sid, "antigravity");
+              this.createdDesktopMetadata.set(sid, {
+                cwd,
+                projectId: created.projectId || resolvedProjectId,
+                projectName: resolvedProjectName
+              });
+              const metaPatch: Partial<SessionMeta> = {
+                execPolicy: policy ?? this.config.defaultExecPolicy,
+                projectName: resolvedProjectName,
+                projectPath: cwd
+              };
+              if (resolvedBaseModel || resolvedThought) {
+                metaPatch.lastModelUpdatedAt = Date.now();
+                if (resolvedBaseModel) metaPatch.lastModel = resolvedBaseModel;
+                if (resolvedThought) metaPatch.lastThoughtLevel = resolvedThought;
+              }
+              this.metaStore.update(sid, metaPatch);
+              if (resolvedBaseModel && !isCodexModel(resolvedBaseModel)) {
+                this.desktopSessionModels.set(
+                  sid,
+                  resolveFullModelId(
+                    resolvedBaseModel,
+                    resolvedThought ?? "high",
+                    this.availableFullModelIds
+                  )
+                );
+              }
+              const cfg = this.buildDesktopSessionConfig(sid);
+              return { config: cfg, cwd, via: "desktop", projectId: resolvedProjectId };
+            }
+          } catch (err) {
+            console.warn(
+              "[agy-link-daemon] Desktop createConversation fallback to ACP:",
+              err instanceof Error ? err.message : err
+            );
+          }
+        }
+
+        const bridge = this.getAcpBridge("antigravity");
+        let cfg = await bridge.createSession(cwd, policy);
+        this.sessionAppDirs.set(cfg.sessionId, "antigravity");
+        const acpMetaPatch: Partial<SessionMeta> = {
+          projectName: resolvedProjectName,
+          projectPath: cwd
+        };
+        if (resolvedBaseModel || resolvedThought) {
+          acpMetaPatch.lastModelUpdatedAt = Date.now();
+          if (resolvedBaseModel) acpMetaPatch.lastModel = resolvedBaseModel;
+          if (resolvedThought) acpMetaPatch.lastThoughtLevel = resolvedThought;
+        }
+        this.metaStore.update(cfg.sessionId, acpMetaPatch);
+        if (resolvedBaseModel && !isCodexModel(resolvedBaseModel)) {
+          try {
+            cfg = await bridge.setConfig(cfg.sessionId, {
+              model: resolveFullModelId(
+                resolvedBaseModel,
+                resolvedThought ?? "high",
+                this.availableFullModelIds
+              ),
+              ...(resolvedThought ? { thoughtLevel: resolvedThought } : {}),
+              ...(policy ? { execPolicy: policy } : {})
+            });
+          } catch {
+            // Best-effort initial model apply on ACP session
+          }
+        }
+        return {
+          config: this.mergeConfigWithTranscriptTruth(cfg.sessionId, cfg),
+          cwd,
+          via: "acp",
+          projectId: resolvedProjectId
+        };
+      }
+
+      case "session.load": {
+        const sessionId = String(params.sessionId ?? "");
+        const cwd = String(params.cwd ?? this.config.defaultCwd);
+        const autoWatch = params.watch !== false;
+        if (Date.now() - this.lastDesktopSyncAt > 1200) {
+          void this.syncDesktopStatesNow().catch(() => undefined);
+        }
+        if (UUID_RE.test(sessionId)) {
+          const prevMeta = this.metaStore.get(sessionId);
+          const prevViewedMs = prevMeta.lastViewedAt ? Date.parse(prevMeta.lastViewedAt) : 0;
+          const shouldBroadcast =
+            prevMeta.markedAsUnread === true ||
+            !Number.isFinite(prevViewedMs) ||
+            Date.now() - prevViewedMs > 5000;
+          this.metaStore.update(sessionId, {
+            lastViewedAt: new Date().toISOString(),
+            markedAsUnread: false,
+            markedAsUnreadAt: Date.now()
+          });
+          if (shouldBroadcast) {
+            void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+          }
+        }
+
+        const buildCursorTranscriptAndWatch = (effRunning: boolean) => {
+          const ownSnap = this.brainWatcher.readTranscript(sessionId, 35);
+          const mergedOwn = mergeChronologicalTranscripts(
+            ownSnap.items,
+            this.codexTranscripts.readItems(sessionId)
+          );
+          const mergedAll = ownSnap.hasMoreHistory
+            ? mergedOwn
+            : this.prependContinuedAncestors(
+                sessionId,
+                mergedOwn,
+                Math.max(250, mergedOwn.length + 100)
+              );
+          const transcript = this.mergeLiveTurnIntoTranscript(
+            sessionId,
+            mergedAll,
+            effRunning
+          );
+          let watchToken: string | undefined;
+          if (autoWatch) {
+            const sub = this.subscribeClientToBrainWatch(fromClientId, sessionId, {
+              skipInitial: true,
+              afterOffset: ownSnap.byteOffset,
+              afterLineIdx: ownSnap.lineCount,
+              afterTurnAnchorOffset: ownSnap.turnAnchorOffset,
+              afterTurnAnchorLineIdx: ownSnap.turnAnchorLineIdx,
+              lastUserPrompt: ownSnap.lastUserPrompt
+            });
+            watchToken = sub.watchToken;
+          }
+          const snapshotRev = ++this.brainEmitSeq;
+          return {
+            transcript,
+            watching: autoWatch,
+            watchToken,
+            snapshotRev,
+            hasMoreHistory: ownSnap.hasMoreHistory,
+            oldestLineIdx: ownSnap.oldestLineIdx
+          };
+        };
+
+        const runningNow = this.isSessionRunningNow(sessionId);
+        if (
+          UUID_RE.test(sessionId) &&
+          this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
+          (await this.desktopBridge.isAvailable())
+        ) {
+          try {
+            const st = await this.desktopBridge.getConversationState(sessionId);
+            if (st.exists) {
+              const effRunning = runningNow || this.isRunStateActive(st.runState);
+              const {
+                transcript,
+                watching,
+                watchToken,
+                snapshotRev,
+                hasMoreHistory,
+                oldestLineIdx
+              } = buildCursorTranscriptAndWatch(effRunning);
+              return {
+                config: this.buildDesktopSessionConfig(sessionId),
+                transcript,
+                via: "desktop",
+                running: effRunning,
+                watching,
+                watchToken,
+                snapshotRev,
+                hasMoreHistory,
+                oldestLineIdx
+              };
+            }
+          } catch {
+            // Fall through to ACP load on transient desktop bridge error
+          }
+        }
+        try {
+          const { cfg } = await this.loadSessionSmart(sessionId, cwd);
+          const syncedCfg = this.mergeConfigWithTranscriptTruth(sessionId, cfg);
+          const {
+            transcript,
+            watching,
+            watchToken,
+            snapshotRev,
+            hasMoreHistory,
+            oldestLineIdx
+          } = buildCursorTranscriptAndWatch(runningNow);
+          return {
+            config: syncedCfg,
+            transcript,
+            via: "acp",
+            running: runningNow,
+            watching,
+            watchToken,
+            snapshotRev,
+            hasMoreHistory,
+            oldestLineIdx
+          };
+        } catch (err) {
+          const meta = this.metaStore.get(sessionId);
+          if (
+            meta.codexUpdatedAt ||
+            isCodexModel(meta.lastModel) ||
+            this.codexTranscripts.readItems(sessionId).length > 0
+          ) {
+            const {
+              transcript,
+              watching,
+              watchToken,
+              snapshotRev,
+              hasMoreHistory,
+              oldestLineIdx
+            } = buildCursorTranscriptAndWatch(runningNow);
+            return {
+              config: this.buildDesktopSessionConfig(sessionId),
+              transcript,
+              via: "codex",
+              running: runningNow,
+              watching,
+              watchToken,
+              snapshotRev,
+              hasMoreHistory,
+              oldestLineIdx
+            };
+          }
+          throw err;
+        }
+      }
+
+      case "session.history": {
+        const sessionId = String(params.sessionId ?? "").trim();
+        if (!sessionId) {
+          throw new Error("Missing sessionId");
+        }
+        const beforeLineIdx = Number(params.beforeLineIdx ?? -1);
+        if (!Number.isFinite(beforeLineIdx) || beforeLineIdx < 0) {
+          return { items: [], oldestLineIdx: 0, hasMoreHistory: false };
+        }
+        const rawMax = Number(params.maxTurns ?? 25);
+        const maxTurns = Number.isFinite(rawMax)
+          ? Math.min(50, Math.max(5, Math.floor(rawMax)))
+          : 25;
+        const page = this.brainWatcher.readTranscriptHistory(
+          sessionId,
+          beforeLineIdx,
+          maxTurns
+        );
+        const items =
+          !page.hasMoreHistory && page.oldestLineIdx === 0
+            ? this.prependContinuedAncestors(
+                sessionId,
+                page.items,
+                Math.max(250, page.items.length + 100)
+              )
+            : page.items;
+        return {
+          items,
+          oldestLineIdx: page.oldestLineIdx,
+          hasMoreHistory: page.hasMoreHistory
+        };
+      }
+
+      case "session.prompt": {
+        const sessionId = String(params.sessionId ?? "");
+        const text = String(params.text ?? "");
+        const images = (params.images ?? []) as PromptImage[];
+        const cwd = typeof params.cwd === "string" ? params.cwd : this.config.defaultCwd;
+
+        const sel = this.resolveSessionModelSelection(sessionId);
+        const alreadyStartedLocally =
+          this.liveTurns.has(sessionId) ||
+          this.desktopRunningSessions.has(sessionId) ||
+          this.isAnyBridgeRunning(sessionId) ||
+          Boolean(this.metaStore.get(sessionId).supersededBySessionId);
+
+        if (
+          !alreadyStartedLocally &&
+          (text.trim().length > 0 || images.length > 0) &&
+          !isCodexModel(sel.model) &&
+          UUID_RE.test(sessionId) &&
+          this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
+          (await this.desktopBridge.isAvailable())
+        ) {
+          try {
+            const st = await this.desktopBridge.getConversationState(sessionId);
+            if (st.exists && this.isRunStateActive(st.runState)) {
+              const ownPriorItems = this.readOwnMergedTranscript(sessionId, 250);
+              const fullPriorItems = this.prependContinuedAncestors(sessionId, ownPriorItems, 250);
+              const pendingQuestions = extractUnansweredAskQuestions(fullPriorItems);
+              if (pendingQuestions && pendingQuestions.length > 0) {
+                const origMeta = this.metaStore.get(sessionId);
+                const sqlMeta = this.brainWatcher.getSqliteSnapshot().summaries.get(sessionId);
+                const resolvedCwd = decodeCwd(
+                  origMeta.projectPath || sqlMeta?.projectPath || cwd || this.config.defaultCwd
+                );
+                const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+                const projectId = st.projectId || sqlMeta?.projectId || fallbackProj?.projectId;
+                const projectName =
+                  origMeta.projectName ||
+                  sqlMeta?.projectName ||
+                  fallbackProj?.projectName ||
+                  (path.basename(resolvedCwd) || "未分类项目");
+                const origTitle =
+                  origMeta.customTitle ||
+                  st.title ||
+                  sqlMeta?.title ||
+                  (text.trim().replace(/\s+/g, " ").slice(0, 40) || "对话");
+
+                const created = await this.desktopBridge.createConversation({
+                  projectId,
+                  title: origTitle
+                });
+                if (UUID_RE.test(created.conversationId)) {
+                  const newSid = created.conversationId;
+                  const nowMs = Date.now();
+                  const nowIso = new Date(nowMs).toISOString();
+                  this.sessionAppDirs.set(newSid, "antigravity");
+
+                  const fullModel =
+                    sel.explicitFullModel ??
+                    resolveFullModelId(sel.model, sel.thoughtLevel, this.availableFullModelIds);
+                  this.desktopSessionModels.set(newSid, fullModel);
+
+                  const ancestorPrefix = `cont-${sessionId.slice(0, 8)}-`;
+                  const snapshotAncestors = fullPriorItems.map((it) => ({
+                    ...it,
+                    id: it.id.startsWith("cont-") ? it.id : `${ancestorPrefix}${it.id}`
+                  }));
+                  this.saveContinuedSnapshot(newSid, snapshotAncestors);
+
+                  this.metaStore.update(newSid, {
+                    customTitle: origMeta.customTitle,
+                    starred: origMeta.starred,
+                    pinned: origMeta.pinned,
+                    archived: false,
+                    execPolicy: origMeta.execPolicy ?? this.config.defaultExecPolicy,
+                    projectName,
+                    projectPath: resolvedCwd,
+                    lastModel: sel.model,
+                    lastThoughtLevel: sel.thoughtLevel,
+                    lastModelUpdatedAt: nowMs,
+                    lastViewedAt: nowIso,
+                    continuedFromSessionId: sessionId,
+                    continuedFromCount: ownPriorItems.length
+                  });
+
+                  this.brainWatcher.unwatch(sessionId);
+                  this.liveDesktopStates.delete(sessionId);
+                  this.promptedDesktopSessions.delete(sessionId);
+                  const oldRun = this.desktopRunningSessions.get(sessionId);
+                  if (oldRun?.timer) clearTimeout(oldRun.timer);
+                  this.desktopRunningSessions.delete(sessionId);
+
+                  let retiredPatch: Partial<SessionMeta> = {
+                    supersededBySessionId: newSid
+                  };
+                  try {
+                    await this.desktopBridge.deleteConversation(sessionId);
+                    retiredPatch = {
+                      supersededBySessionId: newSid,
+                      deleted: true,
+                      archived: true,
+                      pinned: false,
+                      starred: false,
+                      markedAsUnread: false
+                    };
+                  } catch (delErr) {
+                    console.warn(
+                      "[agy-link-daemon] Failed to delete superseded desktop session, falling back to archive:",
+                      delErr instanceof Error ? delErr.message : delErr
+                    );
+                    try {
+                      await this.desktopBridge.updateConversation(sessionId, {
+                        archived: true
+                      });
+                      retiredPatch = {
+                        supersededBySessionId: newSid,
+                        archived: true,
+                        markedAsUnread: false
+                      };
+                    } catch (archErr) {
+                      console.warn(
+                        "[agy-link-daemon] Failed to archive superseded desktop session:",
+                        archErr instanceof Error ? archErr.message : archErr
+                      );
+                    }
+                  }
+                  this.metaStore.update(sessionId, retiredPatch);
+
+                  if (
+                    this.grillMeSessions.has(sessionId) ||
+                    fullPriorItems.some((it) => /\/grill-me\b/i.test(it.content))
+                  ) {
+                    this.grillMeSessions.add(newSid);
+                  }
+
+                  this.promptedDesktopSessions.set(newSid, {
+                    cwd: resolvedCwd,
+                    projectId: created.projectId || projectId,
+                    projectName,
+                    title: origTitle,
+                    createdAt: nowIso
+                  });
+
+                  this.liveTurns.set(newSid, {
+                    id: `live-${nowMs}`,
+                    startedAt: nowMs,
+                    userMessage: {
+                      id: `live-u-${nowMs}`,
+                      text,
+                      images: images.length > 0 ? images : undefined,
+                      createdAt: nowIso
+                    },
+                    thinking: "",
+                    content: "",
+                    toolCalls: [],
+                    model: sel.model,
+                    via: "desktop"
+                  });
+
+                  void this.broadcastEvent("sessions.changed", { ts: nowMs });
+
+                  const contextBlock = formatRelayContextBlock(fullPriorItems, pendingQuestions);
+                  const relayedPrompt =
+                    `${text}\n\n` +
+                    `<AGY_LINK_CHANNEL>\n` +
+                    `[手机端 PWA 无缝续接上下文]\n` +
+                    `原桌面会话因 ask_question 弹窗挂起，用户已在手机端直接点选/输入作答并续接至本会话。请基于以下历史对话与待答问题，直接衔接用户上方的回答继续推进（不要重复寒暄，严禁调用会阻塞桌面弹窗的 ask_question 工具；若仍需继续追问选择题，请在回复末尾输出 \`\`\`agy-qa JSON 代码块并正常结束本轮；若已全部对齐，请直接给出完整方案或结论）：\n\n` +
+                    `${contextBlock}\n` +
+                    `</AGY_LINK_CHANNEL>`;
+
+                  const relayTimer = setTimeout(() => {
+                    void this.sendPromptSmart(newSid, {
+                      text: relayedPrompt,
+                      displayText: text,
+                      images,
+                      cwd: resolvedCwd
+                    });
+                  }, 60);
+                  relayTimer.unref();
+
+                  return {
+                    started: true,
+                    sessionId: newSid,
+                    relayedFromSessionId: sessionId,
+                    config: this.buildDesktopSessionConfig(newSid)
+                  };
+                }
+              }
+            }
+          } catch (err) {
+            console.warn(
+              "[agy-link-daemon] Seamless relay for desktop ask_question failed, falling back:",
+              err instanceof Error ? err.message : err
+            );
+          }
+        }
+
+        if (UUID_RE.test(sessionId) && (text.trim().length > 0 || images.length > 0)) {
+          const created = this.createdDesktopMetadata.get(sessionId);
+          this.createdDesktopMetadata.delete(sessionId);
+          const alreadyInSql = this.brainWatcher.getSqliteSnapshot().summaries.has(sessionId);
+          if (!alreadyInSql && (created || (await this.desktopBridge.isAvailable()))) {
+            const resolvedCwd = created?.cwd || decodeCwd(cwd);
+            const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+            const title =
+              text.trim().replace(/\s+/g, " ").slice(0, 40) || "图片对话";
+            this.promptedDesktopSessions.set(sessionId, {
+              cwd: resolvedCwd,
+              projectId: created?.projectId ?? fallbackProj?.projectId,
+              projectName:
+                created?.projectName ??
+                this.metaStore.get(sessionId).projectName ??
+                fallbackProj?.projectName ??
+                (path.basename(resolvedCwd) || "新项目"),
+              title,
+              createdAt: new Date().toISOString()
+            });
+            void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+          }
+        }
+        const promptNow = Date.now();
+        this.liveTurns.set(sessionId, {
+          id: `live-${promptNow}`,
+          startedAt: promptNow,
+          userMessage: {
+            id: `live-u-${promptNow}`,
+            text,
+            images: images.length > 0 ? images : undefined,
+            createdAt: new Date(promptNow).toISOString()
+          },
+          thinking: "",
+          content: "",
+          toolCalls: [],
+          model: sel.model
+        });
+        // Broadcast user message to other paired clients for instant multi-device sync
+        void this.broadcastEvent("session.event", {
+          sessionId,
+          kind: "user_message",
+          text,
+          images,
+          originClientId: fromClientId,
+          createdAt: new Date().toISOString()
+        });
+        const effectivePrompt = this.prepareInteractivePrompt(sessionId, text);
+        void this.sendPromptSmart(sessionId, {
+          text: effectivePrompt,
+          displayText: text,
+          images,
+          cwd
+        });
+        const { sessionId: _unused } = { sessionId };
+        return { started: true, sessionId };
+      }
+
+      case "session.btw": {
+        const parentSessionId =
+          typeof params.parentSessionId === "string" ? params.parentSessionId.trim() : "";
+        const question = typeof params.question === "string" ? params.question.trim() : "";
+        const images = (params.images ?? []) as PromptImage[];
+        if (!question && images.length === 0) {
+          throw new Error("请在 /btw 后输入问题内容");
+        }
+        const rawCwd =
+          typeof params.cwd === "string" && params.cwd.trim()
+            ? params.cwd.trim()
+            : this.config.defaultCwd;
+        const parentMeta = UUID_RE.test(parentSessionId)
+          ? this.metaStore.get(parentSessionId)
+          : undefined;
+        const parentSql = UUID_RE.test(parentSessionId)
+          ? this.brainWatcher.getSqliteSnapshot().summaries.get(parentSessionId)
+          : undefined;
+        const resolvedCwd = decodeCwd(
+          parentMeta?.projectPath || parentSql?.projectPath || rawCwd
+        );
+        const explicitProjectId =
+          typeof params.projectId === "string" && params.projectId.trim()
+            ? params.projectId.trim()
+            : undefined;
+        const projInfo = this.brainWatcher.getProjectForPath(resolvedCwd);
+        const resolvedProjectId =
+          explicitProjectId || parentSql?.projectId || projInfo?.projectId;
+        const resolvedProjectName =
+          parentMeta?.projectName ||
+          parentSql?.projectName ||
+          projInfo?.projectName ||
+          (path.basename(resolvedCwd) || "未分类项目");
+
+        const requestedModel =
+          typeof params.model === "string" && params.model.trim()
+            ? params.model.trim()
+            : "";
+        const parentSel = UUID_RE.test(parentSessionId)
+          ? this.resolveSessionModelSelection(parentSessionId)
+          : { model: "gemini-4-neon", thoughtLevel: "high" as ThoughtLevel };
+        const parsedReq = requestedModel ? parseModelAndThought(requestedModel) : null;
+        const baseModel = requestedModel
+          ? isCodexModel(requestedModel)
+            ? CODEX_MODEL_ID
+            : (parsedReq?.model ?? requestedModel)
+          : parentSel.model;
+        const thoughtLevel: ThoughtLevel =
+          parsedReq?.thoughtLevel ?? parentSel.thoughtLevel ?? "high";
+        const fullModel =
+          !isCodexModel(baseModel)
+            ? resolveFullModelId(baseModel, thoughtLevel, this.availableFullModelIds)
+            : CODEX_MODEL_ID;
+
+        let contextSnippet = "";
+        if (UUID_RE.test(parentSessionId)) {
+          try {
+            const recent = this.readMergedTranscript(parentSessionId, 8).filter(
+              (m) => m.role === "user" || m.role === "assistant"
+            );
+            const lines: string[] = [];
+            let totalChars = 0;
+            for (const m of recent.slice(-6)) {
+              const label = m.role === "user" ? "[用户]" : "[AI]";
+              const text = (m.content || "").trim().slice(0, 900);
+              if (!text) continue;
+              if (totalChars + text.length > 4200) break;
+              totalChars += text.length;
+              lines.push(`${label}: ${text}`);
+            }
+            if (lines.length > 0) {
+              contextSnippet = `以下是当前主对话的近期上下文摘录（仅供参考）：\n${lines.join("\n\n")}\n\n`;
+            }
+          } catch {
+            // ignore parent transcript read error
+          }
+        }
+
+        const displayQuestion = question || "（附带图片提问）";
+        const shortTitle = `旁路：${displayQuestion.replace(/\s+/g, " ").slice(0, 26)}`;
+        const wrappedPrompt =
+          `[旁路分支提问 / Side Question]\n` +
+          `请针对末尾的「旁路问题」仅做只读检索、分析与简明作答，切勿修改任何代码文件、配置或外部状态。\n` +
+          contextSnippet +
+          `旁路问题：${displayQuestion}`;
+
+        const nowMs = Date.now();
+        if (isCodexModel(baseModel)) {
+          if (!this.codexBridge.detectStatus().available) {
+            throw new Error("当前设备未检测到已登录或已配置的 Codex CLI");
+          }
+          const sideSid = crypto.randomUUID();
+          this.metaStore.update(sideSid, {
+            isSideQuestion: true,
+            ...(UUID_RE.test(parentSessionId) ? { parentSessionId } : {}),
+            customTitle: shortTitle,
+            projectName: resolvedProjectName,
+            projectPath: resolvedCwd,
+            execPolicy: "plan",
+            lastModel: CODEX_MODEL_ID,
+            lastThoughtLevel: thoughtLevel,
+            lastModelUpdatedAt: nowMs,
+            codexUpdatedAt: new Date(nowMs).toISOString()
+          });
+          void this.sendPromptViaCodex(
+            sideSid,
+            {
+              text: wrappedPrompt,
+              displayText: displayQuestion,
+              images,
+              cwd: resolvedCwd
+            },
+            thoughtLevel
+          );
+          return {
+            sessionId: sideSid,
+            title: shortTitle,
+            parentSessionId: parentSessionId || undefined,
+            via: "codex"
+          };
+        }
+
+        if (await this.desktopBridge.isAvailable()) {
+          let created: { conversationId: string; projectId?: string };
+          try {
+            created = await this.desktopBridge.createConversation({
+              projectId: resolvedProjectId,
+              title: shortTitle,
+              model: fullModel,
+              tags: ["side-question"],
+              ...(images.length === 0 ? { prompt: wrappedPrompt } : {})
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const isTagsUnsupported =
+              /\btags\b|unknown\s+field|invalid\s+argument|unrecognized|HTTP\s+400/i.test(
+                msg
+              );
+            if (!isTagsUnsupported) {
+              throw err;
+            }
+            created = await this.desktopBridge.createConversation({
+              projectId: resolvedProjectId,
+              title: shortTitle,
+              model: fullModel,
+              ...(images.length === 0 ? { prompt: wrappedPrompt } : {})
+            });
+          }
+          const sideSid = created.conversationId;
+          this.sessionAppDirs.set(sideSid, "antigravity");
+          this.desktopSessionModels.set(sideSid, fullModel);
+          this.metaStore.update(sideSid, {
+            isSideQuestion: true,
+            ...(UUID_RE.test(parentSessionId) ? { parentSessionId } : {}),
+            customTitle: shortTitle,
+            projectName: resolvedProjectName,
+            projectPath: resolvedCwd,
+            execPolicy: "plan",
+            lastModel: baseModel,
+            lastThoughtLevel: thoughtLevel,
+            lastModelUpdatedAt: nowMs,
+            lastViewedAt: new Date(nowMs).toISOString()
+          });
+
+          const entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string } = {
+            startedAt: nowMs,
+            timer: null,
+            model: fullModel
+          };
+          this.desktopRunningSessions.set(sideSid, entry);
+          if (!this.internalDesktopWatches.has(sideSid)) {
+            const sub = this.subscribeClientToBrainWatch("", sideSid, { skipInitial: true });
+            this.internalDesktopWatches.set(sideSid, sub.unsubscribe);
+          }
+          this.brainWatcher.setFastPoll(sideSid, true);
+
+          if (images.length > 0) {
+            void this.sendPromptViaDesktop(sideSid, { text: wrappedPrompt, images }).catch(
+              (err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                this.desktopRunningSessions.delete(sideSid);
+                this.brainWatcher.setFastPoll(sideSid, false);
+                const unsub = this.internalDesktopWatches.get(sideSid);
+                if (unsub) {
+                  this.internalDesktopWatches.delete(sideSid);
+                  unsub();
+                }
+                this.sideErrorTurns.set(sideSid, {
+                  id: `err-${Date.now()}`,
+                  role: "system",
+                  content: `旁路发送失败：${msg}`
+                });
+                void this.broadcastEvent("session.event", {
+                  sessionId: sideSid,
+                  kind: "error",
+                  message: msg
+                });
+              }
+            );
+          } else {
+            this.pollDesktopTurnCompletion(sideSid, entry, undefined, { notify: false });
+          }
+
+          return {
+            sessionId: sideSid,
+            title: shortTitle,
+            parentSessionId: parentSessionId || undefined,
+            via: "desktop"
+          };
+        }
+
+        const bridge = this.getAcpBridge("antigravity");
+        let cfg = await bridge.createSession(resolvedCwd, "plan");
+        const sideSid = cfg.sessionId;
+        this.sessionAppDirs.set(sideSid, "antigravity");
+        this.metaStore.update(sideSid, {
+          isSideQuestion: true,
+          ...(UUID_RE.test(parentSessionId) ? { parentSessionId } : {}),
+          customTitle: shortTitle,
+          projectName: resolvedProjectName,
+          projectPath: resolvedCwd,
+          execPolicy: "plan",
+          lastModel: baseModel,
+          lastThoughtLevel: thoughtLevel,
+          lastModelUpdatedAt: nowMs,
+          lastViewedAt: new Date(nowMs).toISOString()
+        });
+        try {
+          cfg = await bridge.setConfig(
+            sideSid,
+            {
+              model: fullModel,
+              thoughtLevel,
+              execPolicy: "plan"
+            },
+            { strictMode: true }
+          );
+        } catch (err) {
+          await bridge.closeSession(sideSid).catch(() => undefined);
+          this.metaStore.update(sideSid, { deleted: true });
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`无法开启旁路只读沙箱，已终止操作: ${msg}`);
+        }
+        void this.sendPromptSmart(sideSid, {
+          text: wrappedPrompt,
+          displayText: displayQuestion,
+          images,
+          cwd: resolvedCwd
+        });
+        return {
+          sessionId: sideSid,
+          title: shortTitle,
+          parentSessionId: parentSessionId || undefined,
+          via: "acp"
+        };
+      }
+
+      case "session.cancel": {
+        const sessionId = String(params.sessionId ?? "");
+        if (this.codexBridge.cancelSession(sessionId)) {
+          return { cancelled: true, via: "codex" };
+        }
+        if (this.desktopRunningSessions.has(sessionId)) {
+          return {
+            cancelled: false,
+            via: "desktop",
+            reason: "桌面客户端运行中，请在 Antigravity 桌面端点击停止"
+          };
+        }
+        if (
+          UUID_RE.test(sessionId) &&
+          this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
+          (await this.desktopBridge.isAvailable())
+        ) {
+          try {
+            const st = await this.desktopBridge.getConversationState(sessionId);
+            const upper = (st.runState ?? "").toUpperCase();
+            if (st.exists && (upper.includes("RUNNING") || upper.includes("CANCELLING"))) {
+              return {
+                cancelled: false,
+                via: "desktop",
+                reason: "桌面客户端运行中，请在 Antigravity 桌面端点击停止"
+              };
+            }
+          } catch {
+            // Fall through to ACP cancel
+          }
+        }
+        await this.resolveSessionBridge(sessionId).cancelSession(sessionId);
+        return { cancelled: true, via: "acp" };
+      }
+
+      case "session.setConfig": {
+        const sessionId = String(params.sessionId ?? "");
+        const model = typeof params.model === "string" ? params.model : undefined;
+        const thoughtLevel =
+          typeof params.thoughtLevel === "string"
+            ? (params.thoughtLevel as ThoughtLevel)
+            : undefined;
+        const existingMeta = this.metaStore.get(sessionId);
+        const rawExecPolicy =
+          typeof params.execPolicy === "string"
+            ? (params.execPolicy as ExecPolicy)
+            : undefined;
+        const execPolicy =
+          existingMeta.isSideQuestion && rawExecPolicy && rawExecPolicy !== "plan"
+            ? ("plan" as ExecPolicy)
+            : rawExecPolicy;
+
+        const nowMs = Date.now();
+        const currentSel = this.resolveSessionModelSelection(sessionId);
+        const nextBaseModel = model
+          ? parseModelAndThought(model)?.model ?? model
+          : currentSel.model;
+        const nextThought = thoughtLevel ?? currentSel.thoughtLevel;
+
+        if (model || thoughtLevel) {
+          const fullId = resolveFullModelId(
+            nextBaseModel,
+            nextThought,
+            this.availableFullModelIds
+          );
+          this.desktopSessionModels.set(sessionId, fullId);
+          this.metaStore.update(sessionId, {
+            lastModel: nextBaseModel,
+            lastThoughtLevel: nextThought,
+            lastModelUpdatedAt: nowMs
+          });
+        }
+        if (execPolicy) {
+          this.metaStore.update(sessionId, { execPolicy });
+        }
+
+        if (isCodexModel(nextBaseModel)) {
+          const codexCfg = this.buildDesktopSessionConfig(sessionId);
+          void this.broadcastEvent("session.event", {
+            sessionId,
+            kind: "config_update",
+            config: codexCfg
+          });
+          return { config: codexCfg };
+        }
+
+        const appDir = this.resolveSessionAppDataDir(sessionId);
+        let bridge = this.getAcpBridge(appDir);
+        if (
+          !bridge.hasSessionLoaded(sessionId) &&
+          UUID_RE.test(sessionId) &&
+          appDir === "antigravity" &&
+          (await this.desktopBridge.isAvailable())
+        ) {
+          try {
+            const st = await this.desktopBridge.getConversationState(sessionId);
+            if (st.exists) {
+              const updatedCfg = this.buildDesktopSessionConfig(sessionId);
+              void this.broadcastEvent("session.event", {
+                sessionId,
+                kind: "config_update",
+                config: updatedCfg
+              });
+              return { config: updatedCfg };
+            }
+          } catch {
+            // Fall through to ACP config
+          }
+        }
+
+        if (!bridge.hasSessionLoaded(sessionId)) {
+          const cwd = this.metaStore.get(sessionId).projectPath || this.config.defaultCwd;
+          const loaded = await this.loadSessionSmart(sessionId, cwd);
+          bridge = this.getAcpBridge(loaded.appDataDir);
+        }
+
+        const cfg = await bridge.setConfig(sessionId, {
+          model: nextBaseModel,
+          thoughtLevel: nextThought,
+          execPolicy
+        });
+        void this.broadcastEvent("session.event", {
+          sessionId,
+          kind: "config_update",
+          config: cfg
+        });
+        return { config: cfg };
+      }
+
+      case "session.meta.update": {
+        const sessionId = String(params.sessionId ?? "");
+        const rawPatch = (params.patch ?? {}) as Partial<SessionMeta>;
+        const patch: Partial<SessionMeta> = { ...rawPatch };
+        if (typeof patch.customTitle === "string") {
+          patch.customTitle = patch.customTitle.trim() || undefined;
+        }
+        if (patch.markedAsUnread === true) {
+          patch.markedAsUnreadAt = Date.now();
+        } else if (patch.markedAsUnread === false) {
+          patch.markedAsUnreadAt = Date.now();
+          patch.lastViewedAt = new Date().toISOString();
+        }
+        const meta = this.metaStore.update(sessionId, patch);
+        if (patch.archived) {
+          this.promptedDesktopSessions.delete(sessionId);
+          this.createdDesktopMetadata.delete(sessionId);
+        }
+        if (UUID_RE.test(sessionId)) {
+          const ann: {
+            title?: string;
+            pinned?: boolean;
+            starred?: boolean;
+            archived?: boolean;
+          } = {};
+          if (typeof rawPatch.customTitle === "string") ann.title = rawPatch.customTitle.trim();
+          if (typeof patch.pinned === "boolean") ann.pinned = patch.pinned;
+          if (typeof patch.starred === "boolean") ann.starred = patch.starred;
+          if (typeof patch.archived === "boolean") ann.archived = patch.archived;
+          if (Object.keys(ann).length > 0 && (await this.desktopBridge.isAvailable())) {
+            try {
+              await this.desktopBridge.updateConversation(sessionId, ann);
+            } catch (err) {
+              console.warn(
+                "[agy-link-daemon] Desktop updateConversation failed:",
+                err instanceof Error ? err.message : err
+              );
+            }
+          }
+        }
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        return { meta };
+      }
+
+      case "session.delete": {
+        const sessionId = String(params.sessionId ?? "").trim();
+        if (!sessionId) {
+          throw new Error("Missing sessionId");
+        }
+        this.unsubscribeAllForSession(sessionId);
+        this.brainWatcher.unwatch(sessionId);
+        this.deleteContinuedSnapshot(sessionId);
+        this.codexBridge.cancelSession(sessionId);
+        this.codexTranscripts.deleteSession(sessionId);
+        this.promptedDesktopSessions.delete(sessionId);
+        this.createdDesktopMetadata.delete(sessionId);
+        this.liveDesktopStates.delete(sessionId);
+        const runningEntry = this.desktopRunningSessions.get(sessionId);
+        if (runningEntry) {
+          if (runningEntry.timer) clearTimeout(runningEntry.timer);
+          this.desktopRunningSessions.delete(sessionId);
+        }
+
+        let via: "desktop" | "local" = "local";
+        if (UUID_RE.test(sessionId) && (await this.desktopBridge.isAvailable())) {
+          try {
+            await this.desktopBridge.deleteConversation(sessionId);
+            via = "desktop";
+          } catch (err) {
+            console.warn(
+              "[agy-link-daemon] Desktop deleteConversation failed, falling back to local hide:",
+              err instanceof Error ? err.message : err
+            );
+          }
+        }
+        this.metaStore.update(sessionId, {
+          deleted: true,
+          archived: true,
+          pinned: false,
+          starred: false,
+          markedAsUnread: false
+        });
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        return { deleted: true, sessionId, via };
+      }
+
+      case "permission.respond": {
+        const requestId = String(params.requestId ?? "");
+        const optionId =
+          params.optionId === null || params.optionId === undefined
+            ? null
+            : String(params.optionId);
+        let matched = false;
+        for (const bridge of this.acpBridges.values()) {
+          if (bridge.respondPermission(requestId, optionId)) {
+            matched = true;
+            break;
+          }
+        }
+        return { ok: matched };
+      }
+
+      case "brain.list":
+        return { conversations: this.brainWatcher.listConversations(50) };
+
+      case "brain.watch": {
+        const sessionId = String(params.sessionId ?? "");
+        const skipInitial = Boolean(params.skipInitial);
+        const afterOffset =
+          typeof params.afterOffset === "number" ? params.afterOffset : undefined;
+        const afterLineIdx =
+          typeof params.afterLineIdx === "number" ? params.afterLineIdx : undefined;
+        if (!skipInitial && Date.now() - this.lastDesktopSyncAt > 1200) {
+          void this.syncDesktopStatesNow().catch(() => undefined);
+        }
+        if (!skipInitial && UUID_RE.test(sessionId)) {
+          const prevMeta = this.metaStore.get(sessionId);
+          const prevViewedMs = prevMeta.lastViewedAt ? Date.parse(prevMeta.lastViewedAt) : 0;
+          const shouldBroadcast =
+            prevMeta.markedAsUnread === true ||
+            !Number.isFinite(prevViewedMs) ||
+            Date.now() - prevViewedMs > 5000;
+          this.metaStore.update(sessionId, {
+            lastViewedAt: new Date().toISOString(),
+            markedAsUnread: false,
+            markedAsUnreadAt: Date.now()
+          });
+          if (shouldBroadcast) {
+            void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+          }
+        }
+        let runningNow = this.isSessionRunningNow(sessionId);
+        if (
+          !skipInitial &&
+          !runningNow &&
+          UUID_RE.test(sessionId) &&
+          this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
+          (await this.desktopBridge.isAvailable())
+        ) {
+          try {
+            const st = await this.desktopBridge.getConversationState(sessionId);
+            if (st.exists && this.isRunStateActive(st.runState)) {
+              runningNow = true;
+            }
+          } catch {
+            // ignore transient desktop bridge state check failure
+          }
+        }
+        const watchRes = this.subscribeClientToBrainWatch(fromClientId, sessionId, {
+          skipInitial,
+          afterOffset,
+          afterLineIdx
+        });
+        if (runningNow) {
+          this.brainWatcher.setFastPoll(sessionId, true);
+        }
+        const mergedOwnDisk = skipInitial
+          ? watchRes.initial
+          : mergeChronologicalTranscripts(
+              watchRes.initial,
+              this.codexTranscripts.readItems(sessionId)
+            );
+        const mergedDisk =
+          skipInitial || watchRes.hasMoreHistory
+            ? mergedOwnDisk
+            : this.prependContinuedAncestors(
+                sessionId,
+                mergedOwnDisk,
+                Math.max(250, mergedOwnDisk.length + 100)
+              );
+        const items = skipInitial
+          ? mergedDisk
+          : this.mergeLiveTurnIntoTranscript(sessionId, mergedDisk, runningNow);
+        const snapshotRev = ++this.brainEmitSeq;
+        const artifacts = this.brainWatcher.listArtifacts(sessionId);
+        const config = this.buildDesktopSessionConfig(sessionId);
+        return {
+          items,
+          artifacts,
+          config,
+          running: runningNow,
+          watchToken: watchRes.watchToken,
+          snapshotRev,
+          hasMoreHistory: watchRes.hasMoreHistory,
+          oldestLineIdx: watchRes.oldestLineIdx,
+          cursor: {
+            byteOffset: watchRes.byteOffset,
+            lineCount: watchRes.lineCount
+          }
+        };
+      }
+
+      case "brain.unwatch": {
+        const sessionId = String(params.sessionId ?? "");
+        const watchToken =
+          typeof params.watchToken === "string" ? params.watchToken : undefined;
+        if (fromClientId) {
+          this.unsubscribeClientBrainWatch(fromClientId, sessionId, watchToken);
+        } else {
+          this.brainWatcher.unwatch(sessionId);
+        }
+        return { ok: true };
+      }
+
+      case "brain.artifacts.list": {
+        const sessionId = String(params.sessionId ?? "");
+        return { artifacts: this.brainWatcher.listArtifacts(sessionId) };
+      }
+
+      case "brain.artifacts.read": {
+        const sessionId = String(params.sessionId ?? "");
+        const relativePath = String(params.relativePath ?? "");
+        return this.brainWatcher.readArtifact(sessionId, relativePath);
+      }
+
+      case "brain.overview": {
+        const sessionId = String(params.sessionId ?? "");
+        const parentRunning = this.isSessionRunningNow(sessionId);
+        const overview = this.brainWatcher.getConversationOverview(sessionId, parentRunning);
+        const bridgeAvail = await this.desktopBridge.isAvailable().catch(() => false);
+        const nowMs = Date.now();
+        const subBridgeStates = new Map<string, { exists: boolean; running: boolean; updateTime?: string }>();
+        if (bridgeAvail && overview.subagents.length > 0) {
+          const candidates = overview.subagents.filter((sub, idx) => {
+            if (!UUID_RE.test(sub.conversationId)) return false;
+            if (this.resolveSessionAppDataDir(sub.conversationId) !== "antigravity") return false;
+            const updMs = sub.updatedAt ? Date.parse(sub.updatedAt) : 0;
+            return (
+              Boolean(sub.running) ||
+              sub.state === "UNKNOWN" ||
+              idx < 4 ||
+              (Number.isFinite(updMs) && updMs > 0 && nowMs - updMs <= 15 * 60_000)
+            );
+          });
+          if (candidates.length > 0) {
+            const probeBatch = Promise.allSettled(
+              candidates.slice(0, 8).map(async (sub) => {
+                const st = await this.desktopBridge.getConversationState(sub.conversationId);
+                subBridgeStates.set(sub.conversationId, {
+                  exists: Boolean(st.exists),
+                  running: Boolean(st.exists && this.isRunStateActive(st.runState)),
+                  updateTime: st.updateTime
+                });
+              })
+            );
+            await Promise.race([
+              probeBatch,
+              new Promise<void>((resolve) => setTimeout(resolve, 900))
+            ]);
+          }
+        }
+        overview.subagents = overview.subagents
+          .map((sub) => {
+            const liveDesk = this.liveDesktopStates.get(sub.conversationId);
+            const liveProbe = subBridgeStates.get(sub.conversationId);
+            const bridgeRunning = this.isSessionRunningNow(sub.conversationId);
+            let running = Boolean(sub.running);
+            let state = sub.state;
+            if (bridgeRunning || (liveDesk && this.isRunStateActive(liveDesk.runState))) {
+              running = true;
+              state = "RUNNING";
+            } else if (liveProbe?.exists) {
+              running = liveProbe.running;
+              state = liveProbe.running ? "RUNNING" : "DONE";
+            }
+            return {
+              ...sub,
+              running,
+              state,
+              updatedAt: liveProbe?.updateTime || liveDesk?.updateTime || sub.updatedAt
+            };
+          })
+          .sort((a, b) => {
+            const runDiff = Number(Boolean(b.running)) - Number(Boolean(a.running));
+            if (runDiff !== 0) return runDiff;
+            if (a.spawnStepIndex !== undefined && b.spawnStepIndex !== undefined) {
+              return b.spawnStepIndex - a.spawnStepIndex;
+            }
+            return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+          });
+        const existingSqIds = new Set(overview.sideQuestions.map((sq) => sq.conversationId));
+        for (const meta of this.metaStore.listAll()) {
+          if (
+            meta.deleted ||
+            !meta.isSideQuestion ||
+            meta.parentSessionId !== sessionId ||
+            existingSqIds.has(meta.sessionId)
+          ) {
+            continue;
+          }
+          existingSqIds.add(meta.sessionId);
+          overview.sideQuestions.push({
+            conversationId: meta.sessionId,
+            title: meta.customTitle || meta.sessionId.slice(0, 8),
+            updatedAt: meta.codexUpdatedAt || meta.lastViewedAt || new Date().toISOString(),
+            running: this.isSessionRunningNow(meta.sessionId)
+          });
+        }
+        overview.sideQuestions = overview.sideQuestions.map((sq) => {
+          const live = this.liveDesktopStates.get(sq.conversationId);
+          const running =
+            this.isSessionRunningNow(sq.conversationId) ||
+            Boolean(live && this.isRunStateActive(live.runState));
+          return {
+            ...sq,
+            running,
+            updatedAt: live?.updateTime || sq.updatedAt
+          };
+        });
+        overview.sideQuestions.sort((a, b) => {
+          const runDiff = Number(Boolean(b.running)) - Number(Boolean(a.running));
+          if (runDiff !== 0) return runDiff;
+          return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+        });
+        return { overview };
+      }
+
+      case "brain.read": {
+        const sessionId = String(params.sessionId ?? "");
+        const limit =
+          typeof params.limit === "number" && params.limit > 0
+            ? Math.min(params.limit, 500)
+            : 200;
+        let running = this.isSessionRunningNow(sessionId);
+        if (
+          !running &&
+          UUID_RE.test(sessionId) &&
+          this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
+          (await this.desktopBridge.isAvailable())
+        ) {
+          try {
+            const st = await this.desktopBridge.getConversationState(sessionId);
+            if (st.exists && this.isRunStateActive(st.runState)) {
+              running = true;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const ownDisk = this.readMergedTranscript(sessionId, limit);
+        return {
+          items: this.mergeLiveTurnIntoTranscript(sessionId, ownDisk, running),
+          running
+        };
+      }
+
+      case "workspace.roots":
+        return {
+          defaultCwd: this.config.defaultCwd,
+          roots: this.workspace.getAllowedRoots()
+        };
+
+      case "workspace.tree": {
+        const target = String(params.path ?? this.config.defaultCwd);
+        return { path: target, entries: this.workspace.listTree(target) };
+      }
+
+      case "workspace.readFile": {
+        const target = String(params.path ?? "");
+        return this.workspace.readFile(target);
+      }
+
+      case "file.preview": {
+        const target = String(params.path ?? "");
+        const lineRange =
+          typeof params.lineRange === "string" ? params.lineRange : undefined;
+        return this.workspace.previewFile(target, {
+          lineRange,
+          extraAllowedRoots: [
+            os.homedir(),
+            path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+            this.brainWatcher.getBrainDir()
+          ]
+        });
+      }
+
+      case "workspace.gitDiff": {
+        const target = String(params.path ?? this.config.defaultCwd);
+        return await this.workspace.gitDiff(target);
+      }
+
+      case "screen.capture":
+        return await captureDesktopScreen();
+
+      case "audio.transcribe": {
+        const dataBase64 = String(params.dataBase64 ?? "");
+        const mimeType =
+          typeof params.mimeType === "string" ? params.mimeType : "audio/mp4";
+        const language =
+          typeof params.language === "string" ? params.language : "zh";
+        return await this.transcriber.transcribe({
+          dataBase64,
+          mimeType,
+          language
+        });
+      }
+
+      case "usage.get": {
+        const force = Boolean(params.force);
+        return await this.usageCollector.getUsage(force);
+      }
+
+      default:
+        throw new Error(`Unknown RPC method: ${method}`);
+    }
+  }
+
+  private getAcpBridge(appDataDir = "antigravity"): AcpBridge {
+    const cleanDir = appDataDir || "antigravity";
+    const existing = this.acpBridges.get(cleanDir);
+    if (existing) return existing;
+
+    const bridge = new AcpBridge(
+      () => this.config.agyBin,
+      this.metaStore,
+      this.notifier,
+      {
+        onSessionEvent: (eventName, data) => {
+          void this.broadcastEvent(eventName, data);
+        },
+        getInstalledSkills: () => scanInstalledSkills(),
+        defaultExecPolicy: () => this.config.defaultExecPolicy,
+        getDeepLinkUrl: (sid) => this.buildSessionDeepLink(sid)
+      },
+      cleanDir
+    );
+    this.acpBridges.set(cleanDir, bridge);
+    return bridge;
+  }
+
+  private getAvailableModels(): ModelOption[] {
+    const base = [...this.availableBaseModels];
+    const codexOpt = this.codexBridge.detectStatus().modelOption;
+    if (codexOpt && !base.some((m) => m.id === codexOpt.id)) {
+      base.push(codexOpt);
+    }
+    return base;
+  }
+
+  private readOwnMergedTranscript(sessionId: string, limit = 250): TranscriptItem[] {
+    const brain = this.brainWatcher.readTranscript(sessionId, limit).items;
+    const codex = this.codexTranscripts.readItems(sessionId);
+    return mergeChronologicalTranscripts(brain, codex);
+  }
+
+  private getContinuedSnapshotPath(sessionId: string): string | null {
+    if (!UUID_RE.test(sessionId)) return null;
+    return path.join(this.homeDir, "continued-snapshots", `${path.basename(sessionId)}.json`);
+  }
+
+  private saveContinuedSnapshot(sessionId: string, items: TranscriptItem[]): void {
+    const filePath = this.getContinuedSnapshotPath(sessionId);
+    if (!filePath || items.length === 0) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(filePath, JSON.stringify(items.slice(-250)), {
+        encoding: "utf8",
+        mode: 0o600
+      });
+    } catch {
+      // Best-effort snapshot persistence
+    }
+  }
+
+  private readContinuedSnapshot(sessionId: string): TranscriptItem[] | null {
+    const filePath = this.getContinuedSnapshotPath(sessionId);
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed as TranscriptItem[];
+      }
+    } catch {
+      // Ignore corrupted snapshot and fall back to disk transcript
+    }
+    return null;
+  }
+
+  private deleteContinuedSnapshot(sessionId: string): void {
+    const filePath = this.getContinuedSnapshotPath(sessionId);
+    if (!filePath) return;
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+
+  private prependContinuedAncestors(
+    sessionId: string,
+    ownItems: TranscriptItem[],
+    limit = 250
+  ): TranscriptItem[] {
+    const segments: Array<{ ancestorId: string; items: TranscriptItem[] }> = [];
+    const visited = new Set<string>([sessionId]);
+    let curId = sessionId;
+
+    for (let depth = 0; depth < 5; depth++) {
+      const snapItems = this.readContinuedSnapshot(curId);
+      if (snapItems && snapItems.length > 0) {
+        segments.unshift({ ancestorId: curId, items: snapItems });
+        break;
+      }
+      const meta = this.metaStore.get(curId);
+      const parentId = meta.continuedFromSessionId;
+      if (!parentId || visited.has(parentId)) break;
+      visited.add(parentId);
+      const rawParentItems = this.readOwnMergedTranscript(parentId, limit);
+      const count =
+        typeof meta.continuedFromCount === "number" && meta.continuedFromCount >= 0
+          ? meta.continuedFromCount
+          : rawParentItems.length;
+      const prefix = `cont-${parentId.slice(0, 8)}-`;
+      const prefixed = rawParentItems.slice(0, count).map((it) => ({
+        ...it,
+        id: it.id.startsWith("cont-") ? it.id : `${prefix}${it.id}`
+      }));
+      segments.unshift({ ancestorId: parentId, items: prefixed });
+      curId = parentId;
+    }
+
+    if (segments.length === 0) return ownItems;
+    const combined: TranscriptItem[] = [];
+    for (const seg of segments) {
+      combined.push(...seg.items);
+    }
+    combined.push(...ownItems);
+    return combined.length > limit ? combined.slice(-limit) : combined;
+  }
+
+  private readMergedTranscript(sessionId: string, limit = 250): TranscriptItem[] {
+    const own = this.readOwnMergedTranscript(sessionId, limit);
+    return this.prependContinuedAncestors(sessionId, own, limit);
+  }
+
+  private isAnyBridgeRunning(sessionId: string): boolean {
+    if (this.codexBridge.isRunningSession(sessionId)) return true;
+    for (const bridge of this.acpBridges.values()) {
+      if (bridge.isRunningSession(sessionId)) return true;
+    }
+    return false;
+  }
+
+  private isSessionRunningNow(sessionId: string): boolean {
+    if (this.isAnyBridgeRunning(sessionId)) return true;
+    if (this.desktopRunningSessions.has(sessionId)) return true;
+    const live = this.liveDesktopStates.get(sessionId);
+    return Boolean(live && this.isRunStateActive(live.runState));
+  }
+
+  private mergeLiveTurnIntoTranscript(
+    sessionId: string,
+    diskItems: TranscriptItem[],
+    runningHint?: boolean
+  ): TranscriptItem[] {
+    const live = this.liveTurns.get(sessionId);
+    const active =
+      Boolean(runningHint) ||
+      this.isSessionRunningNow(sessionId) ||
+      Boolean(live && Date.now() - live.startedAt < 8000);
+    let result = diskItems;
+    if (!active) {
+      this.liveTurns.delete(sessionId);
+    } else {
+      result = mergeLiveTurnSnapshot(diskItems, live, active, sessionId);
+    }
+    const errItem = this.sideErrorTurns.get(sessionId);
+    if (errItem && !result.some((m) => m.id === errItem.id)) {
+      result = [...result, errItem];
+    }
+    return result;
+  }
+
+  private resolveSessionAppDataDir(sessionId: string): string {
+    const cached = this.sessionAppDirs.get(sessionId);
+    if (cached) return cached;
+    const sqlDir = this.brainWatcher.getSqliteIndex().get(sessionId)?.appDataDir;
+    if (sqlDir) {
+      this.sessionAppDirs.set(sessionId, sqlDir);
+      return sqlDir;
+    }
+    return "antigravity";
+  }
+
+  private resolveSessionBridge(sessionId: string): AcpBridge {
+    return this.getAcpBridge(this.resolveSessionAppDataDir(sessionId));
+  }
+
+  private async loadSessionSmart(sessionId: string, cwd: string) {
+    const preferred = this.resolveSessionAppDataDir(sessionId);
+    try {
+      const cfg = await this.getAcpBridge(preferred).loadOrResumeSession(sessionId, cwd);
+      this.sessionAppDirs.set(sessionId, preferred);
+      return { cfg, appDataDir: preferred };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const match = msg.match(/app data dir "([^"]+)"/i);
+      if (match?.[1] && match[1] !== preferred) {
+        const altDir = match[1];
+        const cfg = await this.getAcpBridge(altDir).loadOrResumeSession(sessionId, cwd);
+        this.sessionAppDirs.set(sessionId, altDir);
+        return { cfg, appDataDir: altDir };
+      }
+      throw err;
+    }
+  }
+
+  private resolveSessionModelSelection(sessionId: string): {
+    model: string;
+    thoughtLevel: ThoughtLevel;
+    explicitFullModel?: string;
+  } {
+    const meta = this.metaStore.get(sessionId);
+    const tx = this.brainWatcher.getConversationModelState(sessionId);
+    const pwaTs = meta.lastModelUpdatedAt ?? 0;
+    const txTs = tx.observedAtMs ?? 0;
+
+    const storedLastModel =
+      meta.lastModel && !isInternalWorkerModel(meta.lastModel)
+        ? meta.lastModel
+        : undefined;
+
+    if (storedLastModel && pwaTs > txTs) {
+      const parsed = parseModelAndThought(storedLastModel);
+      const base = parsed?.model ?? storedLastModel;
+      const thought = meta.lastThoughtLevel ?? parsed?.thoughtLevel ?? "high";
+      return {
+        model: base,
+        thoughtLevel: thought,
+        explicitFullModel:
+          this.desktopSessionModels.get(sessionId) ??
+          resolveFullModelId(base, thought, this.availableFullModelIds)
+      };
+    }
+
+    if (tx.model) {
+      return {
+        model: tx.model,
+        thoughtLevel: tx.thoughtLevel ?? meta.lastThoughtLevel ?? "high"
+      };
+    }
+
+    const fallbackParsed = storedLastModel ? parseModelAndThought(storedLastModel) : null;
+    return {
+      model: fallbackParsed?.model ?? storedLastModel ?? "gemini-4-neon",
+      thoughtLevel: meta.lastThoughtLevel ?? fallbackParsed?.thoughtLevel ?? "high"
+    };
+  }
+
+  private mergeConfigWithTranscriptTruth(
+    sessionId: string,
+    cfg: SessionConfigState
+  ): SessionConfigState {
+    const sel = this.resolveSessionModelSelection(sessionId);
+    const codexOpt = this.codexBridge.detectStatus().modelOption;
+    const baseModels =
+      cfg.availableModels && cfg.availableModels.length > 0
+        ? [...cfg.availableModels]
+        : [...this.availableBaseModels];
+    if (codexOpt && !baseModels.some((m) => m.id === codexOpt.id)) {
+      baseModels.push(codexOpt);
+    }
+    return {
+      ...cfg,
+      model: sel.model,
+      thoughtLevel: sel.thoughtLevel,
+      availableModels: baseModels
+    };
+  }
+
+  private buildDesktopSessionConfig(sessionId: string): SessionConfigState {
+    const meta = this.metaStore.get(sessionId);
+    const sel = this.resolveSessionModelSelection(sessionId);
+    return {
+      sessionId,
+      model: sel.model,
+      thoughtLevel: sel.thoughtLevel,
+      execPolicy: meta.execPolicy ?? this.config.defaultExecPolicy,
+      availableModels: this.getAvailableModels(),
+      availableThoughtLevels: [
+        { id: "low", name: "Low" },
+        { id: "medium", name: "Medium" },
+        { id: "high", name: "High" },
+        { id: "xhigh", name: "Extra" }
+      ],
+      availableCommands: scanInstalledSkills()
+    };
+  }
+
+  private unsubscribeClientBrainWatch(
+    clientId: string,
+    sessionId: string,
+    expectedToken?: string
+  ): void {
+    const subMap = this.clientBrainSubs.get(clientId);
+    if (!subMap) return;
+    const sub = subMap.get(sessionId);
+    if (sub && (!expectedToken || sub.token === expectedToken)) {
+      subMap.delete(sessionId);
+      sub.unsub();
+    }
+    if (subMap.size === 0) {
+      this.clientBrainSubs.delete(clientId);
+    }
+  }
+
+  private unsubscribeAllForSession(sessionId: string): void {
+    for (const [cid, subMap] of Array.from(this.clientBrainSubs.entries())) {
+      const sub = subMap.get(sessionId);
+      if (sub) {
+        subMap.delete(sessionId);
+        sub.unsub();
+      }
+      if (subMap.size === 0) {
+        this.clientBrainSubs.delete(cid);
+      }
+    }
+    const internalUnsub = this.internalDesktopWatches.get(sessionId);
+    if (internalUnsub) {
+      this.internalDesktopWatches.delete(sessionId);
+      internalUnsub();
+    }
+  }
+
+  private subscribeClientToBrainWatch(
+    clientId: string,
+    sessionId: string,
+    options: {
+      skipInitial?: boolean;
+      afterOffset?: number;
+      afterLineIdx?: number;
+      afterTurnAnchorOffset?: number;
+      afterTurnAnchorLineIdx?: number;
+      lastUserPrompt?: string;
+    } = {}
+  ) {
+    if (clientId) {
+      this.unsubscribeClientBrainWatch(clientId, sessionId);
+    }
+    const watchToken = clientId ? crypto.randomUUID() : "";
+
+    const res = this.brainWatcher.watch(
+      sessionId,
+      (items, meta) => {
+        const emitEvent = (eventName: string, data: Record<string, unknown>) => {
+          if (clientId) {
+            void this.sendEncryptedToClient(clientId, {
+              kind: "rpc.event",
+              event: eventName,
+              data
+            }).catch(() => undefined);
+          } else {
+            void this.broadcastEvent(eventName, data);
+          }
+        };
+
+        if (meta?.overviewDirty) {
+          emitEvent("brain.overview.dirty", { sessionId, ts: Date.now() });
+        }
+
+        if (this.isAnyBridgeRunning(sessionId) || items.length === 0) return;
+
+        const hasActiveDeltaSignal = items.some(
+          (it) =>
+            it.role === "user" ||
+            Boolean(it.toolCalls?.some((tc) => tc.status === "running"))
+        );
+        if (hasActiveDeltaSignal) {
+          this.brainWatcher.setFastPoll(sessionId, true);
+        }
+        const isReset = Boolean(meta?.reset);
+        const emittedItems = isReset
+          ? this.mergeLiveTurnIntoTranscript(
+              sessionId,
+              this.prependContinuedAncestors(
+                sessionId,
+                mergeChronologicalTranscripts(
+                  items,
+                  this.codexTranscripts.readItems(sessionId)
+                ),
+                Math.max(250, items.length + 100)
+              ),
+              this.isSessionRunningNow(sessionId)
+            )
+          : items;
+        const payloadData = {
+          sessionId,
+          items: emittedItems,
+          rev: ++this.brainEmitSeq,
+          upsert: meta?.upsert ?? true,
+          ...(isReset ? { reset: true } : {})
+        };
+        emitEvent("brain.transcript.chunk", payloadData);
+        if (!meta?.overviewDirty) {
+          emitEvent("brain.overview.dirty", { sessionId, ts: Date.now() });
+        }
+        if (items.some((it) => it.role === "assistant" && it.model)) {
+          const updatedCfg = this.buildDesktopSessionConfig(sessionId);
+          emitEvent("session.event", {
+            sessionId,
+            kind: "config_update",
+            config: updatedCfg
+          });
+        }
+      },
+      options
+    );
+
+    if (clientId) {
+      let subMap = this.clientBrainSubs.get(clientId);
+      if (!subMap) {
+        subMap = new Map();
+        this.clientBrainSubs.set(clientId, subMap);
+      }
+      subMap.set(sessionId, { unsub: res.unsubscribe, token: watchToken });
+    }
+    if (this.isSessionRunningNow(sessionId)) {
+      this.brainWatcher.setFastPoll(sessionId, true);
+    }
+    return { ...res, watchToken };
+  }
+
+  private async sendPromptViaDesktop(
+    sessionId: string,
+    input: { text: string; images?: PromptImage[] },
+    preUpdateTime?: string
+  ): Promise<void> {
+    if (!this.internalDesktopWatches.has(sessionId)) {
+      const sub = this.subscribeClientToBrainWatch("", sessionId, { skipInitial: true });
+      this.internalDesktopWatches.set(sessionId, sub.unsubscribe);
+    }
+    this.brainWatcher.setFastPoll(sessionId, true);
+
+    const prevEntry = this.desktopRunningSessions.get(sessionId);
+    if (prevEntry?.timer) {
+      clearTimeout(prevEntry.timer);
+    }
+
+    const t0 = Date.now();
+    const sel = this.resolveSessionModelSelection(sessionId);
+    const explicitModel = sel.explicitFullModel;
+    const entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string } = {
+      startedAt: t0,
+      timer: null,
+      model: explicitModel
+    };
+    this.desktopRunningSessions.set(sessionId, entry);
+
+    void this.broadcastEvent("session.event", {
+      sessionId,
+      kind: "turn_start",
+      ts: t0,
+      via: "desktop"
+    });
+
+    try {
+      await this.desktopBridge.sendMessage({
+        conversationId: sessionId,
+        text: input.text,
+        images: input.images,
+        model: explicitModel
+      });
+    } catch (err) {
+      if (this.desktopRunningSessions.get(sessionId) === entry) {
+        this.desktopRunningSessions.delete(sessionId);
+      }
+      const internalUnsub = this.internalDesktopWatches.get(sessionId);
+      if (internalUnsub) {
+        this.internalDesktopWatches.delete(sessionId);
+        internalUnsub();
+      }
+      this.brainWatcher.setFastPoll(sessionId, false);
+      throw err;
+    }
+
+    const meta = this.metaStore.get(sessionId);
+    this.pollDesktopTurnCompletion(sessionId, entry, preUpdateTime, {
+      notify: !meta.isSideQuestion
+    });
+  }
+
+  private pollDesktopTurnCompletion(
+    sessionId: string,
+    entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string },
+    preUpdateTime?: string,
+    options: { notify?: boolean } = {}
+  ): void {
+    const maxDurationMs = 30 * 60 * 1000;
+    let sawRunning = false;
+    let idleCount = 0;
+
+    const finish = (stopReason: string) => {
+      if (this.desktopRunningSessions.get(sessionId) !== entry) return;
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = null;
+      this.desktopRunningSessions.delete(sessionId);
+      this.brainWatcher.flush(sessionId);
+      this.brainWatcher.setFastPoll(sessionId, false);
+      const internalUnsub = this.internalDesktopWatches.get(sessionId);
+      if (internalUnsub) {
+        this.internalDesktopWatches.delete(sessionId);
+        internalUnsub();
+      }
+      const elapsedMs = Date.now() - entry.startedAt;
+      void this.broadcastEvent("session.event", {
+        sessionId,
+        kind: "turn_done",
+        stopReason,
+        elapsedMs,
+        via: "desktop"
+      });
+      void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+      const parentSid = this.metaStore.get(sessionId).parentSessionId;
+      if (parentSid) {
+        void this.broadcastEvent("brain.overview.dirty", {
+          sessionId: parentSid,
+          ts: Date.now()
+        });
+      }
+      if (options.notify !== false) {
+        void this.notifier.send({
+          event: "done",
+          sessionId,
+          deviceId: this.identity.deviceId,
+          deepLinkUrl: this.buildSessionDeepLink(sessionId),
+          title: "任务已完成",
+          body: `桌面端已完成 · 耗时 ${(elapsedMs / 1000).toFixed(1)}s`
+        });
+      }
+    };
+
+    const tick = async () => {
+      if (this.stopped || this.desktopRunningSessions.get(sessionId) !== entry) return;
+      const elapsedMs = Date.now() - entry.startedAt;
+      if (elapsedMs >= maxDurationMs) {
+        finish("max_turn_time");
+        return;
+      }
+
+      try {
+        const st = await this.desktopBridge.getConversationState(sessionId);
+        if (this.stopped || this.desktopRunningSessions.get(sessionId) !== entry) return;
+        const stateStr = (st.runState ?? "").toUpperCase();
+        if (stateStr.includes("RUNNING") || stateStr.includes("CANCELLING")) {
+          sawRunning = true;
+          idleCount = 0;
+        } else if (!stateStr || stateStr.includes("IDLE")) {
+          idleCount++;
+          const stMs = st.updateTime ? Date.parse(st.updateTime) : Number.NaN;
+          const preMs = preUpdateTime ? Date.parse(preUpdateTime) : Number.NaN;
+          const updateMoved =
+            Number.isFinite(stMs) &&
+            (Number.isFinite(preMs) ? stMs > preMs : stMs > entry.startedAt);
+          if (
+            (sawRunning && idleCount >= 2) ||
+            (updateMoved && idleCount >= 2) ||
+            (idleCount >= 8 && elapsedMs >= 6000)
+          ) {
+            finish("end_turn");
+            return;
+          }
+        }
+      } catch {
+        // Keep polling if desktop bridge is temporarily busy; exit if bridge is gone > 15s
+        if (!(await this.desktopBridge.isAvailable()) && elapsedMs >= 15_000) {
+          finish("bridge_disconnected");
+          return;
+        }
+      }
+
+      if (this.stopped || this.desktopRunningSessions.get(sessionId) !== entry) return;
+      entry.timer = setTimeout(() => {
+        void tick();
+      }, 1000);
+      entry.timer.unref();
+    };
+
+    entry.timer = setTimeout(() => {
+      void tick();
+    }, 1000);
+    entry.timer.unref();
+  }
+
+  private prepareInteractivePrompt(sessionId: string, rawText: string): string {
+    if (!rawText.trim()) return rawText;
+    const invokesGrillMe =
+      /(^|[\s\u3000])\/grill-me(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(rawText);
+    const invokesOtherSlash =
+      !invokesGrillMe &&
+      /(^|[\s\u3000])\/(plan|goal|boost|compact|browser|schedule|teamwork|learn|swarm)(?=$|[\s\u3000])/i.test(
+        rawText
+      );
+    const isAnswerReply = /^\s*A1\s*[:：]/.test(rawText);
+
+    let lastHadQaBlock = false;
+    if (!invokesGrillMe && !invokesOtherSlash) {
+      try {
+        const recent = this.readMergedTranscript(sessionId, 6);
+        for (let i = recent.length - 1; i >= 0; i--) {
+          if (recent[i].role === "assistant") {
+            lastHadQaBlock = /```agy-qa\b/i.test(recent[i].content ?? "");
+            break;
+          }
+        }
+      } catch {
+        // ignore transcript read failure
+      }
+    }
+
+    if (invokesGrillMe) {
+      this.grillMeSessions.add(sessionId);
+      return buildUniversalChannelPrompt(rawText, "grill-me");
+    }
+
+    if (invokesOtherSlash && !isAnswerReply) {
+      this.grillMeSessions.delete(sessionId);
+      return buildUniversalChannelPrompt(rawText, "general");
+    }
+
+    if (isAnswerReply || lastHadQaBlock || this.grillMeSessions.has(sessionId)) {
+      this.grillMeSessions.add(sessionId);
+      return buildUniversalChannelPrompt(rawText, "qa-followup");
+    }
+
+    return buildUniversalChannelPrompt(rawText, "general");
+  }
+
+  private async sendPromptViaCodex(
+    sessionId: string,
+    input: { text: string; displayText?: string; images?: PromptImage[]; cwd: string },
+    thoughtLevel: ThoughtLevel
+  ): Promise<void> {
+    const meta = this.metaStore.get(sessionId);
+    const cwd = decodeCwd(input.cwd || meta.projectPath || this.config.defaultCwd);
+    const execPolicy = meta.execPolicy ?? this.config.defaultExecPolicy;
+    const userTs = Date.now();
+    const userCreatedAt = new Date(userTs).toISOString();
+
+    const priorContext = !meta.codexThreadId
+      ? formatPriorContextForCodex(this.readMergedTranscript(sessionId, 16))
+      : undefined;
+
+    void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+
+    try {
+      const result = await this.codexBridge.runTurn({
+        sessionId,
+        cwd,
+        prompt: input.text,
+        images: input.images,
+        threadId: meta.codexThreadId,
+        thoughtLevel,
+        execPolicy,
+        priorContext,
+        hooks: {
+          onSessionEvent: (evName, data) => {
+            void this.broadcastEvent(evName, data);
+          }
+        },
+        onThreadId: (threadId) => {
+          this.metaStore.update(sessionId, { codexThreadId: threadId });
+        }
+      });
+
+      const endTs = Math.max(userTs + 1, Date.now());
+      const assistantCreatedAt = new Date(endTs).toISOString();
+      const itemsToPersist: TranscriptItem[] = [
+        {
+          id: `codex-u-${userTs}`,
+          role: "user",
+          content: input.displayText ?? input.text,
+          images: input.images && input.images.length > 0 ? input.images : undefined,
+          createdAt: userCreatedAt
+        }
+      ];
+      if (result.assistantText || result.thinkingText || result.toolCalls.length > 0) {
+        itemsToPersist.push({
+          id: `codex-a-${userTs}`,
+          role: "assistant",
+          content: result.assistantText,
+          thinking: result.thinkingText || undefined,
+          toolCalls: result.toolCalls.length > 0 ? result.toolCalls : undefined,
+          model: result.modelLabel || CODEX_MODEL_ID,
+          usage: result.usage,
+          createdAt: assistantCreatedAt
+        });
+      }
+      this.codexTranscripts.appendItems(sessionId, itemsToPersist);
+
+      this.metaStore.recordTurnStats(sessionId, {
+        tokens: result.usage?.totalTokens,
+        durationMs: endTs - userTs,
+        model: CODEX_MODEL_ID
+      });
+      this.metaStore.update(sessionId, {
+        codexUpdatedAt: assistantCreatedAt,
+        lastModel: CODEX_MODEL_ID,
+        lastModelUpdatedAt: endTs,
+        ...(result.threadId ? { codexThreadId: result.threadId } : {})
+      });
+      void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+
+      if (!result.cancelled && !meta.isSideQuestion) {
+        void this.notifier.send({
+          event: "done",
+          sessionId,
+          deviceId: this.identity.deviceId,
+          deepLinkUrl: this.buildSessionDeepLink(sessionId),
+          title: "Codex 任务已完成",
+          body: `耗时 ${((endTs - userTs) / 1000).toFixed(1)}s`
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      void this.broadcastEvent("session.event", {
+        sessionId,
+        kind: "error",
+        message: msg
+      });
+      void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+      if (!meta.isSideQuestion) {
+        void this.notifier.send({
+          event: "error",
+          sessionId,
+          deviceId: this.identity.deviceId,
+          deepLinkUrl: this.buildSessionDeepLink(sessionId),
+          title: "Codex 执行失败",
+          body: msg.slice(0, 120)
+        });
+      }
+    }
+  }
+
+  private async sendPromptSmart(
+    sessionId: string,
+    input: { text: string; displayText?: string; images?: PromptImage[]; cwd: string }
+  ): Promise<void> {
+    const sel = this.resolveSessionModelSelection(sessionId);
+    if (isCodexModel(sel.model)) {
+      const codexStatus = this.codexBridge.detectStatus();
+      if (codexStatus.available) {
+        await this.sendPromptViaCodex(sessionId, input, sel.thoughtLevel);
+        return;
+      }
+      void this.broadcastEvent("session.event", {
+        sessionId,
+        kind: "error",
+        message: "当前设备未检测到已登录或已配置的 Codex CLI"
+      });
+      return;
+    }
+
+    let usedDesktop = false;
+    let acpBridge: AcpBridge | null = null;
+    try {
+      const preferred = this.resolveSessionAppDataDir(sessionId);
+      if (
+        UUID_RE.test(sessionId) &&
+        preferred === "antigravity" &&
+        (await this.desktopBridge.isAvailable())
+      ) {
+        try {
+          const st = await this.desktopBridge.getConversationState(sessionId);
+          if (st.exists) {
+            usedDesktop = true;
+            await this.sendPromptViaDesktop(sessionId, input, st.updateTime);
+            return;
+          }
+        } catch (err) {
+          if (usedDesktop) throw err;
+          // If ConversationService lookup failed transiently, fall through to ACP
+        }
+      }
+
+      let bridge = this.getAcpBridge(preferred);
+      if (!bridge.hasSessionLoaded(sessionId)) {
+        const loaded = await this.loadSessionSmart(sessionId, input.cwd);
+        bridge = this.getAcpBridge(loaded.appDataDir);
+      }
+      acpBridge = bridge;
+      await bridge.sendPrompt(sessionId, input);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      void this.broadcastEvent("session.event", {
+        sessionId,
+        kind: "error",
+        message: msg
+      });
+    } finally {
+      if (!usedDesktop) {
+        // Wait briefly for ACP child streams to finish writing to disk and notify watchers cleanly
+        this.brainWatcher.flush(sessionId);
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        if (acpBridge && !acpBridge.isRunningSession(sessionId)) {
+          await acpBridge.closeSession(sessionId);
+        }
+      }
+    }
+  }
+}

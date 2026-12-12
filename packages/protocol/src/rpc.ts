@@ -1,0 +1,366 @@
+import { z } from "zod";
+import { PlatformSchema } from "./wire.js";
+
+export const ExecPolicySchema = z.enum(["auto", "ask", "plan"]);
+export type ExecPolicy = z.infer<typeof ExecPolicySchema>;
+
+export const ThoughtLevelSchema = z.enum(["low", "medium", "high", "xhigh"]);
+export type ThoughtLevel = z.infer<typeof ThoughtLevelSchema>;
+
+export const PromptImageSchema = z.object({
+  mimeType: z.string().min(1),
+  dataBase64: z.string().min(1),
+  name: z.string().optional()
+});
+export type PromptImage = z.infer<typeof PromptImageSchema>;
+
+export const RpcRequestPayloadSchema = z.object({
+  kind: z.literal("rpc.req"),
+  reqId: z.string().min(1),
+  method: z.string().min(1),
+  params: z.record(z.unknown()).optional().default({})
+});
+
+export const RpcResponsePayloadSchema = z.object({
+  kind: z.literal("rpc.res"),
+  reqId: z.string().min(1),
+  ok: z.boolean(),
+  result: z.unknown().optional(),
+  error: z
+    .object({
+      code: z.string(),
+      message: z.string()
+    })
+    .optional()
+});
+
+export const RpcEventPayloadSchema = z.object({
+  kind: z.literal("rpc.event"),
+  event: z.string().min(1),
+  data: z.unknown()
+});
+
+export const DecryptedPayloadSchema = z.discriminatedUnion("kind", [
+  RpcRequestPayloadSchema,
+  RpcResponsePayloadSchema,
+  RpcEventPayloadSchema
+]);
+
+export type RpcRequestPayload = z.infer<typeof RpcRequestPayloadSchema>;
+export type RpcResponsePayload = z.infer<typeof RpcResponsePayloadSchema>;
+export type RpcEventPayload = z.infer<typeof RpcEventPayloadSchema>;
+export type DecryptedPayload = z.infer<typeof DecryptedPayloadSchema>;
+
+// --- Domain Data Contracts ---
+
+export interface DeviceInfo {
+  deviceId: string;
+  deviceName: string;
+  platform: z.infer<typeof PlatformSchema>;
+  hostname: string;
+  agyVersion: string | null;
+  defaultCwd: string;
+  workspaceRoots: string[];
+  defaultExecPolicy: ExecPolicy;
+  uptimeSec: number;
+  desktopBridgeConnected?: boolean;
+  availableModels?: ModelOption[];
+}
+
+export interface ModelOption {
+  id: string;
+  name: string;
+}
+
+export interface SlashCommandItem {
+  name: string;
+  description: string;
+  source: "builtin" | "acp" | "skill" | "plugin";
+}
+
+export interface SessionMeta {
+  sessionId: string;
+  customTitle?: string;
+  starred?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
+  execPolicy?: ExecPolicy;
+  projectName?: string;
+  projectPath?: string;
+  totalTokens?: number;
+  totalDurationMs?: number;
+  turnCount?: number;
+  lastModel?: string;
+  lastThoughtLevel?: ThoughtLevel;
+  lastModelUpdatedAt?: number;
+  lastViewedAt?: string;
+  markedAsUnread?: boolean;
+  markedAsUnreadAt?: number;
+  deleted?: boolean;
+  continuedFromSessionId?: string;
+  continuedFromCount?: number;
+  supersededBySessionId?: string;
+  codexThreadId?: string;
+  codexUpdatedAt?: string;
+  parentSessionId?: string;
+  isSideQuestion?: boolean;
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  cwd: string;
+  title: string;
+  updatedAt: string;
+  source: "acp" | "brain" | "both";
+  running?: boolean;
+  runState?: string;
+  activeSubagentCount?: number;
+  activeTaskCount?: number;
+  unread?: boolean;
+  appDataDir?: string;
+  projectId?: string;
+  projectName?: string;
+  projectPath?: string;
+  isCliTemp?: boolean;
+  meta: SessionMeta;
+}
+
+export interface TranscriptStep {
+  kind: "thought" | "tool";
+  text?: string;
+  toolName?: string;
+  status?: "pending" | "running" | "completed" | "failed";
+  input?: unknown;
+  output?: unknown;
+}
+
+export interface TurnDiffLine {
+  type: "context" | "add" | "del";
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface TurnDiffHunk {
+  oldStart: number;
+  newStart: number;
+  lines: TurnDiffLine[];
+}
+
+export interface TurnFileChange {
+  path: string;
+  name: string;
+  relativeDir: string;
+  added: number;
+  removed: number;
+  isNew?: boolean;
+  hunks: TurnDiffHunk[];
+}
+
+export interface TranscriptItem {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  thinking?: string;
+  toolCalls?: Array<{
+    id: string;
+    name: string;
+    status: "pending" | "running" | "completed" | "failed";
+    input?: unknown;
+    output?: unknown;
+  }>;
+  steps?: TranscriptStep[];
+  fileChanges?: TurnFileChange[];
+  promptPreview?: string;
+  images?: PromptImage[];
+  createdAt?: string;
+  model?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedReadTokens?: number;
+    thoughtTokens?: number;
+    totalTokens?: number;
+  };
+}
+
+export interface SessionConfigState {
+  sessionId: string;
+  model: string;
+  thoughtLevel: ThoughtLevel;
+  execPolicy: ExecPolicy;
+  availableModels: ModelOption[];
+  availableThoughtLevels: Array<{ id: ThoughtLevel; name: string }>;
+  availableCommands: SlashCommandItem[];
+}
+
+export interface PermissionRequestEvent {
+  requestId: string;
+  sessionId: string;
+  title: string;
+  toolName?: string;
+  commandOrPath?: string;
+  description?: string;
+  options: Array<{
+    optionId: string;
+    name: string;
+    kind?: string;
+  }>;
+  createdAt: number;
+}
+
+export interface NotifierConfig {
+  enabled: boolean;
+  notifyOnDone: boolean;
+  notifyOnError: boolean;
+  notifyOnPermission: boolean;
+  feishuWebhook: string;
+  wecomWebhook: string;
+  barkUrl: string;
+  customWebhook: string;
+}
+
+export interface WorkspaceEntry {
+  name: string;
+  path: string;
+  type: "dir" | "file";
+  size?: number;
+}
+
+export interface ArtifactItem {
+  name: string;
+  relativePath: string;
+  kind: "markdown" | "image" | "html" | "text";
+  size: number;
+  updatedAt: string;
+}
+
+export interface FilePreviewResult {
+  path: string;
+  name: string;
+  kind: "markdown" | "image" | "html" | "code" | "text";
+  mimeType: string;
+  language?: string;
+  content: string;
+  isBase64: boolean;
+  size: number;
+  truncated: boolean;
+  lineRange?: string;
+}
+
+export interface PairBootstrapEvent {
+  kind: "pair.accepted";
+  clientId: string;
+  clientName: string;
+  publicJwk: JsonWebKey;
+}
+
+export interface ConversationSubagentItem {
+  conversationId: string;
+  typeName: string;
+  role: string;
+  state: string;
+  running?: boolean;
+  spawnStepIndex?: number;
+  updatedAt?: string;
+  latestActivity?: string;
+  startedAt?: string;
+}
+
+export interface ConversationSideQuestionItem {
+  conversationId: string;
+  title: string;
+  updatedAt?: string;
+  running?: boolean;
+}
+
+export interface ConversationTaskItem {
+  taskId: string;
+  fileName: string;
+  filePath: string;
+  size: number;
+  updatedAt: string;
+  preview?: string;
+  running?: boolean;
+  title?: string;
+  status?: "running" | "done" | "idle";
+}
+
+export interface ConversationGoalItem {
+  stepIndex: number;
+  text: string;
+  createdAt?: string;
+}
+
+export interface ConversationOverview {
+  sessionId: string;
+  subagents: ConversationSubagentItem[];
+  sideQuestions: ConversationSideQuestionItem[];
+  backgroundTasks: ConversationTaskItem[];
+  goals: ConversationGoalItem[];
+}
+
+export interface AudioTranscribeResult {
+  text: string;
+  language?: string;
+  durationMs: number;
+  engine: string;
+}
+
+export interface ModelQuotaBucket {
+  id: string;
+  name: string;
+  window: "5h" | "weekly" | "other";
+  remainingFraction: number;
+  resetTime?: string;
+  description?: string;
+}
+
+export interface ModelQuotaGroup {
+  id: string;
+  name: string;
+  source: "antigravity" | "codex";
+  description?: string;
+  models: string[];
+  buckets: ModelQuotaBucket[];
+  note?: string;
+}
+
+export interface ModelTokenStat {
+  modelId: string;
+  modelName: string;
+  source: "antigravity" | "codex";
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  totalTokens: number;
+}
+
+export interface ModelUsageWindowSummary {
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  totalCalls: number;
+  byModel: ModelTokenStat[];
+}
+
+export interface ModelUsageReport {
+  fetchedAt: string;
+  quotaGroups: ModelQuotaGroup[];
+  quotaNote?: string;
+  quotaError?: string;
+  windows: {
+    today: ModelUsageWindowSummary;
+    week: ModelUsageWindowSummary;
+    month: ModelUsageWindowSummary;
+  };
+}
+
+export interface TranscriptHistoryResult {
+  items: TranscriptItem[];
+  hasMoreHistory: boolean;
+  oldestLineIdx: number;
+  totalTurns?: number;
+}

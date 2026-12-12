@@ -1,0 +1,3279 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type {
+  AudioTranscribeResult,
+  ConversationOverview,
+  ExecPolicy,
+  ModelOption,
+  ModelUsageReport,
+  PermissionRequestEvent,
+  PromptImage,
+  SessionConfigState,
+  SessionMeta,
+  SessionSummary,
+  SlashCommandItem,
+  ThoughtLevel,
+  TranscriptItem,
+  TurnFileChange,
+  WorkspaceEntry
+} from "@agy-link/protocol";
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowDown,
+  ArrowLeftRight,
+  ArrowUp,
+  AtSign,
+  BarChart3,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  CornerUpLeft,
+  Ellipsis,
+  FileCode2,
+  FileDiff,
+  FolderOpen,
+  GitBranch,
+  ImagePlus,
+  Laptop,
+  LayoutList,
+  ListPlus,
+  Loader2,
+  Mail,
+  MailOpen,
+  Mic,
+  Monitor,
+  PanelBottom,
+  Pencil,
+  Pin,
+  Play,
+  Plus,
+  ShieldAlert,
+  Slash,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  SquarePen,
+  Star,
+  Terminal,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  X
+} from "lucide-react";
+import type { PairedDevice } from "../store/crypto-store";
+import type { AgyLinkClient, DevicePresence } from "../store/link-client";
+import { acquireTopOverlay } from "../utils/top-surface";
+import {
+  extractLiveTurnFileChanges,
+  formatAgo,
+  formatToolSummary,
+  getFileBadge
+} from "../utils/diff-utils";
+import {
+  findQuotaGroupForModel,
+  formatCompactTokens,
+  formatQuotaPercent,
+  getLowestQuotaFraction,
+  getPrimaryRemainingFraction,
+  getQuotaTone
+} from "../utils/usage-utils";
+import { MarkdownView } from "./MarkdownView";
+import { StreamingMarkdownView } from "./StreamingMarkdownView";
+import {
+  GlassMenu,
+  IOSButton,
+  IOSNavBar,
+  IOSSheet,
+  ListRow,
+  ListSection,
+  NavBackButton,
+  NavIconButton,
+  SegmentedControl,
+  SheetTextButton,
+  ThinkingDots,
+  type GlassMenuItem
+} from "./ios";
+import {
+  QuestionCard,
+  extractConversationalQuestions,
+  hasValidParsedAnswer
+} from "./QuestionCard";
+import {
+  ComposerSkillChips,
+  InlineSkillPill,
+  SkillDetailSheet,
+  SkillInvocationCard,
+  cleanSkillDescription,
+  getSkillIcon,
+  parsePromptSkills,
+  removeSkillFromDraft,
+  skillSourceLabel
+} from "./SkillBadge";
+import {
+  ApprovalChip,
+  ArtifactChips,
+  SubagentCalloutCards,
+  TurnFocusLine,
+  TurnProcess,
+  TurnStepsCard,
+  getAskQuestionCalls,
+  parseApprovalMessage
+} from "./TurnProcess";
+
+export interface QueuedPromptItem {
+  id: string;
+  text: string;
+  images: PromptImage[];
+  createdAt: string;
+}
+
+const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    name: "grill-me",
+    description: "交互式深度访谈，逐一追问澄清需求与设计决策",
+    source: "builtin"
+  },
+  {
+    name: "btw",
+    description: "旁路快问：不打断当前运行任务，立即并行开启分支快问快答",
+    source: "builtin"
+  },
+  {
+    name: "plan",
+    description: "复杂任务先制定分步计划，确认后再执行",
+    source: "builtin"
+  },
+  {
+    name: "goal",
+    description: "长程深度执行模式，持续推进直至目标完全达成",
+    source: "builtin"
+  },
+  {
+    name: "boost",
+    description: "深度思考、战略规划、多视角分析与严格验证",
+    source: "builtin"
+  },
+  {
+    name: "compact",
+    description: "压缩并摘要当前对话上下文，释放上下文窗口",
+    source: "builtin"
+  },
+  {
+    name: "browser",
+    description: "调用内置浏览器执行网页浏览与交互任务",
+    source: "builtin"
+  },
+  {
+    name: "schedule",
+    description: "设置定时或周期性自动执行任务",
+    source: "builtin"
+  },
+  {
+    name: "teamwork",
+    description: "组织多代理团队协作完成大型项目",
+    source: "builtin"
+  },
+  {
+    name: "learn",
+    description: "将本次纠正或经验沉淀持久化到后续任务",
+    source: "builtin"
+  },
+  {
+    name: "swarm",
+    description: "启动多 Agent 协作蜂群看板",
+    source: "builtin"
+  }
+];
+
+interface ChatViewProps {
+  client: AgyLinkClient;
+  devices: PairedDevice[];
+  activeDevice: PairedDevice | null;
+  presence: Record<string, DevicePresence>;
+  relayConnected: boolean;
+  activeSession: SessionSummary | null;
+  customTitle?: string;
+  parentSessionReturn?: { sessionId: string; title: string } | null;
+  onReturnToParentSession?: () => void;
+  draftProjectName?: string;
+  sessionConfig: SessionConfigState | null;
+  deviceModels?: ModelOption[];
+  modelUsage?: ModelUsageReport | null;
+  onOpenUsage?: () => void;
+  projectDir: string;
+  messages: TranscriptItem[];
+  loadingSession?: boolean;
+  syncingSession?: boolean;
+  loadingSessions?: boolean;
+  running: boolean;
+  liveReveal?: { messageId: string; fromLen: number } | null;
+  hasOtherRunning?: boolean;
+  hasOtherUnread?: boolean;
+  permissionRequest: PermissionRequestEvent | null;
+  skills: SlashCommandItem[];
+  onSwitchDevice: (deviceId: string) => void;
+  onOpenDrawer: () => void;
+  onOpenDevicesSheet: () => void;
+  onOpenPair: () => void;
+  onNewSession: () => Promise<void> | void;
+  onQuickScreenshot: () => void;
+  onSendPrompt: (text: string, images: PromptImage[]) => Promise<void>;
+  onAskSideQuestion?: (question: string, images: PromptImage[]) => Promise<void>;
+  queuedMessages?: QueuedPromptItem[];
+  queuePaused?: boolean;
+  pushingQueueId?: string | null;
+  onEnqueuePrompt?: (text: string, images: PromptImage[]) => void;
+  onPushQueuedPrompt?: (id: string) => Promise<void>;
+  onRemoveQueuedPrompt?: (id: string) => void;
+  onClearQueuedPrompts?: () => void;
+  onResumeQueueAutoDrain?: () => void;
+  onCancelTurn: () => Promise<void>;
+  onUpdateConfig: (patch: {
+    model?: string;
+    thoughtLevel?: ThoughtLevel;
+    execPolicy?: ExecPolicy;
+  }) => Promise<boolean | void>;
+  onUpdateMeta: (sessionId: string, patch: Partial<SessionMeta>) => Promise<void>;
+  onDeleteSession?: (sessionId: string) => Promise<void>;
+  onRespondPermission: (requestId: string, optionId: string | null) => Promise<void>;
+  onResumeBrainSession: () => Promise<void>;
+  onOpenFile?: (filePath: string, lineRange?: string) => void;
+  onOpenTurnReview?: (
+    messageId: string,
+    label: string,
+    files: TurnFileChange[]
+  ) => void;
+  onOpenOverviewTab?: () => void;
+  onOpenSubsessionTab?: (
+    sessionId: string,
+    title: string,
+    sessionKind: "subagent" | "side_question",
+    subtitle?: string
+  ) => void;
+  activeOverview?: ConversationOverview | null;
+  hasMoreHistory?: boolean;
+  loadingHistory?: boolean;
+  onLoadMoreHistory?: () => void;
+  onOpenPickerTab?: () => void;
+  onOpenWorkspaceReview?: () => void;
+  onToggleInspector?: () => void;
+  inspectorOpen?: boolean;
+  inspectorTabCount?: number;
+  drawerHalfOpen?: boolean;
+  onComposerFocusChange?: (focused: boolean) => void;
+  onToast: (msg: string) => void;
+}
+
+async function compressImageFile(file: File): Promise<PromptImage> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("图片解码失败"));
+    el.src = dataUrl;
+  });
+
+  const maxEdge = 1600;
+  let { width, height } = img;
+  if (width > maxEdge || height > maxEdge) {
+    if (width >= height) {
+      height = Math.round((height * maxEdge) / width);
+      width = maxEdge;
+    } else {
+      width = Math.round((width * maxEdge) / height);
+      height = maxEdge;
+    }
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas unavailable");
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const outUrl = canvas.toDataURL("image/jpeg", 0.82);
+  const base64 = outUrl.split(",")[1] ?? "";
+  return {
+    mimeType: "image/jpeg",
+    dataBase64: base64,
+    name: file.name
+  };
+}
+
+function splitInlineThoughts(
+  content: string,
+  existingThinking?: string
+): { cleanContent: string; combinedThinking: string } {
+  const inline: string[] = [];
+  const cleanContent = (content || "")
+    .replace(/<thought>([\s\S]*?)<\/thought>/gi, (_m, inner: string) => {
+      const t = inner.trim();
+      if (t) inline.push(t);
+      return "";
+    })
+    .trim();
+  const combinedThinking = [existingThinking?.trim() || "", ...inline]
+    .filter(Boolean)
+    .join("\n\n");
+  return { cleanContent, combinedThinking };
+}
+
+function parseBtwPrompt(raw: string): { isBtw: boolean; question: string } {
+  const m = raw.match(/^\s*\/btw(?=$|\s|[\u3000])([\s\S]*)$/i);
+  if (!m) return { isBtw: false, question: "" };
+  return { isBtw: true, question: (m[1] ?? "").trim() };
+}
+
+type MenuAnchor = { x: number; y: number; bottom?: number };
+
+const DEFAULT_MODELS = [
+  { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+  { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+  { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+  { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+  { id: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }
+];
+
+export function ChatView({
+  client,
+  devices,
+  activeDevice,
+  presence,
+  relayConnected,
+  activeSession,
+  customTitle,
+  parentSessionReturn,
+  onReturnToParentSession,
+  draftProjectName,
+  sessionConfig,
+  deviceModels,
+  modelUsage = null,
+  onOpenUsage,
+  projectDir,
+  messages,
+  loadingSession = false,
+  syncingSession = false,
+  loadingSessions = false,
+  running,
+  liveReveal = null,
+  hasOtherRunning = false,
+  hasOtherUnread = false,
+  permissionRequest,
+  skills,
+  onSwitchDevice,
+  onOpenDrawer,
+  onOpenDevicesSheet,
+  onOpenPair,
+  onNewSession,
+  onQuickScreenshot,
+  onSendPrompt,
+  onAskSideQuestion,
+  queuedMessages = [],
+  queuePaused = false,
+  pushingQueueId = null,
+  onEnqueuePrompt,
+  onPushQueuedPrompt,
+  onRemoveQueuedPrompt,
+  onClearQueuedPrompts,
+  onResumeQueueAutoDrain,
+  onCancelTurn,
+  onUpdateConfig,
+  onUpdateMeta,
+  onDeleteSession,
+  onRespondPermission,
+  onResumeBrainSession,
+  onOpenFile,
+  onOpenTurnReview,
+  onOpenOverviewTab,
+  onOpenSubsessionTab,
+  activeOverview = null,
+  hasMoreHistory = false,
+  loadingHistory = false,
+  onLoadMoreHistory,
+  onOpenPickerTab,
+  onOpenWorkspaceReview,
+  onToggleInspector,
+  inspectorOpen,
+  inspectorTabCount = 0,
+  drawerHalfOpen = false,
+  onComposerFocusChange,
+  onToast
+}: ChatViewProps) {
+  const [text, setText] = useState("");
+  const [images, setImages] = useState<PromptImage[]>([]);
+  const [slashOpen, setSlashOpen] = useState(false);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionEntries, setMentionEntries] = useState<WorkspaceEntry[]>([]);
+  const [configSheetOpen, setConfigSheetOpen] = useState(false);
+  const [moreMenuAnchor, setMoreMenuAnchor] = useState<MenuAnchor | null>(null);
+  const [deviceMenuAnchor, setDeviceMenuAnchor] = useState<MenuAnchor | null>(null);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null);
+  const [localAnswers, setLocalAnswers] = useState<Record<string, string>>({});
+  const [composerH, setComposerH] = useState(0);
+  const [headerRenameOpen, setHeaderRenameOpen] = useState(false);
+  const [headerRenameDraft, setHeaderRenameDraft] = useState("");
+  const [headerConfirmDelete, setHeaderConfirmDelete] = useState(false);
+  const [headerDeleting, setHeaderDeleting] = useState(false);
+  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [zoomImg, setZoomImg] = useState<string | null>(null);
+  const [inspectingSkill, setInspectingSkill] = useState<SlashCommandItem | null>(null);
+  const [paletteMaxH, setPaletteMaxH] = useState<number>(260);
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [expandedFileCards, setExpandedFileCards] = useState<Record<string, boolean>>({});
+  const [feedback, setFeedback] = useState<Record<string, "up" | "down">>({});
+  const [sending, setSending] = useState(false);
+  const [respondingPerm, setRespondingPerm] = useState(false);
+  const [updatingConfig, setUpdatingConfig] = useState(false);
+  const [, setNowTick] = useState(0);
+
+  useEffect(() => {
+    if (!zoomImg) return;
+    return acquireTopOverlay("lightbox");
+  }, [zoomImg]);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const prevFirstMsgIdRef = useRef<string | undefined>(undefined);
+  const prevLastMsgIdRef = useRef<string | undefined>(undefined);
+  const scrollAnchorRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const mediaChunksRef = useRef<BlobPart[]>([]);
+  const mediaCancelRef = useRef(false);
+  const recordTimerRef = useRef<number | null>(null);
+  const moreBtnRef = useRef<HTMLSpanElement>(null);
+  const lastMenuAnchorRef = useRef<MenuAnchor | null>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const glassBarRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const slashScrollRef = useRef<HTMLDivElement>(null);
+  const mentionScrollRef = useRef<HTMLDivElement>(null);
+  const blurTimerRef = useRef<number | null>(null);
+  const sendingRef = useRef(false);
+  const activeContextKeyRef = useRef("");
+  activeContextKeyRef.current = `${activeDevice?.deviceId ?? "none"}::${
+    activeSession?.sessionId ??
+    sessionConfig?.sessionId ??
+    (customTitle ? `side:${customTitle}` : `draft:${draftProjectName ?? ""}`)
+  }`;
+
+  const deviceOnline = activeDevice
+    ? Boolean(presence[activeDevice.deviceId]?.online)
+    : false;
+  const canSendNow = Boolean(
+    activeDevice &&
+      deviceOnline &&
+      !sending &&
+      !loadingSession &&
+      (text.trim().length > 0 || images.length > 0)
+  );
+
+  // Periodic tick every 30s so relative timestamps ("4m ago") stay current
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick((t) => t + 1), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Close the "+" attachment panel on outside tap / Escape
+  useEffect(() => {
+    if (!attachOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
+        setAttachOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAttachOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [attachOpen]);
+
+  // Measure the floating glass composer so the message list can scroll beneath it
+  const hasComposer = Boolean(activeDevice);
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) {
+      setComposerH(0);
+      return;
+    }
+    const update = () => setComposerH(el.offsetHeight);
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hasComposer]);
+
+  // Keep the latest message visible when the composer grows (queue, images, permission panel)
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && isNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [composerH]);
+
+  // Smart scroll: keep anchor stable when prepending older history, else stick to bottom if near bottom
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) {
+      prevFirstMsgIdRef.current = messages[0]?.id;
+      prevLastMsgIdRef.current = messages[messages.length - 1]?.id;
+      scrollAnchorRef.current = null;
+      return;
+    }
+    const curFirst = messages[0]?.id;
+    const curLast = messages[messages.length - 1]?.id;
+    const prependedOlder =
+      Boolean(prevFirstMsgIdRef.current) &&
+      Boolean(curFirst) &&
+      curFirst !== prevFirstMsgIdRef.current &&
+      curLast === prevLastMsgIdRef.current;
+
+    if (prependedOlder && scrollAnchorRef.current) {
+      const delta = el.scrollHeight - scrollAnchorRef.current.prevScrollHeight;
+      if (delta > 0) {
+        el.scrollTop = scrollAnchorRef.current.prevScrollTop + delta;
+      }
+      scrollAnchorRef.current = null;
+    } else if (isNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      scrollAnchorRef.current = null;
+    }
+
+    prevFirstMsgIdRef.current = curFirst;
+    prevLastMsgIdRef.current = curLast;
+  }, [messages, permissionRequest]);
+
+  // Reset per-session UI state cleanly on session switch
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    prevFirstMsgIdRef.current = undefined;
+    prevLastMsgIdRef.current = undefined;
+    scrollAnchorRef.current = null;
+    setShowScrollBtn(false);
+    setExpandedFileCards({});
+    setMoreMenuAnchor(null);
+    setDeviceMenuAnchor(null);
+    setHeaderRenameOpen(false);
+    setHeaderConfirmDelete(false);
+    setAttachOpen(false);
+    setSlashOpen(false);
+    setMentionOpen(false);
+    setInspectingSkill(null);
+    setSubmittingQuestionId(null);
+    setLocalAnswers({});
+    setFeedback({});
+    setCopiedMsgId(null);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [activeSession?.sessionId]);
+
+  const updatePaletteMaxH = useCallback(() => {
+    const barEl = glassBarRef.current;
+    if (!barEl) return;
+    const barRect = barEl.getBoundingClientRect();
+    const headerEl = rootRef.current?.querySelector(":scope > header");
+    const navBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 44;
+    const avail = Math.floor(barRect.top - navBottom - 16);
+    setPaletteMaxH(Math.max(88, Math.min(340, avail)));
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!slashOpen && !mentionOpen && !attachOpen) return;
+    updatePaletteMaxH();
+  }, [slashOpen, mentionOpen, attachOpen, composerH, text, updatePaletteMaxH]);
+
+  useEffect(() => {
+    if (!slashOpen && !mentionOpen && !attachOpen) return;
+    const onResize = () => updatePaletteMaxH();
+    window.addEventListener("resize", onResize);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", onResize);
+    vv?.addEventListener("scroll", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      vv?.removeEventListener("resize", onResize);
+      vv?.removeEventListener("scroll", onResize);
+    };
+  }, [slashOpen, mentionOpen, attachOpen, updatePaletteMaxH]);
+
+  // Auto-resize textarea cleanly
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    // ~6 lines at 17px / 22px line-height + vertical padding
+    ta.style.height = `${Math.min(ta.scrollHeight, 146)}px`;
+  }, [text]);
+
+  const runningSubagents = useMemo(
+    () => (activeOverview ? activeOverview.subagents.filter((sa) => sa.running) : []),
+    [activeOverview]
+  );
+  const runningTasks = useMemo(
+    () => (activeOverview ? activeOverview.backgroundTasks.filter((t) => t.running) : []),
+    [activeOverview]
+  );
+  const runningSideCount = useMemo(
+    () => (activeOverview ? activeOverview.sideQuestions.filter((sq) => sq.running).length : 0),
+    [activeOverview]
+  );
+  const runningSubCount =
+    activeOverview !== null ? runningSubagents.length : (activeSession?.activeSubagentCount ?? 0);
+  const runningTaskCount =
+    activeOverview !== null ? runningTasks.length : (activeSession?.activeTaskCount ?? 0);
+  const hasLiveActivityBanner =
+    Boolean(activeSession) &&
+    (runningSubCount > 0 || runningTaskCount > 0 || runningSideCount > 0);
+  const liveActivityParts: string[] = [];
+  if (runningSubCount > 0) liveActivityParts.push(`${runningSubCount} 个子代理`);
+  if (runningTaskCount > 0) liveActivityParts.push(`${runningTaskCount} 个后台任务`);
+  if (runningSideCount > 0) liveActivityParts.push(`${runningSideCount} 个分支`);
+  const liveActivityHeadline = `${liveActivityParts.join(" · ")}运行中`;
+  const liveActivityDetail =
+    runningSubagents[0]?.role || runningTasks[0]?.title || runningTasks[0]?.taskId || "";
+
+  // Fetch workspace files when `@` mention palette opens
+  useEffect(() => {
+    if (!mentionOpen || !activeDevice || !deviceOnline || !projectDir) return;
+    void client
+      .call<{ entries: WorkspaceEntry[] }>(activeDevice.deviceId, "workspace.tree", {
+        path: projectDir
+      })
+      .then((res) => setMentionEntries(res.entries))
+      .catch(() => setMentionEntries([]));
+  }, [mentionOpen, client, activeDevice?.deviceId, deviceOnline, projectDir]);
+
+  function triggerLoadMoreHistory() {
+    if (
+      !onLoadMoreHistory ||
+      !hasMoreHistory ||
+      loadingHistory ||
+      !activeDevice ||
+      loadingSession
+    ) {
+      return;
+    }
+    const el = scrollRef.current;
+    if (el) {
+      scrollAnchorRef.current = {
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop
+      };
+    }
+    onLoadMoreHistory();
+  }
+
+  function handleScroll() {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distance < 120;
+    isNearBottomRef.current = near;
+    setShowScrollBtn(!near && messages.length > 2);
+    if (
+      el.scrollTop < 120 &&
+      el.scrollHeight > el.clientHeight + 24 &&
+      hasMoreHistory &&
+      !loadingHistory &&
+      !loadingSession
+    ) {
+      triggerLoadMoreHistory();
+    }
+  }
+
+  function scrollToBottom() {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    isNearBottomRef.current = true;
+    setShowScrollBtn(false);
+  }
+
+  const allCommands = useMemo(() => {
+    const raw =
+      sessionConfig?.availableCommands && sessionConfig.availableCommands.length > 0
+        ? sessionConfig.availableCommands
+        : skills;
+    const map = new Map<string, SlashCommandItem>();
+    for (const cmd of BUILTIN_SLASH_COMMANDS) {
+      map.set(cmd.name, cmd);
+    }
+    for (const cmd of raw) {
+      if (!map.has(cmd.name)) {
+        map.set(cmd.name, cmd);
+      }
+    }
+    return Array.from(map.values());
+  }, [sessionConfig?.availableCommands, skills]);
+
+  const filteredCommands = useMemo(() => {
+    const m = text.match(/(?:^|\s)\/([^\s/]*)$/);
+    const q = m ? m[1].toLowerCase() : "";
+    if (!q) return allCommands;
+    const qCompact = q.replace(/[-_\s]/g, "");
+    return allCommands.filter((c) => {
+      const nameLower = c.name.toLowerCase();
+      const nameCompact = nameLower.replace(/[-_\s]/g, "");
+      return (
+        nameLower.includes(q) ||
+        nameCompact.includes(qCompact) ||
+        c.description.toLowerCase().includes(q)
+      );
+    });
+  }, [allCommands, text]);
+
+  const commandMap = useMemo(
+    () => new Map(allCommands.map((c) => [c.name.toLowerCase(), c])),
+    [allCommands]
+  );
+
+  const draftParsedSkills = useMemo(
+    () => parsePromptSkills(text, commandMap),
+    [text, commandMap]
+  );
+
+  useEffect(() => {
+    if (slashOpen && slashScrollRef.current) {
+      slashScrollRef.current.scrollTop = 0;
+    }
+  }, [slashOpen, filteredCommands.length]);
+
+  const filteredMentions = useMemo(() => {
+    const atMatch = text.match(/@([^\s@]*)$/);
+    const q = atMatch ? atMatch[1].toLowerCase() : "";
+    return mentionEntries.filter((e) => !q || e.name.toLowerCase().includes(q));
+  }, [mentionEntries, text]);
+
+  useEffect(() => {
+    if (mentionOpen && mentionScrollRef.current) {
+      mentionScrollRef.current.scrollTop = 0;
+    }
+  }, [mentionOpen, filteredMentions.length]);
+
+  function releaseMediaResources() {
+    if (recordTimerRef.current) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      });
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  }
+
+  useEffect(() => {
+    return () => {
+      mediaCancelRef.current = true;
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      releaseMediaResources();
+    };
+  }, []);
+
+  function blobToBase64(blob: Blob): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result ?? "");
+        const commaIdx = res.indexOf(",");
+        resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error("读取录音数据失败"));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function startWebSpeechFallback(): boolean {
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onerror: (ev?: { error?: string }) => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: (ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onerror: (ev?: { error?: string }) => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SpeechCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SpeechCtor) return false;
+    try {
+      const rec = new SpeechCtor();
+      rec.lang = "zh-CN";
+      rec.interimResults = false;
+      rec.continuous = false;
+      rec.onresult = (ev) => {
+        const spoken = ev.results?.[0]?.[0]?.transcript ?? "";
+        if (spoken) {
+          setText((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
+          textareaRef.current?.focus();
+        }
+      };
+      rec.onerror = (ev) => {
+        setVoiceState("idle");
+        recognitionRef.current = null;
+        const code = ev?.error || "";
+        if (code === "not-allowed" || code === "service-not-allowed") {
+          onToast("请允许麦克风与语音权限，或连接 Mac mini 使用离线语音转文字");
+        } else {
+          onToast("浏览器语音服务不可用，请确保已连接电脑以使用端到端本地转写");
+        }
+      };
+      rec.onend = () => {
+        setVoiceState("idle");
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = rec;
+      setVoiceState("recording");
+      rec.start();
+      return true;
+    } catch {
+      setVoiceState("idle");
+      recognitionRef.current = null;
+      return false;
+    }
+  }
+
+  function cancelVoiceRecording() {
+    mediaCancelRef.current = true;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    releaseMediaResources();
+    setVoiceState("idle");
+    setRecordingSec(0);
+  }
+
+  function finishVoiceRecording() {
+    mediaCancelRef.current = false;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+      setVoiceState("idle");
+      return;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        releaseMediaResources();
+        setVoiceState("idle");
+      }
+    }
+  }
+
+  async function toggleVoice() {
+    if (voiceState === "transcribing") return;
+    if (voiceState === "recording") {
+      finishVoiceRecording();
+      return;
+    }
+
+    const onlineSttDeviceIds: string[] = [];
+    if (activeDevice && deviceOnline) {
+      onlineSttDeviceIds.push(activeDevice.deviceId);
+    }
+    for (const d of devices) {
+      if (
+        d.deviceId !== activeDevice?.deviceId &&
+        Boolean(presence[d.deviceId]?.online)
+      ) {
+        onlineSttDeviceIds.push(d.deviceId);
+      }
+    }
+
+    const canRecordViaDevice = Boolean(
+      onlineSttDeviceIds.length > 0 &&
+        typeof navigator !== "undefined" &&
+        typeof navigator.mediaDevices?.getUserMedia === "function" &&
+        typeof MediaRecorder !== "undefined"
+    );
+
+    if (!canRecordViaDevice) {
+      if (!startWebSpeechFallback()) {
+        onToast(
+          onlineSttDeviceIds.length === 0
+            ? "请先连接在线电脑以启用端到端本地语音识别"
+            : "当前环境不支持麦克风录音，可改用手机键盘语音听写"
+        );
+      }
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+      mediaStreamRef.current = stream;
+      mediaChunksRef.current = [];
+      mediaCancelRef.current = false;
+
+      const mimeCandidates = [
+        "audio/mp4",
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/ogg;codecs=opus"
+      ];
+      const chosenMime =
+        typeof MediaRecorder.isTypeSupported === "function"
+          ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || ""
+          : "";
+
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          mediaChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        releaseMediaResources();
+        setVoiceState("idle");
+        setRecordingSec(0);
+        onToast("录音异常中断，请重试");
+      };
+
+      recorder.onstop = () => {
+        const cancelled = mediaCancelRef.current;
+        const mimeType = recorder.mimeType || chosenMime || "audio/mp4";
+        const chunks = mediaChunksRef.current;
+        mediaChunksRef.current = [];
+        releaseMediaResources();
+        setRecordingSec(0);
+
+        if (cancelled) {
+          setVoiceState("idle");
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size < 400) {
+          setVoiceState("idle");
+          onToast("录音时间太短，请按住或说完后再点完成");
+          return;
+        }
+
+        setVoiceState("transcribing");
+        void (async () => {
+          try {
+            const dataBase64 = await blobToBase64(blob);
+            let res: AudioTranscribeResult | null = null;
+            let lastErr: unknown = null;
+            for (const sttDeviceId of onlineSttDeviceIds) {
+              try {
+                res = await client.call<AudioTranscribeResult>(
+                  sttDeviceId,
+                  "audio.transcribe",
+                  { dataBase64, mimeType, language: "zh" },
+                  60_000
+                );
+                break;
+              } catch (err) {
+                lastErr = err;
+                const msg = err instanceof Error ? err.message : String(err);
+                const retryableOnFallback =
+                  msg.includes("STT_UNAVAILABLE") ||
+                  msg.includes("Unknown RPC method") ||
+                  msg.includes("offline") ||
+                  msg.includes("超时");
+                if (!retryableOnFallback) break;
+              }
+            }
+            if (!res) throw lastErr ?? new Error("语音转写失败");
+
+            const spoken = (res.text || "").trim();
+            if (spoken) {
+              setText((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
+              textareaRef.current?.focus();
+            } else {
+              onToast("未识别到清晰语音，请靠近麦克风重试");
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes("STT_UNAVAILABLE") || msg.includes("Unknown RPC method")) {
+              onToast("在线电脑均未安装 faster-whisper，可先用手机输入法听写");
+            } else {
+              onToast(`语音转文字失败：${msg}`);
+            }
+          } finally {
+            setVoiceState("idle");
+          }
+        })();
+      };
+
+      recorder.start();
+      setVoiceState("recording");
+      setRecordingSec(0);
+      const startedAt = Date.now();
+      recordTimerRef.current = window.setInterval(() => {
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        setRecordingSec(sec);
+        if (sec >= 60) {
+          finishVoiceRecording();
+        }
+      }, 250);
+    } catch (err) {
+      releaseMediaResources();
+      setVoiceState("idle");
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        onToast("麦克风权限被拒绝，请在系统设置/Safari 中允许本站点访问麦克风");
+      } else if (name === "NotFoundError") {
+        onToast("未检测到可用麦克风设备");
+      } else {
+        onToast(err instanceof Error ? `无法启动录音：${err.message}` : "无法启动麦克风录音");
+      }
+    }
+  }
+
+  async function handleFiles(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    try {
+      const compressed: PromptImage[] = [];
+      for (const f of Array.from(files).slice(0, 4)) {
+        compressed.push(await compressImageFile(f));
+      }
+      setImages((prev) => [...prev, ...compressed].slice(0, 4));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "图片处理失败");
+    }
+  }
+
+  async function handleSend() {
+    if (!canSendNow || sendingRef.current) return;
+    const btw = parseBtwPrompt(text);
+    if (btw.isBtw && !btw.question && images.length === 0) {
+      onToast("请在 /btw 后输入问题，例如：/btw 这段逻辑有风险吗？");
+      return;
+    }
+    // /btw bypasses waiting queue unconditionally so parallel side questions never wait behind main turn
+    if (running && !hasPendingAskQuestion && !btw.isBtw && onEnqueuePrompt) {
+      onEnqueuePrompt(text, images);
+      setText("");
+      setImages([]);
+      setSlashOpen(false);
+      setMentionOpen(false);
+      setAttachOpen(false);
+      return;
+    }
+    sendingRef.current = true;
+    setSending(true);
+    const originContextKey = activeContextKeyRef.current;
+    const outText = text;
+    const outImages = images;
+    setText("");
+    setImages([]);
+    setSlashOpen(false);
+    setMentionOpen(false);
+    setAttachOpen(false);
+    isNearBottomRef.current = true;
+    try {
+      if (btw.isBtw && onAskSideQuestion) {
+        await onAskSideQuestion(btw.question, outImages);
+      } else {
+        await onSendPrompt(outText, outImages);
+      }
+    } catch (err) {
+      // Restore unsent draft only if still on the exact same context and user hasn't typed a new draft
+      if (activeContextKeyRef.current === originContextKey) {
+        setText((cur) => (cur.trim().length > 0 ? cur : outText));
+        setImages((cur) => (cur.length > 0 ? cur : outImages));
+      }
+      onToast(err instanceof Error ? err.message : "发送失败");
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  }
+
+  const models = useMemo(() => {
+    const base = sessionConfig?.availableModels?.length
+      ? [...sessionConfig.availableModels]
+      : deviceModels && deviceModels.length > 0
+        ? [...deviceModels]
+        : [...DEFAULT_MODELS];
+    for (const dm of deviceModels ?? []) {
+      if (!base.some((m) => m.id === dm.id)) {
+        base.push(dm);
+      }
+    }
+    return base;
+  }, [sessionConfig?.availableModels, deviceModels]);
+  const activeModelId = sessionConfig?.model ?? models[0]?.id ?? "gemini-4-neon";
+  const isCodexActive = activeModelId === "codex" || activeModelId.startsWith("codex:");
+  const activeModelName =
+    models.find((m) => m.id === activeModelId)?.name ??
+    sessionConfig?.model ??
+    "Gemini 4 Neon";
+  const shortModel = isCodexActive
+    ? "Codex"
+    : activeModelName
+        .replace(/^Gemini\s+/i, "")
+        .replace(/^Claude\s+/i, "");
+  const policyLabel =
+    sessionConfig?.execPolicy === "ask"
+      ? "审批"
+      : sessionConfig?.execPolicy === "plan"
+        ? "只读"
+        : "全自动";
+
+
+  const sessionTitle =
+    activeSession?.title ||
+    customTitle ||
+    (draftProjectName ? `新对话 · ${draftProjectName}` : "新对话");
+  const deviceOffline = !activeDevice || !deviceOnline;
+  const canOpenConfig = Boolean(activeDevice && deviceOnline && !loadingSession);
+  const hasDraftContent = text.trim().length > 0 || images.length > 0;
+  const lowestQuota = getLowestQuotaFraction(modelUsage);
+  const backDot: "running" | "unread" | null = hasOtherRunning
+    ? "running"
+    : hasOtherUnread
+      ? "unread"
+      : null;
+  const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+  const lastMsgAskCalls = useMemo(() => {
+    if (!lastMsg || lastMsg.role !== "assistant" || !lastMsg.toolCalls?.length) return [];
+    return getAskQuestionCalls(lastMsg.toolCalls);
+  }, [lastMsg]);
+  const sessionScope = activeSession?.sessionId ?? "draft";
+  const hasPendingAskQuestion = useMemo(
+    () =>
+      lastMsgAskCalls.some((call) => {
+        const cid = `${sessionScope}:${call.toolCallId}:${(call.questions[0]?.question ?? "").slice(0, 32)}`;
+        return !(call.answerText ?? localAnswers[cid]);
+      }),
+    [lastMsgAskCalls, localAnswers, sessionScope]
+  );
+  const showPendingAssistant = running && (!lastMsg || lastMsg.role === "user");
+  const subtitleModel = isCodexActive ? "Codex" : activeModelName;
+
+  function openMoreMenu() {
+    const el = moreBtnRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const anchor = { x: r.right - 4, y: r.top, bottom: r.bottom + 4 };
+    lastMenuAnchorRef.current = anchor;
+    setMoreMenuAnchor(anchor);
+  }
+
+  async function submitQuestionAnswer(toolCallId: string, message: string) {
+    if (submittingQuestionId || !message.trim()) return;
+    setSubmittingQuestionId(toolCallId);
+    isNearBottomRef.current = true;
+    try {
+      // The agent is blocked waiting for this answer, so always send directly
+      // (never through the waiting queue), even while a turn is running.
+      await onSendPrompt(message, []);
+      setLocalAnswers((prev) => ({ ...prev, [toolCallId]: message }));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "提交回答失败");
+    } finally {
+      setSubmittingQuestionId(null);
+    }
+  }
+
+  const menuIcon = "w-[18px] h-[18px]";
+  const moreMenuItems: GlassMenuItem[] = [];
+  if (onOpenOverviewTab) {
+    moreMenuItems.push({
+      key: "overview",
+      label: "对话概览",
+      icon: <LayoutList className={menuIcon} />,
+      disabled: deviceOffline || (!activeSession && !customTitle),
+      onSelect: onOpenOverviewTab
+    });
+  }
+  if (onOpenWorkspaceReview) {
+    moreMenuItems.push({
+      key: "review",
+      label: "代码变更",
+      icon: <FileDiff className={menuIcon} />,
+      disabled: deviceOffline,
+      onSelect: onOpenWorkspaceReview
+    });
+  }
+  if (onOpenPickerTab) {
+    moreMenuItems.push({
+      key: "files",
+      label: "浏览文件",
+      icon: <FolderOpen className={menuIcon} />,
+      disabled: deviceOffline,
+      onSelect: onOpenPickerTab
+    });
+  }
+  moreMenuItems.push({
+    key: "screen",
+    label: "查看电脑屏幕",
+    icon: <Monitor className={menuIcon} />,
+    disabled: deviceOffline,
+    onSelect: onQuickScreenshot
+  });
+  if (onToggleInspector) {
+    moreMenuItems.push({
+      key: "inspector",
+      label: inspectorOpen ? "收起底部抽屉" : "打开底部抽屉",
+      icon: <PanelBottom className={menuIcon} />,
+      detail: inspectorTabCount > 0 ? String(inspectorTabCount) : undefined,
+      disabled: deviceOffline,
+      onSelect: onToggleInspector
+    });
+  }
+  moreMenuItems.push({
+    key: "config",
+    label: "模型与权限",
+    icon: <SlidersHorizontal className={menuIcon} />,
+    detail: shortModel,
+    disabled: !canOpenConfig,
+    onSelect: () => setConfigSheetOpen(true)
+  });
+  if (onOpenUsage) {
+    moreMenuItems.push({
+      key: "usage",
+      label: "模型用量与额度",
+      icon: <BarChart3 className={menuIcon} />,
+      detail: lowestQuota !== null ? `余 ${formatQuotaPercent(lowestQuota)}%` : undefined,
+      disabled: !activeDevice,
+      onSelect: onOpenUsage
+    });
+  }
+  moreMenuItems.push({
+    key: "devices",
+    label: "设备与设置",
+    icon: <Laptop className={menuIcon} />,
+    onSelect: onOpenDevicesSheet
+  });
+  if (activeSession) {
+    const s = activeSession;
+    moreMenuItems.push(
+      {
+        key: "star",
+        label: s.meta.starred ? "取消收藏" : "收藏",
+        icon: <Star className={menuIcon} fill={s.meta.starred ? "currentColor" : "none"} />,
+        dividerBefore: true,
+        onSelect: () => void onUpdateMeta(s.sessionId, { starred: !s.meta.starred })
+      },
+      {
+        key: "pin",
+        label: s.meta.pinned ? "取消置顶" : "置顶",
+        icon: <Pin className={menuIcon} />,
+        onSelect: () => void onUpdateMeta(s.sessionId, { pinned: !s.meta.pinned })
+      },
+      {
+        key: "unread",
+        label: s.meta.markedAsUnread ? "标为已读" : "标为未读",
+        icon: s.meta.markedAsUnread ? (
+          <MailOpen className={menuIcon} />
+        ) : (
+          <Mail className={menuIcon} />
+        ),
+        disabled: Boolean(s.running),
+        onSelect: () =>
+          void onUpdateMeta(s.sessionId, {
+            markedAsUnread: !Boolean(s.meta.markedAsUnread)
+          })
+      },
+      {
+        key: "rename",
+        label: "重命名",
+        icon: <Pencil className={menuIcon} />,
+        onSelect: () => {
+          setHeaderRenameDraft(s.meta.customTitle || s.title);
+          setHeaderRenameOpen(true);
+        }
+      },
+      {
+        key: "archive",
+        label: s.meta.archived ? "恢复（取消归档）" : "归档",
+        icon: s.meta.archived ? (
+          <ArchiveRestore className={menuIcon} />
+        ) : (
+          <Archive className={menuIcon} />
+        ),
+        onSelect: () => void onUpdateMeta(s.sessionId, { archived: !s.meta.archived })
+      }
+    );
+    if (onDeleteSession) {
+      moreMenuItems.push({
+        key: "delete",
+        label: "删除",
+        icon: <Trash2 className={menuIcon} />,
+        destructive: true,
+        onSelect: () => setHeaderConfirmDelete(true)
+      });
+    }
+  }
+  if (devices.length > 1) {
+    moreMenuItems.push({
+      key: "switch-device",
+      label: "切换电脑",
+      icon: <ArrowLeftRight className={menuIcon} />,
+      detail: activeDevice?.deviceName,
+      dividerBefore: true,
+      onSelect: () => setDeviceMenuAnchor(lastMenuAnchorRef.current)
+    });
+  }
+  const deviceMenuItems: GlassMenuItem[] = devices.map((d) => {
+    const on = Boolean(presence[d.deviceId]?.online);
+    return {
+      key: d.deviceId,
+      label: d.deviceName,
+      checked: d.deviceId === activeDevice?.deviceId,
+      detail: (
+        <span className="inline-flex items-center gap-1">
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              on ? "bg-[var(--ios-green)]" : "bg-[var(--ios-gray)]"
+            }`}
+          />
+          {on ? "在线" : "离线"}
+        </span>
+      ),
+      onSelect: () => onSwitchDevice(d.deviceId)
+    };
+  });
+
+  const footerBtn =
+    "ios-press w-9 h-9 rounded-full flex items-center justify-center transition-colors";
+
+  return (
+    <div ref={rootRef} className="flex-1 flex flex-col min-h-0 relative bg-[var(--bg-system)]">
+      <IOSNavBar
+        left={
+          <div className="lg:hidden min-w-0">
+            <NavBackButton label="对话" onClick={onOpenDrawer} dot={backDot} />
+          </div>
+        }
+        title={sessionTitle}
+        subtitle={
+          activeDevice ? (
+            <>
+              <span className="truncate">{subtitleModel}</span>
+              <span aria-hidden>·</span>
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  !relayConnected
+                    ? "bg-[var(--ios-orange)]"
+                    : deviceOnline
+                      ? "bg-[var(--ios-green)]"
+                      : "bg-[var(--ios-gray)]"
+                }`}
+              />
+              <span className="truncate">
+                {activeDevice.deviceName}{" "}
+                {!relayConnected ? "连接中" : deviceOnline ? "在线" : "离线"}
+              </span>
+            </>
+          ) : (
+            <span>未绑定电脑</span>
+          )
+        }
+        onTitleClick={
+          canOpenConfig
+            ? () => setConfigSheetOpen(true)
+            : activeDevice
+              ? onOpenDevicesSheet
+              : onOpenPair
+        }
+        right={
+          <>
+            <span ref={moreBtnRef} className="inline-flex">
+              <NavIconButton label="更多会话与工作区选项" onClick={openMoreMenu}>
+                <Ellipsis className="w-[22px] h-[22px]" strokeWidth={2} />
+                {inspectorTabCount > 0 && !inspectorOpen && (
+                  <span className="absolute top-2 right-1.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--ios-blue)] text-white text-[10px] font-semibold flex items-center justify-center tabular-nums ring-2 ring-[var(--glass-bg-strong)]">
+                    {inspectorTabCount}
+                  </span>
+                )}
+              </NavIconButton>
+            </span>
+            <NavIconButton
+              label="新建对话"
+              disabled={deviceOffline}
+              onClick={() => void onNewSession()}
+            >
+              <SquarePen className="w-[21px] h-[21px]" strokeWidth={1.9} />
+            </NavIconButton>
+          </>
+        }
+        bottom={
+          (loadingSession || syncingSession) && (
+            <div
+              role="progressbar"
+              aria-label={loadingSession ? "正在加载会话历史" : "正在后台同步最新消息"}
+              className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-[var(--accent-soft)] pointer-events-none"
+            >
+              <div className="h-full w-2/5 rounded-full bg-[var(--ios-blue)] agy-indeterminate-bar" />
+            </div>
+          )
+        }
+      />
+
+      <GlassMenu
+        open={Boolean(moreMenuAnchor)}
+        onClose={() => setMoreMenuAnchor(null)}
+        anchor={moreMenuAnchor}
+        items={moreMenuItems}
+        width={264}
+        align="right"
+      />
+      <GlassMenu
+        open={Boolean(deviceMenuAnchor)}
+        onClose={() => setDeviceMenuAnchor(null)}
+        anchor={deviceMenuAnchor}
+        items={deviceMenuItems}
+        header="切换受控电脑"
+        width={250}
+        align="right"
+      />
+
+      {/* Side-question return banner */}
+      {parentSessionReturn && onReturnToParentSession && (
+        <div className="ios-hairline-b px-4 py-2 bg-[var(--bg-system)] flex items-center justify-between gap-3 shrink-0">
+          <span className="flex items-center gap-1.5 ios-subhead text-[var(--label-2)] min-w-0">
+            <GitBranch className="w-4 h-4 shrink-0 text-[var(--ios-orange)]" />
+            <span className="truncate">正在查看分支对话</span>
+          </span>
+          <IOSButton
+            variant="tinted"
+            size="sm"
+            className="shrink-0 whitespace-nowrap"
+            onClick={onReturnToParentSession}
+          >
+            返回原对话
+          </IOSButton>
+        </div>
+      )}
+
+      {/* Brain mirror banner */}
+      {activeSession && activeSession.source === "brain" && (
+        <div className="ios-hairline-b px-4 py-2 bg-[var(--bg-system)] flex items-center justify-between gap-3 shrink-0">
+          <span className="flex items-center gap-1.5 ios-subhead text-[var(--label-2)] min-w-0">
+            <Laptop className="w-4 h-4 shrink-0 text-[var(--ios-blue)]" />
+            <span className="truncate">只读镜像桌面会话 · 发消息即自动接力</span>
+          </span>
+          <IOSButton
+            variant="filled"
+            size="sm"
+            className="shrink-0 whitespace-nowrap"
+            onClick={() => void onResumeBrainSession()}
+          >
+            立即接力
+          </IOSButton>
+        </div>
+      )}
+
+      {/* Live Subagent / Background Task Activity Banner */}
+      {hasLiveActivityBanner && (runningSubCount > 0 ? (
+        <div
+          data-testid="live-activity-banner"
+          className="ios-hairline-b w-full px-3.5 py-2 bg-[rgba(88,86,214,0.11)] dark:bg-[rgba(94,92,230,0.22)] shrink-0 flex flex-col gap-1.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 min-w-0">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--ios-green)] opacity-75" />
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[var(--ios-green)]" />
+              </span>
+              <Bot className="w-4 h-4 shrink-0 text-[var(--ios-indigo)]" strokeWidth={2.2} />
+              <span className="ios-subhead font-semibold text-[var(--label)] truncate">
+                {liveActivityHeadline}
+              </span>
+            </span>
+            {onOpenOverviewTab && (
+              <button
+                type="button"
+                onClick={onOpenOverviewTab}
+                className="ios-press inline-flex items-center gap-0.5 ios-footnote font-semibold text-[var(--ios-indigo)] shrink-0"
+              >
+                总览详情
+                <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.4} />
+              </button>
+            )}
+          </div>
+
+          {runningSubagents.length > 0 ? (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {runningSubagents.map((sa) => (
+                <button
+                  key={sa.conversationId}
+                  type="button"
+                  data-testid="live-subagent-pill"
+                  onClick={() =>
+                    onOpenSubsessionTab
+                      ? onOpenSubsessionTab(
+                          sa.conversationId,
+                          sa.role,
+                          "subagent",
+                          sa.typeName
+                        )
+                      : onOpenOverviewTab?.()
+                  }
+                  className="ios-press inline-flex items-center gap-1.5 max-w-[250px] px-2.5 py-1 rounded-full bg-[var(--bg-grouped-2)]/95 ring-1 ring-inset ring-[rgba(88,86,214,0.3)] text-left shrink-0"
+                >
+                  <Loader2
+                    className="w-3 h-3 shrink-0 text-[var(--ios-indigo)] animate-spin"
+                    strokeWidth={2.5}
+                  />
+                  <span className="text-[12px] font-semibold text-[var(--label)] truncate">
+                    {sa.role}
+                  </span>
+                  {sa.latestActivity && (
+                    <span className="text-[11px] text-[var(--label-2)] truncate max-w-[120px]">
+                      · {sa.latestActivity}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          ) : liveActivityDetail ? (
+            <button
+              type="button"
+              onClick={onOpenOverviewTab}
+              className="text-left ios-footnote text-[var(--label-2)] truncate"
+            >
+              正在协同：{liveActivityDetail}
+            </button>
+          ) : null}
+        </div>
+      ) : onOpenOverviewTab ? (
+        <button
+          type="button"
+          onClick={onOpenOverviewTab}
+          data-testid="live-activity-banner"
+          className="ios-hairline-b w-full px-4 py-2 bg-[rgba(52,199,89,0.08)] active:bg-[rgba(52,199,89,0.14)] flex items-center justify-between gap-2.5 shrink-0 text-left transition-colors"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Loader2
+              className="w-4 h-4 shrink-0 text-[var(--ios-green)] animate-spin"
+              strokeWidth={2.4}
+            />
+            <Terminal className="w-3.5 h-3.5 shrink-0 text-[var(--ios-blue)]" strokeWidth={2.2} />
+            <span className="ios-subhead font-medium text-[var(--label)] shrink-0">
+              {liveActivityHeadline}
+            </span>
+            {liveActivityDetail && (
+              <span className="ios-footnote text-[var(--label-2)] truncate">
+                · {liveActivityDetail}
+              </span>
+            )}
+          </span>
+          <span className="flex items-center gap-0.5 ios-footnote font-semibold text-[var(--ios-green)] shrink-0">
+            实时进度
+            <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.4} />
+          </span>
+        </button>
+      ) : null)}
+
+      {/* Message stream */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto overscroll-contain px-4 pt-4 relative"
+        style={{
+          paddingBottom: drawerHalfOpen ? "56vh" : `${Math.max(composerH, 0) + 20}px`
+        }}
+      >
+        {!activeDevice && (
+          <div className="max-w-sm mx-auto pt-16 px-4 flex flex-col items-center text-center">
+            <img
+              src="./icons/icon-192.png?v=2"
+              alt="AgyLink"
+              className="w-14 h-14 rounded-[14px] shadow-[0_2px_10px_rgba(0,0,0,0.12)]"
+            />
+            <h3 className="ios-title3 font-semibold mt-4 text-[var(--label)]">欢迎使用 AgyLink</h3>
+            <p className="ios-footnote text-[var(--label-2)] mt-1.5 leading-relaxed">
+              无需翻墙，手机端通过端到端加密（ECDH + AES-256-GCM）直连 Windows / Mac 电脑上的 Antigravity。
+            </p>
+            <IOSButton variant="filled" size="lg" className="mt-6" onClick={onOpenPair}>
+              扫码或输入配对码绑定电脑
+            </IOSButton>
+          </div>
+        )}
+
+        {activeDevice && loadingSession && messages.length === 0 && (
+          <div aria-busy="true" aria-live="polite" className="max-w-3xl mx-auto pt-2 pb-6 space-y-6">
+            <div className="flex items-center justify-center">
+              <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--fill-4)] ios-footnote text-[var(--label-2)]">
+                <Loader2 className="w-3.5 h-3.5 text-[var(--ios-blue)] animate-spin shrink-0" />
+                <span className="truncate max-w-[68vw]">
+                  正在加载「{activeSession?.title || "会话"}」历史记录...
+                </span>
+              </span>
+            </div>
+            <div className="space-y-5">
+              <div className="flex justify-end">
+                <div className="w-[62%] max-w-[260px] rounded-[20px] rounded-br-[6px] p-3.5 bg-[var(--fill-3)] space-y-2">
+                  <div className="h-3 rounded-full agy-skeleton w-full" />
+                  <div className="h-3 rounded-full agy-skeleton w-2/3" />
+                </div>
+              </div>
+              <div className="space-y-3 pr-4">
+                <div className="h-4 rounded-full agy-skeleton w-[40%] max-w-[180px]" />
+                <div className="space-y-2.5 pt-0.5">
+                  <div className="h-3.5 rounded-full agy-skeleton w-[94%]" />
+                  <div className="h-3.5 rounded-full agy-skeleton w-[86%]" />
+                  <div className="h-3.5 rounded-full agy-skeleton w-[64%]" />
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <div className="w-[48%] max-w-[210px] rounded-[20px] rounded-br-[6px] p-3.5 bg-[var(--fill-4)]">
+                  <div className="h-3 rounded-full agy-skeleton w-4/5" />
+                </div>
+              </div>
+              <div className="space-y-2.5 pr-6 opacity-75">
+                <div className="h-3.5 rounded-full agy-skeleton w-[88%]" />
+                <div className="h-3.5 rounded-full agy-skeleton w-[76%]" />
+                <div className="h-3.5 rounded-full agy-skeleton w-[52%]" />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeDevice && !loadingSession && messages.length === 0 && (
+          <div className="max-w-sm mx-auto pt-16 px-4 flex flex-col items-center text-center">
+            <img
+              src="./icons/icon-192.png?v=2"
+              alt="AgyLink"
+              className="w-14 h-14 rounded-[14px] shadow-[0_2px_10px_rgba(0,0,0,0.12)]"
+            />
+            <div className="mt-4 flex items-center justify-center gap-2 ios-headline text-[var(--label)]">
+              {(!relayConnected || !deviceOnline || loadingSessions) && (
+                <Loader2 className="w-4 h-4 text-[var(--ios-blue)] animate-spin shrink-0" />
+              )}
+              <span>
+                {!relayConnected
+                  ? "正在连接加密中继服务器..."
+                  : !deviceOnline
+                    ? `等待「${activeDevice.deviceName}」上线...`
+                    : loadingSessions
+                      ? `正在同步「${activeDevice.deviceName}」的项目与会话...`
+                      : `已端到端加密连接「${activeDevice.deviceName}」`}
+              </span>
+            </div>
+            <p className="ios-footnote text-[var(--label-2)] mt-1.5 leading-relaxed">
+              {!activeSession && draftProjectName
+                ? `目标项目：${draftProjectName} · 发送首条消息后才会创建并显示在对话列表`
+                : "发送首条消息后才会创建并显示在对话列表，或点击左上角「对话」按项目浏览历史与实时对话"}
+            </p>
+          </div>
+        )}
+
+        <div className="max-w-3xl mx-auto flex flex-col gap-5">
+          {activeDevice && messages.length > 0 && (hasMoreHistory || loadingHistory) && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                disabled={loadingHistory}
+                onClick={triggerLoadMoreHistory}
+                data-testid="load-more-history-btn"
+                className="ios-press inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--fill-4)] text-[12.5px] font-medium text-[var(--label-2)] disabled:opacity-60"
+              >
+                {loadingHistory ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--ios-blue)]" />
+                    <span>正在加载更早历史对话...</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowUp className="w-3.5 h-3.5 text-[var(--ios-blue)]" />
+                    <span>向上滑动或点击加载更早历史对话</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+          {messages.map((m, idx) => {
+            const { cleanContent, combinedThinking } = splitInlineThoughts(
+              m.content,
+              m.thinking
+            );
+            const isLastStreaming =
+              running && idx === messages.length - 1 && m.role === "assistant";
+
+            if (m.role === "user") {
+              const approval = parseApprovalMessage(m.content);
+              const bubbleText = approval ? approval.extraText.trim() : cleanContent;
+              const parsedSkills = parsePromptSkills(bubbleText, commandMap);
+              return (
+                <div key={m.id} className="flex flex-col items-end gap-1.5">
+                  {m.images && m.images.length > 0 && (
+                    <div className="flex flex-wrap justify-end gap-1.5 max-w-[80%]">
+                      {m.images.map((img, i) => {
+                        const src = `data:${img.mimeType};base64,${img.dataBase64}`;
+                        const single = m.images!.length === 1;
+                        return (
+                          <img
+                            key={i}
+                            src={src}
+                            alt={img.name || "attachment"}
+                            onClick={() => setZoomImg(src)}
+                            className={
+                              single
+                                ? "max-w-[210px] max-h-[260px] w-auto h-auto object-cover rounded-[18px] cursor-pointer bg-[var(--fill-3)] ring-[0.5px] ring-black/10 dark:ring-white/10 shadow-[0_1px_4px_rgba(0,0,0,0.08)]"
+                                : "w-[116px] h-[116px] object-cover rounded-[16px] cursor-pointer bg-[var(--fill-3)] ring-[0.5px] ring-black/10 dark:ring-white/10"
+                            }
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                  {approval && (
+                    <ApprovalChip
+                      artifactPath={approval.artifactPath}
+                      artifactTitle={approval.artifactTitle}
+                      onOpenFile={onOpenFile}
+                    />
+                  )}
+                  {parsedSkills.invoked.length > 0 && (
+                    <div className="flex flex-col items-end gap-1.5 w-full">
+                      {parsedSkills.invoked.map((cmd) => (
+                        <SkillInvocationCard
+                          key={cmd.name}
+                          command={cmd}
+                          onInspect={setInspectingSkill}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {parsedSkills.cleanProse && (
+                    <div className="max-w-[80%] rounded-[20px] rounded-br-[6px] px-3.5 py-[7px] bg-[var(--ios-blue-fill)] text-white text-[17px] leading-[22px] whitespace-pre-wrap break-words select-text">
+                      {parsedSkills.segments.map((seg, si) =>
+                        seg.type === "skill" ? (
+                          <InlineSkillPill
+                            key={`${seg.command.name}-${si}`}
+                            command={seg.command}
+                            variant="on-blue"
+                            onInspect={setInspectingSkill}
+                          />
+                        ) : (
+                          <span key={si}>{seg.value}</span>
+                        )
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            if (m.role === "system") {
+              return (
+                <div key={m.id} className="flex justify-center">
+                  <span className="max-w-[88%] px-3 py-1 rounded-[14px] bg-[var(--fill-4)] text-[13px] leading-[18px] text-[var(--label-2)] text-center whitespace-pre-wrap break-words">
+                    {cleanContent}
+                  </span>
+                </div>
+              );
+            }
+
+            // Assistant turn: no bubble, full-width editorial stream
+            const toolCalls = m.toolCalls ?? [];
+            const turnChanges =
+              m.fileChanges && m.fileChanges.length > 0
+                ? m.fileChanges
+                : extractLiveTurnFileChanges(m.toolCalls);
+            const turnStats = turnChanges.reduce(
+              (acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }),
+              { added: 0, removed: 0 }
+            );
+            const turnLabel = m.promptPreview || activeSession?.title || "本轮代码变更";
+            const ago = formatAgo(m.createdAt);
+            const filesExpanded = Boolean(expandedFileCards[m.id]);
+            const vote = feedback[m.id];
+            const askCalls = toolCalls.length > 0 ? getAskQuestionCalls(toolCalls) : [];
+            const askCardIds = askCalls.map(
+              (call) => `${sessionScope}:${call.toolCallId}:${(call.questions[0]?.question ?? "").slice(0, 32)}`
+            );
+            const hasConvQuestions = cleanContent.includes("```agy-qa");
+            const nextUserContent =
+              askCalls.length > 0 || hasConvQuestions
+                ? messages.slice(idx + 1).find((x) => x.role === "user")?.content
+                : undefined;
+            const msgHasUnansweredAsk = askCalls.some((call, aIdx) => {
+              const cid = askCardIds[aIdx];
+              const fallback =
+                askCalls.length === 1 &&
+                !hasConvQuestions &&
+                hasValidParsedAnswer(nextUserContent, call.questions.length)
+                  ? nextUserContent
+                  : null;
+              return !(call.answerText ?? localAnswers[cid] ?? fallback);
+            });
+            const isActivelyGenerating = isLastStreaming && !msgHasUnansweredAsk;
+            const {
+              displayContent: assistantProse,
+              questionSets: convQuestionSets,
+              streamingPendingQuestion
+            } = extractConversationalQuestions(cleanContent, isActivelyGenerating);
+            const showThinkingPlaceholder =
+              isActivelyGenerating &&
+              !assistantProse &&
+              !streamingPendingQuestion &&
+              convQuestionSets.length === 0 &&
+              toolCalls.length === 0 &&
+              !combinedThinking;
+
+            return (
+              <div key={m.id} className="w-full min-w-0 flex flex-col gap-3">
+                {m.images && m.images.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {m.images.map((img, i) => {
+                      const src = `data:${img.mimeType};base64,${img.dataBase64}`;
+                      const single = m.images!.length === 1;
+                      return (
+                        <img
+                          key={i}
+                          src={src}
+                          alt={img.name || "attachment"}
+                          onClick={() => setZoomImg(src)}
+                          className={
+                            single
+                              ? "max-w-[220px] max-h-[260px] w-auto h-auto object-cover rounded-[18px] cursor-pointer bg-[var(--fill-3)] ring-[0.5px] ring-black/10 dark:ring-white/10 shadow-[0_1px_4px_rgba(0,0,0,0.08)]"
+                              : "w-[116px] h-[116px] object-cover rounded-[16px] cursor-pointer bg-[var(--fill-3)] ring-[0.5px] ring-black/10 dark:ring-white/10"
+                          }
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+
+                <TurnProcess
+                  thinking={combinedThinking}
+                  toolCalls={toolCalls}
+                  steps={m.steps}
+                  isStreaming={isActivelyGenerating}
+                  onOpenFile={onOpenFile}
+                />
+
+                <SubagentCalloutCards
+                  toolCalls={toolCalls}
+                  steps={m.steps}
+                  activeOverview={activeOverview}
+                  onOpenSubsessionTab={onOpenSubsessionTab}
+                  onOpenOverviewTab={onOpenOverviewTab}
+                />
+
+                {assistantProse ? (
+                  (liveReveal && liveReveal.messageId === m.id) || isActivelyGenerating ? (
+                    <StreamingMarkdownView
+                      messageId={m.id}
+                      content={assistantProse}
+                      animateFromLen={
+                        liveReveal && liveReveal.messageId === m.id
+                          ? liveReveal.fromLen
+                          : isActivelyGenerating
+                            ? 0
+                            : null
+                      }
+                      isStreaming={isActivelyGenerating}
+                      onOpenFile={onOpenFile}
+                      onRevealProgress={() => {
+                        const el = scrollRef.current;
+                        if (el && isNearBottomRef.current) {
+                          el.scrollTop = el.scrollHeight;
+                        }
+                      }}
+                    />
+                  ) : (
+                    <MarkdownView content={assistantProse} onOpenFile={onOpenFile} />
+                  )
+                ) : showThinkingPlaceholder ? (
+                  <div className="flex items-center gap-2 ios-subhead text-[var(--label-2)] py-0.5">
+                    <ThinkingDots className="text-[var(--ios-blue)]" size={6} />
+                    <span>正在思考...</span>
+                  </div>
+                ) : null}
+
+                {streamingPendingQuestion && (
+                  <div className="inline-flex items-center gap-2 px-3 py-2 rounded-[12px] bg-[var(--fill-4)] ios-subhead text-[var(--ios-indigo)]">
+                    <ThinkingDots size={5} />
+                    <span>正在生成互动提问卡片…</span>
+                  </div>
+                )}
+
+                <ArtifactChips toolCalls={toolCalls} onOpenFile={onOpenFile} />
+
+                <TurnStepsCard toolCalls={toolCalls} isStreaming={isActivelyGenerating} />
+
+                {convQuestionSets.map((qaSet, qIdx) => {
+                  const cardId = `${sessionScope}:${m.id}:${qaSet.id}`;
+                  const fallbackAnswer =
+                    qIdx === 0 &&
+                    convQuestionSets.length === 1 &&
+                    askCalls.length === 0 &&
+                    hasValidParsedAnswer(nextUserContent, qaSet.questions.length)
+                      ? nextUserContent
+                      : null;
+                  return (
+                    <QuestionCard
+                      key={cardId}
+                      toolCallId={cardId}
+                      questions={qaSet.questions}
+                      answerText={localAnswers[cardId] ?? fallbackAnswer}
+                      disabled={deviceOffline || isActivelyGenerating}
+                      submitting={submittingQuestionId === cardId}
+                      onSubmit={(message: string) => submitQuestionAnswer(cardId, message)}
+                    />
+                  );
+                })}
+
+                {askCalls.map((call, aIdx) => {
+                  const askCardId = askCardIds[aIdx];
+                  const fallbackAnswer =
+                    askCalls.length === 1 &&
+                    convQuestionSets.length === 0 &&
+                    hasValidParsedAnswer(nextUserContent, call.questions.length)
+                      ? nextUserContent
+                      : null;
+                  const resolvedAnswer =
+                    call.answerText ?? localAnswers[askCardId] ?? fallbackAnswer;
+                  return (
+                    <QuestionCard
+                      key={askCardId}
+                      toolCallId={askCardId}
+                      questions={call.questions}
+                      answerText={resolvedAnswer}
+                      disabled={deviceOffline}
+                      submitting={submittingQuestionId === askCardId}
+                      hintText={
+                        idx === messages.length - 1 && running && !resolvedAnswer
+                          ? "点击选项后提交，将在手机端无缝续接推进"
+                          : undefined
+                      }
+                      onSubmit={(message: string) =>
+                        submitQuestionAnswer(askCardId, message)
+                      }
+                    />
+                  );
+                })}
+
+                {/* Per-turn files changed card */}
+                {turnChanges.length > 0 && onOpenTurnReview && (
+                  <div className="rounded-[14px] bg-[var(--fill-4)] overflow-hidden">
+                    <div className="pl-4 pr-2 min-h-[48px] flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        aria-expanded={filesExpanded}
+                        onClick={() =>
+                          setExpandedFileCards((prev) => ({
+                            ...prev,
+                            [m.id]: !filesExpanded
+                          }))
+                        }
+                        className="flex items-center gap-1.5 min-w-0 flex-1 text-left py-2"
+                      >
+                        <FileDiff className="w-[18px] h-[18px] text-[var(--label-2)] shrink-0" />
+                        <span className="ios-subhead font-medium text-[var(--label)] truncate">
+                          {turnChanges.length} 个文件变更
+                        </span>
+                        <span className="ios-subhead font-medium tabular-nums text-[var(--ios-green)] shrink-0">
+                          +{turnStats.added}
+                        </span>
+                        <span className="ios-subhead font-medium tabular-nums text-[var(--ios-red)] shrink-0">
+                          −{turnStats.removed}
+                        </span>
+                        <ChevronRight
+                          className={`w-4 h-4 text-[var(--label-3)] shrink-0 transition-transform duration-200 ${
+                            filesExpanded ? "rotate-90" : ""
+                          }`}
+                          strokeWidth={2.4}
+                        />
+                      </button>
+                      <IOSButton
+                        variant="tinted"
+                        size="sm"
+                        onClick={() => onOpenTurnReview(m.id, turnLabel, turnChanges)}
+                        className="shrink-0"
+                      >
+                        查看
+                      </IOSButton>
+                    </div>
+
+                    {filesExpanded && (
+                      <div className="pb-1">
+                        {turnChanges.map((fc) => {
+                          const badge = getFileBadge(fc.name);
+                          return (
+                            <div key={fc.path}>
+                              <div className="ios-sep ml-4" />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenFile?.(
+                                    fc.path,
+                                    fc.hunks[0] ? `L${fc.hunks[0].newStart}` : undefined
+                                  )
+                                }
+                                className="ios-row-press w-full pl-4 pr-4 min-h-[44px] flex items-center justify-between gap-2 text-left"
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className={`font-mono font-bold text-[10px] shrink-0 ${badge.colorClass}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                  <span className="truncate ios-subhead text-[var(--label)]">
+                                    {fc.name}
+                                  </span>
+                                </span>
+                                <span className="ios-footnote tabular-nums shrink-0">
+                                  <span className="text-[var(--ios-green)]">+{fc.added}</span>{" "}
+                                  <span className="text-[var(--ios-red)]">−{fc.removed}</span>
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Turn footer actions */}
+                {!isLastStreaming &&
+                  (assistantProse ||
+                    convQuestionSets.length > 0 ||
+                    askCalls.length > 0 ||
+                    turnChanges.length > 0) && (
+                  <div className="flex items-center gap-0.5 -ml-2 text-[var(--label-3)]">
+                    {assistantProse && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            if (!navigator.clipboard?.writeText) {
+                              throw new Error("Clipboard unavailable");
+                            }
+                            await navigator.clipboard.writeText(assistantProse);
+                            setCopiedMsgId(m.id);
+                            onToast("已复制回复内容");
+                            window.setTimeout(() => {
+                              setCopiedMsgId((cur) => (cur === m.id ? null : cur));
+                            }, 1200);
+                          } catch {
+                            onToast("复制失败，请长按正文手动复制");
+                          }
+                        }}
+                        title="复制回复"
+                        aria-label="复制该条回复"
+                        className={`${footerBtn} active:text-[var(--label)]`}
+                      >
+                        {copiedMsgId === m.id ? (
+                          <Check className="w-[18px] h-[18px] text-[var(--ios-green)]" strokeWidth={2} />
+                        ) : (
+                          <Copy className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                        )}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const snippet = (assistantProse || turnLabel).slice(0, 120).trim();
+                        if (!snippet) return;
+                        setText((prev) =>
+                          prev ? `${prev}\n> ${snippet}\n` : `关于「${snippet}」：\n`
+                        );
+                        textareaRef.current?.focus();
+                      }}
+                      title="引用继续追问"
+                      aria-label="引用继续追问"
+                      className={`${footerBtn} active:text-[var(--label)]`}
+                    >
+                      <CornerUpLeft className="w-[18px] h-[18px]" strokeWidth={1.8} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFeedback((prev) => ({
+                          ...prev,
+                          [m.id]: prev[m.id] === "up" ? undefined! : "up"
+                        }))
+                      }
+                      aria-label="有帮助"
+                      aria-pressed={vote === "up"}
+                      className={`${footerBtn} ${vote === "up" ? "text-[var(--ios-blue)]" : ""}`}
+                    >
+                      <ThumbsUp
+                        className="w-[18px] h-[18px]"
+                        strokeWidth={1.8}
+                        fill={vote === "up" ? "currentColor" : "none"}
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFeedback((prev) => ({
+                          ...prev,
+                          [m.id]: prev[m.id] === "down" ? undefined! : "down"
+                        }))
+                      }
+                      aria-label="需改进"
+                      aria-pressed={vote === "down"}
+                      className={`${footerBtn} ${vote === "down" ? "text-[var(--ios-red)]" : ""}`}
+                    >
+                      <ThumbsDown
+                        className="w-[18px] h-[18px]"
+                        strokeWidth={1.8}
+                        fill={vote === "down" ? "currentColor" : "none"}
+                      />
+                    </button>
+
+                    {ago && (
+                      <span className="ml-1.5 ios-caption text-[var(--label-3)] tabular-nums">
+                        {ago}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {isLastStreaming && <TurnFocusLine toolCalls={toolCalls} isStreaming />}
+              </div>
+            );
+          })}
+
+          {showPendingAssistant && messages.length > 0 && (
+            <div className="flex items-center gap-2 ios-subhead text-[var(--label-2)] py-0.5">
+              <ThinkingDots className="text-[var(--ios-blue)]" size={6} />
+              <span>正在思考...</span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Scroll to bottom */}
+      {showScrollBtn && (
+        <button
+          type="button"
+          onClick={scrollToBottom}
+          aria-label="回到底部"
+          className="ios-press ios-glass-strong absolute right-4 z-30 w-9 h-9 rounded-full flex items-center justify-center text-[var(--label)] shadow-[0_2px_12px_rgba(0,0,0,0.14)] ios-anim-pop"
+          style={{ bottom: `${(drawerHalfOpen ? 0 : composerH) + 12}px` }}
+        >
+          <ArrowDown className="w-[18px] h-[18px]" strokeWidth={2.2} />
+        </button>
+      )}
+
+      {/* Floating composer */}
+      {activeDevice && (
+        <div
+          ref={composerRef}
+          className="absolute inset-x-0 bottom-0 z-30 pointer-events-none"
+        >
+          <div className="max-w-3xl mx-auto px-3 flex flex-col gap-2 pb-2">
+
+            {/* Permission request panel */}
+            {permissionRequest && (
+              <div
+                role="alertdialog"
+                aria-label="需要核准操作"
+                className="pointer-events-auto ios-anim-sheet rounded-[18px] bg-[var(--bg-grouped-2)] p-4 space-y-3"
+                style={{ boxShadow: "var(--pop-shadow)" }}
+              >
+                <div className="flex items-center gap-2">
+                  <span className="w-8 h-8 rounded-full bg-[rgba(255,149,0,0.15)] text-[var(--ios-orange)] flex items-center justify-center shrink-0">
+                    <ShieldAlert className="w-[18px] h-[18px]" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="ios-headline text-[var(--label)]">需要你核准操作</div>
+                    <div className="ios-footnote text-[var(--label-2)] line-clamp-2">
+                      {permissionRequest.title}
+                    </div>
+                  </div>
+                </div>
+                {permissionRequest.commandOrPath && (
+                  <pre className="px-3 py-2.5 rounded-[10px] bg-[var(--fill-4)] font-mono text-[12.5px] leading-[18px] text-[var(--label)] overflow-x-auto max-h-32 whitespace-pre-wrap break-all">
+                    {permissionRequest.commandOrPath}
+                  </pre>
+                )}
+                {(() => {
+                  const isRejectOpt = (o: { optionId: string; kind?: string }) =>
+                    o.optionId.includes("reject") || Boolean(o.kind?.includes("reject"));
+                  const allowOpts = permissionRequest.options.filter((o) => !isRejectOpt(o));
+                  const rejectOpts = permissionRequest.options.filter((o) => isRejectOpt(o));
+                  const primary = allowOpts[0];
+                  const reject = rejectOpts[0];
+                  const others = [...allowOpts.slice(1), ...rejectOpts.slice(1)];
+                  const respond = (optionId: string) => {
+                    if (respondingPerm) return;
+                    setRespondingPerm(true);
+                    void Promise.resolve(
+                      onRespondPermission(permissionRequest.requestId, optionId)
+                    ).finally(() => setRespondingPerm(false));
+                  };
+                  return (
+                    <div className="space-y-1">
+                      <div className={`grid gap-2 ${primary && reject ? "grid-cols-2" : "grid-cols-1"}`}>
+                        {reject && (
+                          <IOSButton
+                            variant="gray"
+                            size="md"
+                            disabled={respondingPerm}
+                            onClick={() => respond(reject.optionId)}
+                            className="w-full"
+                          >
+                            {reject.name || "拒绝"}
+                          </IOSButton>
+                        )}
+                        {primary && (
+                          <IOSButton
+                            variant="filled"
+                            size="md"
+                            disabled={respondingPerm}
+                            onClick={() => respond(primary.optionId)}
+                            className="w-full"
+                          >
+                            {respondingPerm && <Loader2 className="w-4 h-4 animate-spin" />}
+                            {primary.name || "允许"}
+                          </IOSButton>
+                        )}
+                      </div>
+                      {others.map((opt) => (
+                        <button
+                          key={opt.optionId}
+                          type="button"
+                          disabled={respondingPerm}
+                          onClick={() => respond(opt.optionId)}
+                          className={`ios-press w-full min-h-[44px] ios-body disabled:opacity-40 ${
+                            isRejectOpt(opt) ? "text-[var(--ios-red)]" : "text-[var(--ios-blue)]"
+                          }`}
+                        >
+                          {opt.name}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
+            {/* Waiting queue tray */}
+            {queuedMessages.length > 0 && (
+              <div
+                className="pointer-events-auto rounded-[14px] ios-menu-glass overflow-hidden"
+                style={{ boxShadow: "0 4px 18px rgba(0,0,0,0.10)" }}
+              >
+                <div className="pl-4 pr-2 min-h-[40px] flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <Clock className="w-4 h-4 text-[var(--ios-blue)] shrink-0" />
+                    <span className="ios-footnote font-semibold text-[var(--label)] shrink-0">
+                      等待队列 · {queuedMessages.length}
+                    </span>
+                    <span className="ios-caption text-[var(--label-2)] truncate">
+                      {queuePaused
+                        ? "已暂停自动发送"
+                        : running
+                          ? "本轮完成后自动发送"
+                          : "当前空闲，可推入发送"}
+                    </span>
+                  </span>
+                  {onClearQueuedPrompts && (
+                    <button
+                      type="button"
+                      onClick={onClearQueuedPrompts}
+                      className="ios-press h-9 px-2 ios-footnote text-[var(--ios-blue)] shrink-0"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+                {(queuePaused || !running) && onResumeQueueAutoDrain && (
+                  <>
+                    <div className="ios-sep" />
+                    <button
+                      type="button"
+                      disabled={!deviceOnline && !running}
+                      onClick={onResumeQueueAutoDrain}
+                      className="w-full min-h-[40px] px-4 flex items-center justify-center gap-1.5 ios-subhead font-semibold text-[var(--ios-blue)] active:bg-[var(--fill-2)] disabled:opacity-40"
+                    >
+                      <Play className="w-3.5 h-3.5" fill="currentColor" />
+                      继续队列
+                    </button>
+                  </>
+                )}
+                <div className="max-h-40 overflow-y-auto overscroll-contain">
+                  {queuedMessages.map((qItem, qIdx) => {
+                    const isPushing = pushingQueueId === qItem.id;
+                    return (
+                      <div key={qItem.id}>
+                        <div className="ios-sep ml-4" />
+                        <div className="pl-4 pr-2 py-2 flex items-center gap-2 min-w-0">
+                          <span className="ios-caption tabular-nums text-[var(--label-3)] shrink-0 w-4">
+                            {qIdx + 1}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="ios-subhead text-[var(--label)] line-clamp-2 break-words leading-[20px]">
+                              {(() => {
+                                const qRaw = qItem.text.trim();
+                                if (!qRaw) return "（仅图片消息）";
+                                const pq = parsePromptSkills(qRaw, commandMap);
+                                if (pq.invoked.length === 0) return qRaw;
+                                return (
+                                  <span className="inline-flex flex-wrap items-center gap-1">
+                                    {pq.invoked.map((cmd) => (
+                                      <InlineSkillPill
+                                        key={cmd.name}
+                                        command={cmd}
+                                        variant="neutral"
+                                        onInspect={setInspectingSkill}
+                                      />
+                                    ))}
+                                    {pq.cleanProse && <span>{pq.cleanProse}</span>}
+                                  </span>
+                                );
+                              })()}
+                            </div>
+                            {qItem.images.length > 0 && (
+                              <div className="ios-caption text-[var(--label-2)] mt-0.5">
+                                附带 {qItem.images.length} 张图片
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {onPushQueuedPrompt && (
+                              <button
+                                type="button"
+                                disabled={!deviceOnline || isPushing}
+                                onClick={() => void onPushQueuedPrompt(qItem.id)}
+                                title="立即手动推入当前对话"
+                                className="ios-press h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                              >
+                                {isPushing && <Loader2 className="w-3 h-3 animate-spin" />}
+                                推入
+                              </button>
+                            )}
+                            {onRemoveQueuedPrompt && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setText(qItem.text);
+                                  setImages(qItem.images);
+                                  onRemoveQueuedPrompt(qItem.id);
+                                  textareaRef.current?.focus();
+                                }}
+                                title="放回输入框编辑"
+                                className="ios-press h-7 px-2.5 rounded-full bg-[var(--fill-3)] text-[var(--label)] text-[13px] font-medium"
+                              >
+                                编辑
+                              </button>
+                            )}
+                            {onRemoveQueuedPrompt && (
+                              <button
+                                type="button"
+                                onClick={() => onRemoveQueuedPrompt(qItem.id)}
+                                title="移出队列"
+                                className="ios-press h-7 px-2.5 rounded-full bg-[rgba(255,59,48,0.12)] text-[var(--ios-red)] text-[13px] font-medium"
+                              >
+                                移除
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Voice recording / transcribing chip */}
+            {voiceState !== "idle" && (
+              <div className="pointer-events-auto self-center ios-menu-glass rounded-full pl-3.5 pr-1.5 h-11 flex items-center gap-2 max-w-full"
+                style={{ boxShadow: "0 4px 18px rgba(0,0,0,0.10)" }}
+              >
+                {voiceState === "recording" ? (
+                  <>
+                    <span className="w-2.5 h-2.5 rounded-full bg-[var(--ios-red)] animate-pulse shrink-0" />
+                    <span className="ios-subhead font-medium text-[var(--label)] shrink-0">正在录音</span>
+                    <span className="ios-subhead tabular-nums text-[var(--ios-red)] shrink-0">
+                      {Math.floor(recordingSec / 60)}:{String(recordingSec % 60).padStart(2, "0")}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={cancelVoiceRecording}
+                      className="ios-press h-8 px-3 rounded-full bg-[var(--fill-3)] ios-footnote font-medium text-[var(--label)] shrink-0"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={finishVoiceRecording}
+                      className="ios-press h-8 px-3 rounded-full bg-[var(--ios-blue)] ios-footnote font-semibold text-white shrink-0"
+                    >
+                      完成转文字
+                    </button>
+                  </>
+                ) : (
+                  <span className="flex items-center gap-2 ios-subhead text-[var(--label-2)] pr-2">
+                    <Loader2 className="w-4 h-4 text-[var(--ios-blue)] animate-spin shrink-0" />
+                    正在本机离线转写为简体中文...
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Glass bottom bar */}
+          <div
+            ref={glassBarRef}
+            className="ios-glass ios-hairline-t pointer-events-auto"
+            style={{ paddingBottom: "max(env(safe-area-inset-bottom, 0px), 8px)" }}
+          >
+            <div className="max-w-3xl mx-auto relative px-3 pt-1.5">
+              {/* Slash command palette (keyboard-safe dynamic maxHeight above composer bar) */}
+              {slashOpen && (
+                <div
+                  data-no-edge-back="true"
+                  style={{
+                    transformOrigin: "bottom left",
+                    boxShadow: "var(--pop-shadow)",
+                    maxHeight: `${paletteMaxH}px`
+                  }}
+                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[14px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
+                >
+                  <div className="shrink-0 pl-3.5 pr-1 h-9 flex items-center justify-between ios-hairline-b">
+                    <span className="ios-caption font-semibold text-[var(--label-2)]">
+                      技能与快捷指令 · {filteredCommands.length}
+                    </span>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setSlashOpen(false)}
+                      aria-label="关闭快捷指令"
+                      className="ios-press w-9 h-9 flex items-center justify-center text-[var(--label-2)]"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div
+                    ref={slashScrollRef}
+                    className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
+                  >
+                    {filteredCommands.slice(0, 40).map((cmd, i) => {
+                      const desc = cleanSkillDescription(cmd.description);
+                      return (
+                        <div key={cmd.name}>
+                          {i > 0 && <div className="ios-sep ml-12" />}
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              setText((prev) =>
+                                /(?:^|\s)\/([^\s/]*)$/.test(prev)
+                                  ? prev.replace(/((?:^|\s))\/([^\s/]*)$/, `$1/${cmd.name} `)
+                                  : `${prev ? `${prev.trimEnd()} ` : ""}/${cmd.name} `
+                              );
+                              setSlashOpen(false);
+                              textareaRef.current?.focus();
+                            }}
+                            className="w-full min-h-[48px] px-3 py-2 text-left active:bg-[var(--fill-2)] flex items-center gap-2.5"
+                          >
+                            <span className="w-7 h-7 rounded-[8px] bg-[rgba(88,86,214,0.14)] dark:bg-[rgba(94,92,230,0.24)] text-[var(--ios-indigo)] flex items-center justify-center shrink-0">
+                              {getSkillIcon(cmd.name, "w-[15px] h-[15px]")}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-mono text-[15px] font-semibold text-[var(--label)] truncate">
+                                  /{cmd.name}
+                                </span>
+                                <span className="px-1.5 rounded-full bg-[rgba(88,86,214,0.12)] text-[10.5px] leading-[15px] font-medium text-[var(--ios-indigo)] shrink-0">
+                                  {skillSourceLabel(cmd.source)}
+                                </span>
+                              </span>
+                              {desc && (
+                                <span className="block ios-footnote text-[var(--label-2)] line-clamp-1 mt-0.5">
+                                  {desc}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {filteredCommands.length === 0 && (
+                      <div className="px-4 py-5 text-center ios-footnote text-[var(--label-2)]">
+                        未匹配到指令，可直接输入并发送
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* @ mention palette */}
+              {mentionOpen && (
+                <div
+                  data-no-edge-back="true"
+                  style={{
+                    transformOrigin: "bottom left",
+                    boxShadow: "var(--pop-shadow)",
+                    maxHeight: `${paletteMaxH}px`
+                  }}
+                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[14px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
+                >
+                  <div className="shrink-0 pl-3.5 pr-1 h-9 flex items-center justify-between ios-hairline-b">
+                    <span className="ios-caption font-semibold text-[var(--label-2)]">
+                      引用项目文件 · {filteredMentions.length}
+                    </span>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setMentionOpen(false)}
+                      aria-label="关闭文件引用"
+                      className="ios-press w-9 h-9 flex items-center justify-center text-[var(--label-2)]"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div
+                    ref={mentionScrollRef}
+                    className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
+                  >
+                    {filteredMentions.slice(0, 30).map((ent, i) => {
+                      const normRoot = projectDir.replace(/\\/g, "/").replace(/\/+$/, "");
+                      const normPath = ent.path.replace(/\\/g, "/");
+                      const refLabel =
+                        normRoot && normPath.startsWith(`${normRoot}/`)
+                          ? normPath.slice(normRoot.length + 1)
+                          : ent.name;
+                      return (
+                        <div key={ent.path}>
+                          {i > 0 && <div className="ios-sep ml-12" />}
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              setText((prev) =>
+                                /@([^\s@]*)$/.test(prev)
+                                  ? prev.replace(/@([^\s@]*)$/, `@${refLabel} `)
+                                  : `${prev}@${refLabel} `
+                              );
+                              setMentionOpen(false);
+                              textareaRef.current?.focus();
+                            }}
+                            className="w-full min-h-[44px] px-4 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center gap-3"
+                          >
+                            <span className="w-5 flex justify-center shrink-0">
+                              {ent.type === "dir" ? (
+                                <FolderOpen className="w-[18px] h-[18px] text-[var(--ios-blue)]" />
+                              ) : (
+                                <FileCode2 className="w-[18px] h-[18px] text-[var(--ios-blue)]" />
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block ios-callout text-[var(--label)] truncate">
+                                {ent.name}
+                              </span>
+                              {refLabel !== ent.name && (
+                                <span className="block font-mono text-[12px] text-[var(--label-2)] truncate">
+                                  {refLabel}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {filteredMentions.length === 0 && (
+                      <div className="px-4 py-5 text-center ios-footnote text-[var(--label-2)]">
+                        没有匹配的文件
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Attachment panel ("+") */}
+              {attachOpen && (
+                <div
+                  data-no-edge-back="true"
+                  style={{ transformOrigin: "bottom left", boxShadow: "var(--pop-shadow)" }}
+                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[18px] ios-menu-glass p-3 ring-[0.5px] ring-inset ring-[var(--separator)]"
+                >
+                  <div className="grid grid-cols-4 gap-2">
+                    {(
+                      [
+                        {
+                          key: "image",
+                          label: "拍照/图片",
+                          icon: <ImagePlus className="w-6 h-6" strokeWidth={1.9} />,
+                          bg: "var(--ios-blue)",
+                          disabled: false,
+                          run: () => fileInputRef.current?.click()
+                        },
+                        {
+                          key: "mention",
+                          label: "引用文件",
+                          icon: <AtSign className="w-6 h-6" strokeWidth={1.9} />,
+                          bg: "var(--ios-indigo)",
+                          disabled: false,
+                          run: () => {
+                            setMentionOpen(true);
+                            setSlashOpen(false);
+                          }
+                        },
+                        {
+                          key: "slash",
+                          label: "快捷指令",
+                          icon: <Slash className="w-6 h-6" strokeWidth={1.9} />,
+                          bg: "var(--ios-orange)",
+                          disabled: false,
+                          run: () => {
+                            setSlashOpen(true);
+                            setMentionOpen(false);
+                          }
+                        },
+                        {
+                          key: "voice",
+                          label: voiceState === "recording" ? "完成录音" : "语音输入",
+                          icon: <Mic className="w-6 h-6" strokeWidth={1.9} />,
+                          bg: "var(--ios-red)",
+                          disabled: voiceState === "transcribing",
+                          run: () => void toggleVoice()
+                        }
+                      ] as Array<{
+                        key: string;
+                        label: string;
+                        icon: ReactNode;
+                        bg: string;
+                        disabled: boolean;
+                        run: () => void;
+                      }>
+                    ).map((tile) => (
+                      <button
+                        key={tile.key}
+                        type="button"
+                        disabled={tile.disabled}
+                        onClick={() => {
+                          setAttachOpen(false);
+                          tile.run();
+                        }}
+                        className="ios-press flex flex-col items-center gap-1.5 py-1 disabled:opacity-40"
+                      >
+                        <span
+                          className="w-14 h-14 rounded-[14px] flex items-center justify-center text-white"
+                          style={{ background: tile.bg }}
+                        >
+                          {tile.icon}
+                        </span>
+                        <span className="ios-caption text-[var(--label)] whitespace-nowrap">
+                          {tile.label}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(activeDevice || draftParsedSkills.invoked.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5 pb-1.5 pl-0.5">
+                  {activeDevice && (
+                    <button
+                      type="button"
+                      disabled={!canOpenConfig}
+                      onClick={() => {
+                        setAttachOpen(false);
+                        setSlashOpen(false);
+                        setMentionOpen(false);
+                        setConfigSheetOpen(true);
+                      }}
+                      aria-label={`切换模型或执行权限，当前：${subtitleModel}`}
+                      className="ios-press h-[26px] pl-2 pr-2 rounded-full bg-[var(--fill-3)] text-[12.5px] font-medium text-[var(--label)] inline-flex items-center gap-1 max-w-full disabled:opacity-45"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[var(--ios-blue)] shrink-0" strokeWidth={2.1} />
+                      <span className="truncate">{subtitleModel}</span>
+                      {sessionConfig?.execPolicy && sessionConfig.execPolicy !== "auto" && (
+                        <span className="text-[var(--label-2)] shrink-0">· {policyLabel}</span>
+                      )}
+                      <ChevronDown className="w-3.5 h-3.5 text-[var(--label-3)] shrink-0" strokeWidth={2.2} />
+                    </button>
+                  )}
+                </div>
+              )}
+              <ComposerSkillChips
+                skills={draftParsedSkills.invoked}
+                onInspect={setInspectingSkill}
+                onRemove={(skillName) => {
+                  setText((prev) => removeSkillFromDraft(prev, skillName));
+                  textareaRef.current?.focus();
+                }}
+              />
+              {images.length > 0 && (
+                <div className="flex gap-2 overflow-x-auto no-scrollbar pb-2 pt-1 pl-11">
+                  {images.map((img, i) => (
+                    <div key={i} className="relative shrink-0">
+                      <img
+                        src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                        alt="upload"
+                        className="w-14 h-14 object-cover rounded-[12px] bg-[var(--fill-3)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setImages((prev) => prev.filter((_, j) => j !== i))}
+                        aria-label="移除图片"
+                        className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-[rgba(60,60,67,0.85)] text-white flex items-center justify-center ring-2 ring-[var(--bg-system)]"
+                      >
+                        <X className="w-3 h-3" strokeWidth={2.6} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  void handleFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+
+              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachOpen((v) => !v);
+                    setSlashOpen(false);
+                    setMentionOpen(false);
+                  }}
+                  aria-label={attachOpen ? "收起附件面板" : "添加图片、引用文件或快捷指令"}
+                  aria-expanded={attachOpen}
+                  className="ios-press w-[34px] h-[34px] mb-[1px] rounded-full bg-[var(--fill-3)] text-[var(--label-2)] flex items-center justify-center shrink-0"
+                >
+                  <Plus
+                    className={`w-5 h-5 transition-transform duration-200 ${
+                      attachOpen ? "rotate-45" : ""
+                    }`}
+                    strokeWidth={2.2}
+                  />
+                </button>
+
+                <div className="flex-1 min-w-0 rounded-[22px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--separator)] flex items-end">
+                  <textarea
+                    ref={textareaRef}
+                    rows={1}
+                    value={text}
+                    onFocus={() => {
+                      if (blurTimerRef.current) {
+                        window.clearTimeout(blurTimerRef.current);
+                        blurTimerRef.current = null;
+                      }
+                      setAttachOpen(false);
+                      onComposerFocusChange?.(true);
+                    }}
+                    onBlur={() => {
+                      if (blurTimerRef.current) window.clearTimeout(blurTimerRef.current);
+                      blurTimerRef.current = window.setTimeout(() => {
+                        blurTimerRef.current = null;
+                        onComposerFocusChange?.(false);
+                      }, 120);
+                    }}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setText(v);
+                      setSlashOpen(/(?:^|\s)\/[^\s/]*$/.test(v));
+                      setMentionOpen(/(?:^|\s)@[^\s@]*$/.test(v));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleSend();
+                      }
+                    }}
+                    placeholder={
+                      activeDevice
+                        ? deviceOnline
+                          ? running
+                            ? hasPendingAskQuestion
+                              ? "直接输入回答，或在上方卡片点选…"
+                              : "回答中，新消息将进入等待队列"
+                            : isCodexActive
+                              ? "向本机 Codex 下达指令"
+                              : "给 Antigravity 下达指令"
+                          : "电脑离线，等待重连..."
+                        : "请先绑定电脑"
+                    }
+                    className="flex-1 min-w-0 pl-3.5 pr-1 py-[7px] bg-transparent text-[17px] leading-[22px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none min-h-[36px] max-h-[146px] focus:outline-none"
+                  />
+
+                  <div className="flex items-center gap-1.5 shrink-0 p-[3px]">
+                    {parseBtwPrompt(text).isBtw && hasDraftContent && voiceState === "idle" ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={!canSendNow}
+                          onClick={() => void handleSend()}
+                          title="立即旁路快问（不打断当前对话）"
+                          aria-label="立即旁路快问"
+                          className="ios-press h-[30px] px-3 rounded-full bg-[var(--ios-indigo)] text-white text-[14px] font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-40 ios-anim-pop"
+                        >
+                          <GitBranch className="w-3.5 h-3.5" strokeWidth={2.3} />
+                          快问
+                        </button>
+                        {running && (
+                          <button
+                            type="button"
+                            onClick={() => void onCancelTurn()}
+                            title="中途打断"
+                            aria-label="中途打断"
+                            className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
+                          >
+                            <Square className="w-3 h-3" fill="currentColor" strokeWidth={0} />
+                          </button>
+                        )}
+                      </>
+                    ) : running && hasPendingAskQuestion && hasDraftContent && voiceState === "idle" ? (
+                      <button
+                        type="button"
+                        disabled={!canSendNow}
+                        onClick={() => void handleSend()}
+                        title="发送回答"
+                        aria-label="发送回答"
+                        className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-blue)] text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop"
+                      >
+                        <ArrowUp className="w-[18px] h-[18px]" strokeWidth={2.6} />
+                      </button>
+                    ) : running ? (
+                      <>
+                        {canSendNow && onEnqueuePrompt && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSend()}
+                            title="放入等待队列"
+                            aria-label="放入等待队列"
+                            className="ios-press h-[30px] px-3 rounded-full bg-[var(--ios-blue)] text-white text-[14px] font-semibold inline-flex items-center gap-1 whitespace-nowrap ios-anim-pop"
+                          >
+                            <ListPlus className="w-4 h-4" strokeWidth={2.2} />
+                            排队
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void onCancelTurn()}
+                          title="中途打断"
+                          aria-label="中途打断"
+                          className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
+                        >
+                          <Square className="w-3 h-3" fill="currentColor" strokeWidth={0} />
+                        </button>
+                      </>
+                    ) : voiceState === "idle" && hasDraftContent ? (
+                      <button
+                        type="button"
+                        disabled={!canSendNow}
+                        onClick={() => void handleSend()}
+                        title="发送"
+                        aria-label="发送消息"
+                        className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-blue)] text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop"
+                      >
+                        <ArrowUp className="w-[18px] h-[18px]" strokeWidth={2.6} />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={voiceState === "transcribing"}
+                        onClick={() => void toggleVoice()}
+                        title={
+                          voiceState === "recording"
+                            ? "点击完成录音并转文字"
+                            : voiceState === "transcribing"
+                              ? "正在转写语音..."
+                              : "语音输入（本地离线转文字）"
+                        }
+                        aria-label="语音输入"
+                        className={`ios-press w-[30px] h-[30px] rounded-full flex items-center justify-center disabled:opacity-80 ${
+                          voiceState === "recording"
+                            ? "bg-[var(--ios-red)] text-white animate-pulse"
+                            : voiceState === "transcribing"
+                              ? "text-[var(--ios-blue)]"
+                              : "text-[var(--label-2)]"
+                        }`}
+                      >
+                        {voiceState === "transcribing" ? (
+                          <Loader2 className="w-[18px] h-[18px] animate-spin" />
+                        ) : voiceState === "recording" ? (
+                          <Square className="w-3 h-3" fill="currentColor" strokeWidth={0} />
+                        ) : (
+                          <Mic className="w-5 h-5" strokeWidth={1.9} />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Model / thought / policy sheet */}
+      <IOSSheet
+        open={configSheetOpen}
+        onClose={() => setConfigSheetOpen(false)}
+        title="模型与权限"
+        grouped
+        right={
+          <SheetTextButton bold onClick={() => setConfigSheetOpen(false)}>
+            完成
+          </SheetTextButton>
+        }
+      >
+        <div className="pt-2 pb-2 space-y-6">
+          <div>
+            <div className="px-8 pb-1.5 ios-section-header">执行模式</div>
+            <div className="mx-4">
+              <SegmentedControl<ExecPolicy>
+                options={[
+                  { value: "auto", label: "全自动" },
+                  { value: "ask", label: "交互审批" },
+                  { value: "plan", label: "只读规划" }
+                ]}
+                value={sessionConfig?.execPolicy ?? "auto"}
+                onChange={(p) => {
+                  if (updatingConfig || p === (sessionConfig?.execPolicy ?? "auto")) return;
+                  setUpdatingConfig(true);
+                  void Promise.resolve(onUpdateConfig({ execPolicy: p })).finally(() =>
+                    setUpdatingConfig(false)
+                  );
+                }}
+              />
+            </div>
+            <div className="px-8 pt-1.5 ios-footnote text-[var(--label-2)]">
+              {(sessionConfig?.execPolicy ?? "auto") === "ask"
+                ? "交互审批：AI 执行写操作前会在手机上弹出面板，由你允许或拒绝。"
+                : (sessionConfig?.execPolicy ?? "auto") === "plan"
+                  ? "只读规划：AI 只做分析和规划，不会修改任何文件。"
+                  : "全自动：免审批流畅执行，AI 可直接读写文件和运行命令。"}
+            </div>
+          </div>
+
+          <div>
+            <div className="px-8 pb-1.5 ios-section-header">思考深度</div>
+            <div className="mx-4">
+              <SegmentedControl<ThoughtLevel>
+                options={[
+                  { value: "low", label: "Low" },
+                  { value: "medium", label: "Med" },
+                  { value: "high", label: "High" },
+                  { value: "xhigh", label: "XHigh" }
+                ]}
+                value={sessionConfig?.thoughtLevel ?? "high"}
+                onChange={(lvl) => {
+                  if (updatingConfig || lvl === (sessionConfig?.thoughtLevel ?? "high")) return;
+                  setUpdatingConfig(true);
+                  void Promise.resolve(onUpdateConfig({ thoughtLevel: lvl })).finally(() =>
+                    setUpdatingConfig(false)
+                  );
+                }}
+              />
+            </div>
+          </div>
+
+          <ListSection
+            header="模型"
+            headerRight={
+              onOpenUsage ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfigSheetOpen(false);
+                    onOpenUsage();
+                  }}
+                  className="ios-press ios-footnote text-[var(--ios-blue)] inline-flex items-center gap-0.5 shrink-0"
+                >
+                  用量明细
+                  <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.4} />
+                </button>
+              ) : undefined
+            }
+          >
+            {models.map((m) => {
+              const active = activeModelId === m.id;
+              const isCodexOpt = m.id === "codex" || m.id.startsWith("codex:");
+              const quotaGroup = findQuotaGroupForModel(modelUsage, m.id, m.name);
+              const quotaBucket5h = quotaGroup?.buckets.find((b) => b.window === "5h");
+              const quotaBucketWeek = quotaGroup?.buckets.find((b) => b.window === "weekly");
+              const minQuota = quotaGroup ? getPrimaryRemainingFraction(quotaGroup) : null;
+              const codexToday = isCodexOpt
+                ? modelUsage?.windows.today.byModel.find((it) => it.source === "codex")
+                : undefined;
+              const quotaPill =
+                quotaBucket5h && quotaBucketWeek ? (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[12px] tabular-nums whitespace-nowrap ${
+                      getQuotaTone(minQuota ?? 1).badge
+                    }`}
+                  >
+                    5h {formatQuotaPercent(quotaBucket5h.remainingFraction)}% · 周{" "}
+                    {formatQuotaPercent(quotaBucketWeek.remainingFraction)}%
+                  </span>
+                ) : minQuota !== null ? (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[12px] tabular-nums whitespace-nowrap ${
+                      getQuotaTone(minQuota).badge
+                    }`}
+                  >
+                    余 {formatQuotaPercent(minQuota)}%
+                  </span>
+                ) : isCodexOpt && codexToday ? (
+                  <span className="px-2 py-0.5 rounded-full bg-[var(--fill-3)] text-[12px] text-[var(--label-2)] tabular-nums whitespace-nowrap">
+                    今日 {formatCompactTokens(codexToday.totalTokens)}
+                  </span>
+                ) : null;
+              return (
+                <ListRow
+                  key={m.id}
+                  disabled={updatingConfig}
+                  onClick={async () => {
+                    if (updatingConfig) return;
+                    setUpdatingConfig(true);
+                    try {
+                      const ok = await onUpdateConfig({ model: m.id });
+                      if (ok !== false) setConfigSheetOpen(false);
+                    } finally {
+                      setUpdatingConfig(false);
+                    }
+                  }}
+                  title={
+                    <span className="inline-flex items-center gap-1.5 max-w-full">
+                      <span className={`truncate ${active ? "font-semibold" : ""}`}>{m.name}</span>
+                      {isCodexOpt && (
+                        <span className="px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[11px] leading-[16px] font-medium shrink-0">
+                          本机 CLI
+                        </span>
+                      )}
+                    </span>
+                  }
+                  accessory={
+                    <span className="flex items-center gap-2 shrink-0">
+                      {quotaPill}
+                      <span className="w-5 flex justify-center">
+                        {active && (
+                          <Check className="w-5 h-5 text-[var(--ios-blue)]" strokeWidth={2.6} />
+                        )}
+                      </span>
+                    </span>
+                  }
+                />
+              );
+            })}
+          </ListSection>
+        </div>
+      </IOSSheet>
+
+      {/* Rename sheet */}
+      <IOSSheet
+        open={headerRenameOpen && Boolean(activeSession)}
+        onClose={() => setHeaderRenameOpen(false)}
+        title="重命名对话"
+        grouped
+        left={<SheetTextButton onClick={() => setHeaderRenameOpen(false)}>取消</SheetTextButton>}
+        right={
+          <SheetTextButton
+            bold
+            onClick={() => {
+              if (!activeSession) return;
+              void onUpdateMeta(activeSession.sessionId, {
+                customTitle: headerRenameDraft.trim()
+              });
+              setHeaderRenameOpen(false);
+            }}
+          >
+            保存
+          </SheetTextButton>
+        }
+      >
+        <form
+          className="pt-3 pb-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!activeSession) return;
+            void onUpdateMeta(activeSession.sessionId, {
+              customTitle: headerRenameDraft.trim()
+            });
+            setHeaderRenameOpen(false);
+          }}
+        >
+          <div className="mx-4 rounded-[10px] bg-[var(--bg-grouped-2)] flex items-center pl-4 pr-1 min-h-[44px]">
+            <input
+              type="text"
+              autoFocus
+              value={headerRenameDraft}
+              onChange={(e) => setHeaderRenameDraft(e.target.value)}
+              placeholder="输入新标题"
+              className="flex-1 min-w-0 bg-transparent ios-body text-[var(--label)] placeholder:text-[var(--label-3)] focus:outline-none py-2.5"
+            />
+            {headerRenameDraft && (
+              <button
+                type="button"
+                onClick={() => setHeaderRenameDraft("")}
+                aria-label="清空标题"
+                className="w-9 h-9 flex items-center justify-center text-[var(--label-3)]"
+              >
+                <span className="w-[18px] h-[18px] rounded-full bg-[var(--label-3)] text-[var(--bg-grouped-2)] flex items-center justify-center">
+                  <X className="w-3 h-3" strokeWidth={3} />
+                </span>
+              </button>
+            )}
+          </div>
+          <div className="px-8 pt-1.5 ios-footnote text-[var(--label-2)]">
+            留空保存可恢复默认标题。
+          </div>
+        </form>
+      </IOSSheet>
+
+      {/* Delete confirmation (two-step) */}
+      <IOSSheet
+        open={headerConfirmDelete && Boolean(activeSession)}
+        onClose={() => {
+          if (!headerDeleting) setHeaderConfirmDelete(false);
+        }}
+        grouped
+      >
+        <div className="px-4 pt-2 pb-2 space-y-3">
+          <div className="text-center px-4">
+            <div className="ios-headline text-[var(--label)]">永久删除此对话？</div>
+            <div className="ios-footnote text-[var(--label-2)] mt-1">
+              桌面端的对话记录也会同步删除，且无法恢复。
+            </div>
+          </div>
+          <IOSButton
+            variant="destructive"
+            disabled={headerDeleting}
+            onClick={async () => {
+              if (!onDeleteSession || !activeSession) return;
+              setHeaderDeleting(true);
+              try {
+                await onDeleteSession(activeSession.sessionId);
+                setHeaderConfirmDelete(false);
+              } finally {
+                setHeaderDeleting(false);
+              }
+            }}
+          >
+            {headerDeleting ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Trash2 className="w-4 h-4" />
+            )}
+            删除对话
+          </IOSButton>
+          <IOSButton
+            variant="gray"
+            disabled={headerDeleting}
+            onClick={() => setHeaderConfirmDelete(false)}
+          >
+            取消
+          </IOSButton>
+        </div>
+      </IOSSheet>
+
+      {/* Skill inspector sheet */}
+      <SkillDetailSheet
+        skill={inspectingSkill}
+        onClose={() => setInspectingSkill(null)}
+        onInsert={(sk) => {
+          setText((prev) => {
+            const re = new RegExp(`(^|\\s)\\/${sk.name}(?=$|\\s)`, "i");
+            if (re.test(prev)) return prev;
+            return `${prev ? `${prev.trimEnd()} ` : ""}/${sk.name} `;
+          });
+          window.setTimeout(() => textareaRef.current?.focus(), 60);
+        }}
+      />
+
+      {/* Image zoom lightbox */}
+      {zoomImg && (
+        <div
+          onClick={() => setZoomImg(null)}
+          className="fixed inset-0 z-[80] bg-black flex items-center justify-center p-4 ios-anim-fade"
+        >
+          <img src={zoomImg} alt="zoom" className="max-w-full max-h-full object-contain" />
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,4441 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type {
+  ConversationOverview,
+  DeviceInfo,
+  ExecPolicy,
+  FilePreviewResult,
+  ModelUsageReport,
+  PermissionRequestEvent,
+  PromptImage,
+  SessionConfigState,
+  SessionMeta,
+  SessionSummary,
+  SlashCommandItem,
+  ThoughtLevel,
+  TranscriptItem,
+  TurnFileChange
+} from "@agy-link/protocol";
+import { Lock } from "lucide-react";
+import {
+  clearDeviceKeyCache,
+  getActiveDeviceId,
+  getSavedPinHash,
+  hashPin,
+  loadDefaultModelPrefs,
+  loadOrCreateClientProfile,
+  loadPairedDevices,
+  loadThemeMode,
+  saveDefaultModelPrefs,
+  savePairedDevices,
+  saveThemeMode,
+  setActiveDeviceId,
+  type ClientProfile,
+  type PairedDevice,
+  type ThemeMode
+} from "./store/crypto-store";
+import {
+  AgyLinkClient,
+  type DevicePresence
+} from "./store/link-client";
+import {
+  clearDeviceCache,
+  deleteCachedSession,
+  getCachedDevice,
+  getCachedDeviceSync,
+  getCachedSession,
+  getCachedSessionSync,
+  loadAllCachedQueues,
+  loadQueuedStateSync,
+  persistSessionQueue,
+  saveCachedDevice,
+  saveCachedSession
+} from "./store/session-cache";
+import { ChatView, type QueuedPromptItem } from "./components/ChatView";
+import { DevicesView } from "./components/DevicesView";
+import { SessionDrawer } from "./components/SessionDrawer";
+import { PairModal } from "./components/PairModal";
+import { UpdatePromptBanner } from "./components/UpdatePromptBanner";
+import { UsageModal } from "./components/UsageModal";
+import {
+  applyUpdate,
+  checkForUpdate,
+  dismissUpdate,
+  usePwaUpdate
+} from "./store/pwa-update";
+import {
+  BottomInspectorDrawer,
+  type DrawerSnap,
+  type InspectorTab
+} from "./components/BottomInspectorDrawer";
+import type { TurnSummaryOption } from "./components/ReviewTabView";
+import {
+  extractLiveTurnFileChanges,
+  getBaseName,
+  normalizePathKey,
+  parseUnifiedGitDiff
+} from "./utils/diff-utils";
+import {
+  detectNewAssistantContent,
+  mergeResyncedMessages,
+  upsertBrainTranscriptItems
+} from "./utils/sync-utils";
+import { useScreenWakeLock } from "./utils/wake-lock";
+import {
+  acquireTopOverlay,
+  applyTopSurfaceColors,
+  subscribeTopOverlays,
+  type BaseTopColor
+} from "./utils/top-surface";
+
+const LAST_MOBILE_VIEW_KEY = "agy_link_last_mobile_view_v1";
+
+function persistLastMobileView(view: "list" | "chat"): void {
+  try {
+    localStorage.setItem(LAST_MOBILE_VIEW_KEY, view);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function buildDraftSessionConfig(
+  deviceId: string | null | undefined,
+  baseCfg:
+    | (Pick<SessionConfigState, "model" | "thoughtLevel" | "execPolicy"> &
+        Partial<
+          Pick<
+            SessionConfigState,
+            "availableThoughtLevels" | "availableCommands"
+          >
+        >)
+    | null
+    | undefined,
+  availableModels: Array<{ id: string; name: string }> = [],
+  skills: SlashCommandItem[] = []
+): SessionConfigState {
+  const saved = loadDefaultModelPrefs(deviceId);
+  const preferredModel = baseCfg?.model || saved?.model || "";
+  const preferredThought: ThoughtLevel =
+    baseCfg?.thoughtLevel ?? saved?.thoughtLevel ?? "high";
+  const preferredPolicy: ExecPolicy =
+    baseCfg?.execPolicy ?? saved?.execPolicy ?? "auto";
+
+  let model = preferredModel;
+  const isPrefCodex =
+    model === "codex" || model.toLowerCase().startsWith("codex:");
+  if (availableModels.length > 0) {
+    const hasExact = availableModels.some((m) => m.id === model);
+    if (!model || (isPrefCodex && !hasExact)) {
+      model = availableModels[0].id;
+    }
+  } else if (!model) {
+    model = "gemini-4-neon";
+  }
+
+  return {
+    sessionId: "",
+    model,
+    thoughtLevel: preferredThought,
+    execPolicy: preferredPolicy,
+    availableModels,
+    availableThoughtLevels:
+      baseCfg?.availableThoughtLevels && baseCfg.availableThoughtLevels.length > 0
+        ? baseCfg.availableThoughtLevels
+        : [
+            { id: "low", name: "Low" },
+            { id: "medium", name: "Medium" },
+            { id: "high", name: "High" },
+            { id: "xhigh", name: "Extra" }
+          ],
+    availableCommands:
+      baseCfg?.availableCommands && baseCfg.availableCommands.length > 0
+        ? baseCfg.availableCommands
+        : skills
+  };
+}
+
+export function App() {
+  const [profile, setProfile] = useState<ClientProfile | null>(null);
+  const [client, setClient] = useState<AgyLinkClient | null>(null);
+  const [devices, setDevices] = useState<PairedDevice[]>(() => loadPairedDevices());
+  const [activeDeviceId, setActiveDevId] = useState<string | null>(() =>
+    getActiveDeviceId()
+  );
+  const [presence, setPresence] = useState<Record<string, DevicePresence>>({});
+  const [relayConnected, setRelayConnected] = useState(false);
+
+  const [theme, setTheme] = useState<ThemeMode>(() => loadThemeMode());
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const [pairOpen, setPairOpen] = useState(false);
+  const [initialPairCode, setInitialPairCode] = useState("");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [mobileView, setMobileView] = useState<"list" | "chat">("list");
+  const mobileViewRef = useRef<"list" | "chat">("list");
+  const [chatPushAnim, setChatPushAnim] = useState(false);
+  const [edgeSwipeX, setEdgeSwipeX] = useState(0);
+  const edgeSwipeRef = useRef<{ x: number; y: number; t: number; locked: boolean | null } | null>(
+    null
+  );
+  const [pinShakeSeq, setPinShakeSeq] = useState(0);
+  const [devicesOpen, setDevicesOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [viewportBox, setViewportBox] = useState<{ top: number; height: number } | null>(null);
+
+  const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
+  const [modelUsage, setModelUsage] = useState<ModelUsageReport | null>(null);
+  const [loadingUsage, setLoadingUsage] = useState(false);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [skills, setSkills] = useState<SlashCommandItem[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [loadingSession, setLoadingSession] = useState(false);
+  const [syncingSession, setSyncingSession] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [draftTarget, setDraftTarget] = useState<{
+    cwd: string;
+    projectId?: string;
+    projectName?: string;
+  } | null>(null);
+  const [parentSessionReturn, setParentSessionReturn] = useState<{
+    sessionId: string;
+    title: string;
+    cwd?: string;
+  } | null>(null);
+  const [sideQuestionTitle, setSideQuestionTitle] = useState<{
+    sessionId: string;
+    title: string;
+  } | null>(null);
+  const draftConfigDirtyRef = useRef(false);
+  const [sessionConfig, setSessionConfig] = useState<SessionConfigState | null>(null);
+  const [messages, setMessages] = useState<TranscriptItem[]>([]);
+  const [running, setRunning] = useState(false);
+  const [historyState, setHistoryState] = useState<{
+    sessionId: string | null;
+    hasMore: boolean;
+    oldestLineIdx: number;
+    loading: boolean;
+  }>({ sessionId: null, hasMore: false, oldestLineIdx: 0, loading: false });
+  const historyStateRef = useRef(historyState);
+  historyStateRef.current = historyState;
+  const [liveReveal, setLiveReveal] = useState<{
+    messageId: string;
+    fromLen: number;
+  } | null>(null);
+  const liveRevealRef = useRef<{ messageId: string; fromLen: number } | null>(null);
+  liveRevealRef.current = liveReveal;
+  const [queuedPromptsByKey, setQueuedPromptsByKey] = useState<
+    Record<string, QueuedPromptItem[]>
+  >(() => loadQueuedStateSync().queues);
+  const [queuePausedByKey, setQueuePausedByKey] = useState<Record<string, boolean>>(
+    () => loadQueuedStateSync().paused
+  );
+  const queuedPromptsRef = useRef<Record<string, QueuedPromptItem[]>>(queuedPromptsByKey);
+  queuedPromptsRef.current = queuedPromptsByKey;
+  const queuePausedRef = useRef<Record<string, boolean>>(queuePausedByKey);
+  queuePausedRef.current = queuePausedByKey;
+  const dirtyQueueKeysRef = useRef<Set<string>>(new Set());
+  const [pushingQueueId, setPushingQueueId] = useState<string | null>(null);
+  const prevEffectiveRunningRef = useRef(false);
+  const prevQueueKeyRef = useRef<string | null>(null);
+  const autoDrainingRef = useRef(false);
+  const [permissionRequest, setPermissionRequest] =
+    useState<PermissionRequestEvent | null>(null);
+  const [screenShot, setScreenShot] = useState<{
+    dataBase64: string;
+    capturedAt: string;
+    mimeType: string;
+  } | null>(null);
+
+  const [locked, setLocked] = useState(() => Boolean(getSavedPinHash()));
+  const [pinAttempt, setPinAttempt] = useState("");
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  const [inspectorSnap, setInspectorSnap] = useState<DrawerSnap>("closed");
+  const [inspectorTabs, setInspectorTabs] = useState<InspectorTab[]>([]);
+  const [activeInspectorTabId, setActiveInspectorTabId] = useState<string | null>(null);
+  const [activeOverview, setActiveOverview] = useState<ConversationOverview | null>(null);
+  const [overviewDirtyPulse, setOverviewDirtyPulse] = useState(0);
+  const [gitDiffState, setGitDiffState] = useState<{
+    branch: string;
+    files: TurnFileChange[];
+    loading: boolean;
+    nonce: number;
+  }>({ branch: "", files: [], loading: false, nonce: 0 });
+  const [loadingScreenShot, setLoadingScreenShot] = useState(false);
+  const fileReqSeqMap = useRef<Record<string, number>>({});
+  const globalFileReqSeqRef = useRef(0);
+  const contextEpochRef = useRef(0);
+  const gitDiffReqSeq = useRef(0);
+  const deviceRefreshSeqRef = useRef(0);
+  const sessionListReqSeqRef = useRef(0);
+  const overviewReqSeqRef = useRef(0);
+  const sessionLoadSeqRef = useRef(0);
+  const usageReqSeqRef = useRef(0);
+  const modelUsageRef = useRef<ModelUsageReport | null>(null);
+  modelUsageRef.current = modelUsage;
+  const usageOpenRef = useRef(false);
+  usageOpenRef.current = usageOpen;
+  const seenBrainIdsRef = useRef<Set<string>>(new Set());
+
+  const activeSessionRef = useRef<string | null>(null);
+  activeSessionRef.current = activeSessionId;
+  const activeDeviceIdRef = useRef<string | null>(null);
+  const watchedSessionRef = useRef<string | null>(null);
+  const runningRef = useRef(false);
+  runningRef.current = running;
+  const activeOnlineRef = useRef(false);
+  const needsActiveSessionResyncRef = useRef(false);
+  const lastResumeAtRef = useRef(0);
+  const lastPromptSentRef = useRef<{ sessionId: string; at: number } | null>(null);
+  const lastSyncedSessionRef = useRef<{
+    sessionId: string;
+    updatedAt?: string;
+    running?: boolean;
+    at: number;
+  } | null>(null);
+  const resyncInFlightByKeyRef = useRef<Set<string>>(new Set());
+  const pendingResyncByKeyRef = useRef<Set<string>>(new Set());
+  const latestChunkRevByKeyRef = useRef<Map<string, number>>(new Map());
+  const pendingDeepLinkRef = useRef<{ deviceId?: string; sessionId?: string } | null>(
+    null
+  );
+  const [deepLinkNonce, setDeepLinkNonce] = useState(0);
+  const followUpSyncTimerRef = useRef<number | null>(null);
+  const lastHotReloadAtRef = useRef(0);
+  const lastLiveChunkAtRef = useRef(0);
+  const sessionsRef = useRef<SessionSummary[]>([]);
+  sessionsRef.current = sessions;
+  const deviceInfoRef = useRef<DeviceInfo | null>(null);
+  deviceInfoRef.current = deviceInfo;
+  const skillsRef = useRef<SlashCommandItem[]>([]);
+  skillsRef.current = skills;
+  const messagesRef = useRef<TranscriptItem[]>([]);
+  messagesRef.current = messages;
+  const sessionConfigRef = useRef<SessionConfigState | null>(null);
+  sessionConfigRef.current = sessionConfig;
+  const pwaUpdate = usePwaUpdate();
+  const loadingSessionRef = useRef(false);
+  loadingSessionRef.current = loadingSession;
+  const draftTargetRef = useRef(draftTarget);
+  draftTargetRef.current = draftTarget;
+  const pendingOnlineSyncRef = useRef<{
+    deviceId: string;
+    sessionId: string;
+    cachedUpdatedAt: string;
+  } | null>(null);
+
+  const eventHandlerRef = useRef<
+    (devId: string, event: string, data: unknown) => void
+  >(() => undefined);
+
+  function showToast(msg: string) {
+    setToast(msg);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  }
+
+  const hasUnparsedImagePath = (msgs: TranscriptItem[] | null | undefined) =>
+    Boolean(
+      msgs?.some(
+        (m) => m.role === "user" && /\[(?:Attached image|Attachment):/i.test(m.content)
+      )
+    );
+
+  // Theme application (dark class); dynamic status-bar/theme-color sync lives below once view state is declared
+  useEffect(() => {
+    saveThemeMode(theme);
+  }, [theme]);
+
+  // Detect mobile soft keyboard via visualViewport and clamp container while keyboard is open
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const onResize = () => {
+      const isKb = vv.height < window.innerHeight - 140;
+      setKeyboardOpen(isKb);
+      setViewportBox(isKb ? { top: vv.offsetTop, height: vv.height } : null);
+    };
+    vv.addEventListener("resize", onResize);
+    vv.addEventListener("scroll", onResize);
+    return () => {
+      vv.removeEventListener("resize", onResize);
+      vv.removeEventListener("scroll", onResize);
+    };
+  }, []);
+
+  // Check ?pair=CODE and ?session=...&device=... deep-link query params on boot & SW push clicks
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("pair");
+    const targetSession = params.get("session")?.trim() || "";
+    const targetDevice = params.get("device")?.trim() || "";
+    let changed = false;
+
+    if (code) {
+      setInitialPairCode(code.trim().toUpperCase());
+      setPairOpen(true);
+      params.delete("pair");
+      changed = true;
+    }
+    if (targetSession || targetDevice) {
+      pendingDeepLinkRef.current = {
+        ...(targetDevice ? { deviceId: targetDevice } : {}),
+        ...(targetSession ? { sessionId: targetSession } : {})
+      };
+      params.delete("session");
+      params.delete("device");
+      changed = true;
+    }
+    if (changed) {
+      const nextUrl =
+        window.location.pathname +
+        (params.toString() ? `?${params.toString()}` : "");
+      window.history.replaceState({}, "", nextUrl);
+    }
+
+    if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+      const onSwMessage = (ev: MessageEvent) => {
+        const data = ev.data as { type?: string; sessionId?: string; deviceId?: string } | null;
+        if (data?.type === "OPEN_SESSION" && (data.sessionId || data.deviceId)) {
+          pendingDeepLinkRef.current = {
+            ...(data.deviceId ? { deviceId: data.deviceId } : {}),
+            ...(data.sessionId ? { sessionId: data.sessionId } : {})
+          };
+          setDeepLinkNonce((n) => n + 1);
+        }
+      };
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+      return () => {
+        navigator.serviceWorker.removeEventListener("message", onSwMessage);
+      };
+    }
+    return undefined;
+  }, []);
+
+  // Init client profile & WebSocket (uses eventHandlerRef to avoid stale closures)
+  useEffect(() => {
+    let mounted = true;
+    let instance: AgyLinkClient | null = null;
+
+    void loadOrCreateClientProfile().then((prof) => {
+      if (!mounted) return;
+      setProfile(prof);
+      const cli = new AgyLinkClient(prof);
+      instance = cli;
+      cli.setDevices(loadPairedDevices());
+
+      cli.onStatus((c) => {
+        setRelayConnected(c);
+        if (!c) {
+          needsActiveSessionResyncRef.current = true;
+        }
+      });
+      cli.onPresence((p) => setPresence(p));
+      cli.onEvent((devId, event, data) => {
+        eventHandlerRef.current(devId, event, data);
+      });
+      cli.onReconnect(() => {
+        const devId = activeDeviceIdRef.current;
+        if (devId && activeOnlineRef.current) {
+          needsActiveSessionResyncRef.current = false;
+          hotReloadActiveSession(devId, { force: true, alsoRefreshList: true });
+        } else {
+          needsActiveSessionResyncRef.current = true;
+        }
+      });
+
+      cli.connect();
+      setClient(cli);
+    });
+
+    return () => {
+      mounted = false;
+      instance?.destroy();
+    };
+  }, []);
+
+  const activeDevice = useMemo(() => {
+    if (devices.length === 0) return null;
+    return devices.find((d) => d.deviceId === activeDeviceId) ?? devices[0];
+  }, [devices, activeDeviceId]);
+  activeDeviceIdRef.current = activeDevice?.deviceId ?? null;
+
+  // Keep html/body background & <meta name="theme-color"> aligned with the top surface
+  // behind iOS Dynamic Island / status bar across every view, modal backdrop, and theme
+  const hasActiveDevice = Boolean(activeDevice);
+  const clientReady = Boolean(profile && client);
+  useEffect(() => {
+    if (!devicesOpen) return;
+    let release: (() => void) | null = null;
+    const sync = () => {
+      const wide = typeof window !== "undefined" && window.innerWidth >= 640;
+      if (wide && !release) {
+        release = acquireTopOverlay("slideover-dim");
+      } else if (!wide && release) {
+        release();
+        release = null;
+      }
+    };
+    sync();
+    window.addEventListener("resize", sync);
+    return () => {
+      window.removeEventListener("resize", sync);
+      release?.();
+    };
+  }, [devicesOpen]);
+
+  useLayoutEffect(() => {
+    const computeBaseHex = (): BaseTopColor => {
+      const dark =
+        theme === "dark" ||
+        (theme === "system" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.classList.toggle("dark", dark);
+      const w = typeof window !== "undefined" ? window.innerWidth : 0;
+      const isNarrow = w < 1024;
+      return dark
+        ? "#000000"
+        : locked
+          ? "#ffffff"
+          : !clientReady
+            ? isNarrow && devices.length > 0 && mobileView !== "chat"
+              ? "#f2f2f7"
+              : "#ffffff"
+            : devicesOpen && w < 640
+              ? "#f2f2f7"
+              : isNarrow && hasActiveDevice && mobileView === "list"
+                ? "#f2f2f7"
+                : "#ffffff";
+    };
+    const applyTopColor = (forceReplace = false) => {
+      applyTopSurfaceColors(computeBaseHex(), forceReplace);
+    };
+    applyTopColor(true);
+    // Re-trigger meta theme-color replacement after the 380ms iOS slide transition settles
+    const settleTimer = window.setTimeout(() => applyTopColor(true), 420);
+    const unsubOverlays = subscribeTopOverlays(() => applyTopColor(false));
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onMq = () => applyTopColor(true);
+    const onResize = () => applyTopColor(false);
+    mq.addEventListener("change", onMq);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.clearTimeout(settleTimer);
+      unsubOverlays();
+      mq.removeEventListener("change", onMq);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [theme, locked, clientReady, devices.length, devicesOpen, hasActiveDevice, mobileView]);
+
+  useEffect(() => {
+    persistLastMobileView(hasActiveDevice ? mobileView : "chat");
+  }, [hasActiveDevice, mobileView]);
+
+  useEffect(() => {
+    if (activeDevice && activeDevice.deviceId !== activeDeviceId) {
+      setActiveDevId(activeDevice.deviceId);
+      setActiveDeviceId(activeDevice.deviceId);
+    }
+  }, [activeDevice, activeDeviceId]);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.sessionId === activeSessionId) ?? null,
+    [sessions, activeSessionId]
+  );
+
+  // Keep phone screen awake while a live turn is actively running in the foreground
+  useScreenWakeLock(Boolean(running || activeSession?.running));
+
+  // Sync device list into WS client
+  useEffect(() => {
+    client?.setDevices(devices);
+  }, [client, devices]);
+
+  // Fetch device info, skills, and sessions when active device comes online
+  const activeOnline = activeDevice
+    ? Boolean(presence[activeDevice.deviceId]?.online)
+    : false;
+
+  // Resolve push-notification / ?device=&session= deep links once device & sessions ready
+  useEffect(() => {
+    const link = pendingDeepLinkRef.current;
+    if (!link || !client) return;
+    if (link.deviceId && activeDevice?.deviceId !== link.deviceId) {
+      const matchDev = devices.find((d) => d.deviceId === link.deviceId);
+      if (matchDev) {
+        handleSwitchDevice(matchDev.deviceId);
+      }
+      return;
+    }
+    if (!link.sessionId || !activeDevice) {
+      if (!link.sessionId) pendingDeepLinkRef.current = null;
+      return;
+    }
+    const targetSummary = sessions.find((s) => s.sessionId === link.sessionId);
+    if (targetSummary) {
+      pendingDeepLinkRef.current = null;
+      void handleSelectSession(targetSummary);
+      return;
+    }
+    if (activeOnline && !loadingSessions) {
+      const sid = link.sessionId;
+      pendingDeepLinkRef.current = null;
+      void handleOpenSideQuestionInMain(sid, sid.slice(0, 8));
+    }
+  }, [client, devices, activeDevice?.deviceId, sessions, activeOnline, loadingSessions, deepLinkNonce]);
+  activeOnlineRef.current = activeOnline;
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadAllCachedQueues().then(({ queues, paused }) => {
+      if (cancelled) return;
+      const dirty = dirtyQueueKeysRef.current;
+      const nextQueues = { ...queuedPromptsRef.current };
+      const nextPaused = { ...queuePausedRef.current };
+      let changed = false;
+
+      for (const [k, items] of Object.entries(queues)) {
+        if (dirty.has(k) || items.length === 0) continue;
+        const cur = nextQueues[k];
+        const hasMoreImages =
+          cur &&
+          cur.length === items.length &&
+          items.some((it, i) => it.images.length > (cur[i]?.images.length ?? 0));
+        if (!cur || cur.length === 0 || hasMoreImages) {
+          nextQueues[k] = items;
+          if (paused[k]) nextPaused[k] = true;
+          else delete nextPaused[k];
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        queuedPromptsRef.current = nextQueues;
+        queuePausedRef.current = nextPaused;
+        setQueuedPromptsByKey(nextQueues);
+        setQueuePausedByKey(nextPaused);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Hydrate cached device snapshot & last viewed session immediately on mount or device switch (0ms cold resume)
+  useEffect(() => {
+    const devId = activeDevice?.deviceId;
+    if (!devId) return;
+    const startRefreshSeq = deviceRefreshSeqRef.current;
+    const startLoadSeq = sessionLoadSeqRef.current;
+    let cancelled = false;
+
+    const applyDeviceSnapshot = async (
+      snap: Awaited<ReturnType<typeof getCachedDevice>>
+    ) => {
+      if (
+        cancelled ||
+        !snap ||
+        activeDeviceIdRef.current !== devId ||
+        deviceRefreshSeqRef.current !== startRefreshSeq
+      ) {
+        return;
+      }
+      if (snap.deviceInfo) {
+        setDeviceInfo(snap.deviceInfo);
+        if (
+          !activeSessionRef.current &&
+          !sessionConfigRef.current &&
+          !draftConfigDirtyRef.current
+        ) {
+          setSessionConfig(
+            buildDraftSessionConfig(
+              devId,
+              null,
+              snap.deviceInfo.availableModels ?? [],
+              snap.skills ?? []
+            )
+          );
+        }
+      }
+      if (snap.modelUsage) setModelUsage(snap.modelUsage);
+      if (snap.skills.length > 0) setSkills(snap.skills);
+      if (snap.sessions.length > 0) setSessions(snap.sessions);
+
+      if (
+        snap.lastSessionId &&
+        !pendingDeepLinkRef.current &&
+        activeSessionRef.current === null &&
+        !draftTargetRef.current &&
+        sessionLoadSeqRef.current === startLoadSeq
+      ) {
+        const cached = await getCachedSession(devId, snap.lastSessionId);
+        if (
+          cancelled ||
+          !cached ||
+          cached.messages.length === 0 ||
+          activeDeviceIdRef.current !== devId ||
+          activeSessionRef.current !== null ||
+          draftTargetRef.current ||
+          sessionLoadSeqRef.current !== startLoadSeq
+        ) {
+          return;
+        }
+        activateSessionContext({
+          deviceId: devId,
+          sessionId: snap.lastSessionId,
+          messages: cached.messages,
+          config: cached.config,
+          running: false,
+          hasMoreHistory: cached.hasMoreHistory,
+          oldestLineIdx: cached.oldestLineIdx
+        });
+        mobileViewRef.current = "chat";
+        persistLastMobileView("chat");
+        setMobileView("chat");
+        setLoadingSession(false);
+        setSyncingSession(false);
+        pendingOnlineSyncRef.current = {
+          deviceId: devId,
+          sessionId: snap.lastSessionId,
+          cachedUpdatedAt: cached.updatedAt
+        };
+      }
+    };
+
+    const syncSnap = getCachedDeviceSync(devId);
+    if (syncSnap) {
+      void applyDeviceSnapshot(syncSnap);
+    } else {
+      void getCachedDevice(devId).then((snap) => void applyDeviceSnapshot(snap));
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDevice?.deviceId]);
+
+  // Persist active session messages & config to L1/L2 cache cleanly (debounced)
+  useEffect(() => {
+    const devId = activeDevice?.deviceId;
+    const sid = activeSessionId;
+    if (!devId || !sid || loadingSession || messages.length === 0) return;
+    const timer = window.setTimeout(() => {
+      if (activeDeviceIdRef.current !== devId || activeSessionRef.current !== sid) return;
+      const summary = sessionsRef.current.find((item) => item.sessionId === sid);
+      saveCachedSession({
+        deviceId: devId,
+        sessionId: sid,
+        messages,
+        config: sessionConfig,
+        updatedAt: summary?.updatedAt,
+        hasMoreHistory:
+          historyStateRef.current.sessionId === sid
+            ? historyStateRef.current.hasMore
+            : undefined,
+        oldestLineIdx:
+          historyStateRef.current.sessionId === sid
+            ? historyStateRef.current.oldestLineIdx
+            : undefined
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [activeDevice?.deviceId, activeSessionId, messages, sessionConfig, loadingSession, historyState.hasMore, historyState.oldestLineIdx]);
+
+  function updateSessionHistoryState(
+    sid: string,
+    patch: { hasMore?: boolean; oldestLineIdx?: number; loading?: boolean }
+  ) {
+    setHistoryState((prev) => {
+      const base =
+        prev.sessionId === sid
+          ? prev
+          : { sessionId: sid, hasMore: false, oldestLineIdx: 0, loading: false };
+      const next = {
+        sessionId: sid,
+        hasMore: patch.hasMore !== undefined ? patch.hasMore : base.hasMore,
+        oldestLineIdx:
+          patch.oldestLineIdx !== undefined ? patch.oldestLineIdx : base.oldestLineIdx,
+        loading: patch.loading !== undefined ? patch.loading : base.loading
+      };
+      historyStateRef.current = next;
+      return next;
+    });
+  }
+
+  function activateSessionContext(params: {
+    deviceId: string | null;
+    sessionId: string | null;
+    messages: TranscriptItem[];
+    config: SessionConfigState | null;
+    running: boolean;
+    resetInspector?: boolean;
+    hasMoreHistory?: boolean;
+    oldestLineIdx?: number;
+  }): number {
+    const nextSeq = ++sessionLoadSeqRef.current;
+    const sessionChanged = activeSessionRef.current !== params.sessionId;
+    contextEpochRef.current++;
+    activeDeviceIdRef.current = params.deviceId;
+    activeSessionRef.current = params.sessionId;
+    messagesRef.current = params.messages;
+    sessionConfigRef.current = params.config;
+    runningRef.current = params.running;
+    seenBrainIdsRef.current = new Set(params.messages.map((m) => m.id));
+    setActiveSessionId(params.sessionId);
+    if (!params.sessionId) {
+      const cleared = { sessionId: null, hasMore: false, oldestLineIdx: 0, loading: false };
+      historyStateRef.current = cleared;
+      setHistoryState(cleared);
+    } else if (
+      sessionChanged ||
+      params.hasMoreHistory !== undefined ||
+      params.oldestLineIdx !== undefined
+    ) {
+      const nextHist = {
+        sessionId: params.sessionId,
+        hasMore: Boolean(params.hasMoreHistory),
+        oldestLineIdx: params.oldestLineIdx ?? 0,
+        loading: false
+      };
+      historyStateRef.current = nextHist;
+      setHistoryState(nextHist);
+    }
+    if (sessionChanged) {
+      setActiveOverview(null);
+    }
+    setMessages(params.messages);
+    setSessionConfig(params.config);
+    setRunning(params.running);
+    if (params.resetInspector) {
+      resetWorkspaceAndInspector(true);
+    }
+    return nextSeq;
+  }
+
+  function clearEmptyOptimisticPlaceholder(expectedDevId: string, expectedSid: string) {
+    commitActiveMessages(expectedDevId, expectedSid, (prev) =>
+      prev.some(
+        (m) =>
+          m.id.startsWith("opt-turn-") &&
+          !m.content &&
+          !m.thinking &&
+          (!m.toolCalls || m.toolCalls.length === 0)
+      )
+        ? prev.filter(
+            (m) =>
+              !(
+                m.id.startsWith("opt-turn-") &&
+                !m.content &&
+                !m.thinking &&
+                (!m.toolCalls || m.toolCalls.length === 0)
+              )
+          )
+        : prev
+    );
+  }
+
+  function commitActiveMessages(
+    expectedDevId: string,
+    expectedSid: string,
+    updater: (prev: TranscriptItem[]) => TranscriptItem[]
+  ): { prev: TranscriptItem[]; next: TranscriptItem[] } | null {
+    if (
+      activeDeviceIdRef.current !== expectedDevId ||
+      activeSessionRef.current !== expectedSid
+    ) {
+      return null;
+    }
+    const prev = messagesRef.current;
+    const next = updater(prev);
+    if (next === prev) return { prev, next };
+    messagesRef.current = next;
+    seenBrainIdsRef.current = new Set(next.map((m) => m.id));
+    setMessages(next);
+    return { prev, next };
+  }
+
+  function flushActiveSessionToCache() {
+    const devId = activeDeviceIdRef.current;
+    const sid = activeSessionRef.current;
+    if (!devId || !sid || loadingSessionRef.current || messagesRef.current.length === 0) {
+      return;
+    }
+    const summary = sessionsRef.current.find((item) => item.sessionId === sid);
+    saveCachedSession({
+      deviceId: devId,
+      sessionId: sid,
+      messages: messagesRef.current,
+      config: sessionConfigRef.current,
+      updatedAt: summary?.updatedAt,
+      hasMoreHistory:
+        historyStateRef.current.sessionId === sid
+          ? historyStateRef.current.hasMore
+          : undefined,
+      oldestLineIdx:
+        historyStateRef.current.sessionId === sid
+          ? historyStateRef.current.oldestLineIdx
+          : undefined
+    });
+  }
+
+  async function revalidateSessionInBackground(
+    devId: string,
+    sessionId: string,
+    summary: SessionSummary | undefined,
+    loadSeq: number
+  ) {
+    if (!client) return;
+    const resyncKey = `${devId}::${sessionId}`;
+    if (resyncInFlightByKeyRef.current.has(resyncKey)) {
+      pendingResyncByKeyRef.current.add(resyncKey);
+      return;
+    }
+    resyncInFlightByKeyRef.current.add(resyncKey);
+    setSyncingSession(true);
+    const isStillTarget = () =>
+      sessionLoadSeqRef.current === loadSeq &&
+      activeDeviceIdRef.current === devId &&
+      activeSessionRef.current === sessionId;
+
+    try {
+      let nextItems: TranscriptItem[] | null = null;
+      let nextConfig: SessionConfigState | null = sessionConfigRef.current;
+      let resolvedRunning: boolean | undefined = summary?.running;
+      let snapshotRev: number | undefined;
+      let nextHasMore: boolean | undefined;
+      let nextOldestLineIdx: number | undefined;
+      const revBefore = latestChunkRevByKeyRef.current.get(resyncKey) ?? 0;
+
+      if (!summary || summary.source === "brain") {
+        watchedSessionRef.current = sessionId;
+        const res = await client.call<{
+          items: TranscriptItem[];
+          config?: SessionConfigState;
+          running?: boolean;
+          watchToken?: string;
+          snapshotRev?: number;
+          hasMoreHistory?: boolean;
+          oldestLineIdx?: number;
+        }>(devId, "brain.watch", { sessionId });
+        if (!isStillTarget()) {
+          if (res.watchToken) {
+            void client
+              .call(devId, "brain.unwatch", { sessionId, watchToken: res.watchToken })
+              .catch(() => undefined);
+          }
+          return;
+        }
+        snapshotRev = res.snapshotRev;
+        nextHasMore = res.hasMoreHistory;
+        nextOldestLineIdx = res.oldestLineIdx;
+        if (res.config) {
+          nextConfig = res.config;
+          sessionConfigRef.current = res.config;
+          setSessionConfig(res.config);
+        }
+        if (typeof res.running === "boolean") {
+          resolvedRunning = res.running;
+        }
+        nextItems = res.items;
+      } else {
+        const res = await client.call<{
+          config: SessionConfigState;
+          transcript: TranscriptItem[];
+          running?: boolean;
+          watching?: boolean;
+          watchToken?: string;
+          snapshotRev?: number;
+          hasMoreHistory?: boolean;
+          oldestLineIdx?: number;
+        }>(devId, "session.load", {
+          sessionId,
+          cwd: summary.cwd
+        });
+        if (!isStillTarget()) {
+          if (res.watching && res.watchToken) {
+            void client
+              .call(devId, "brain.unwatch", { sessionId, watchToken: res.watchToken })
+              .catch(() => undefined);
+          }
+          return;
+        }
+        snapshotRev = res.snapshotRev;
+        nextHasMore = res.hasMoreHistory;
+        nextOldestLineIdx = res.oldestLineIdx;
+        nextConfig = res.config;
+        sessionConfigRef.current = res.config;
+        setSessionConfig(res.config);
+        if (typeof res.running === "boolean") {
+          resolvedRunning = res.running;
+        }
+        nextItems = res.transcript;
+        if (res.watching) {
+          watchedSessionRef.current = sessionId;
+        } else {
+          void startBackgroundWatch(devId, sessionId, loadSeq);
+        }
+      }
+
+      if (!isStillTarget()) return;
+      if (typeof resolvedRunning === "boolean") {
+        runningRef.current = resolvedRunning;
+        setRunning(resolvedRunning);
+      }
+
+      const curHist = historyStateRef.current;
+      const preservedOlderLoaded =
+        curHist.sessionId === sessionId &&
+        typeof nextOldestLineIdx === "number" &&
+        curHist.oldestLineIdx > 0 &&
+        curHist.oldestLineIdx < nextOldestLineIdx;
+      if (!preservedOlderLoaded && typeof nextHasMore === "boolean") {
+        updateSessionHistoryState(sessionId, {
+          hasMore: nextHasMore,
+          oldestLineIdx: nextOldestLineIdx ?? 0
+        });
+      }
+
+      const promptAt =
+        lastPromptSentRef.current?.sessionId === sessionId
+          ? lastPromptSentRef.current.at
+          : undefined;
+      const latestRevNow = latestChunkRevByKeyRef.current.get(resyncKey) ?? 0;
+      const hasNewerChunkThanSnapshot =
+        latestRevNow > revBefore &&
+        typeof snapshotRev === "number" &&
+        snapshotRev < latestRevNow;
+      if (nextItems) {
+        const committed = commitActiveMessages(devId, sessionId, (prevMsgs) => {
+          if (hasNewerChunkThanSnapshot) {
+            return upsertBrainTranscriptItems(nextItems!, prevMsgs);
+          }
+          const merged = mergeResyncedMessages(
+            prevMsgs,
+            nextItems!,
+            Boolean(resolvedRunning),
+            promptAt
+          );
+          if (merged.messages.length === 0 && resolvedRunning) {
+            return prevMsgs;
+          }
+          const diff = detectNewAssistantContent(prevMsgs, merged.messages);
+          if (diff) {
+            setLiveReveal((cur) =>
+              cur && cur.messageId === diff.messageId ? cur : diff
+            );
+          }
+          return merged.messages;
+        });
+        if (committed) {
+          const mergedMeta = mergeResyncedMessages(
+            committed.prev,
+            nextItems,
+            Boolean(resolvedRunning),
+            promptAt
+          );
+          const effectiveHist = historyStateRef.current;
+          saveCachedSession({
+            deviceId: devId,
+            sessionId,
+            messages: committed.next,
+            config: nextConfig,
+            updatedAt: summary?.updatedAt,
+            hasMoreHistory:
+              effectiveHist.sessionId === sessionId ? effectiveHist.hasMore : nextHasMore,
+            oldestLineIdx:
+              effectiveHist.sessionId === sessionId
+                ? effectiveHist.oldestLineIdx
+                : nextOldestLineIdx
+          });
+          lastSyncedSessionRef.current = {
+            sessionId,
+            updatedAt: summary?.updatedAt,
+            running: Boolean(resolvedRunning),
+            at: Date.now()
+          };
+          const chatVisible =
+            (typeof window !== "undefined" && window.innerWidth >= 1024) ||
+            mobileViewRef.current === "chat";
+          if (document.visibilityState === "visible" && chatVisible && !resolvedRunning) {
+            setSessions((prev) =>
+              prev.map((item) =>
+                item.sessionId === sessionId && (item.unread || item.meta.markedAsUnread)
+                  ? {
+                      ...item,
+                      unread: false,
+                      meta: { ...item.meta, markedAsUnread: false }
+                    }
+                  : item
+              )
+            );
+          }
+          if (mergedMeta.needsFollowUp) {
+            if (followUpSyncTimerRef.current) {
+              window.clearTimeout(followUpSyncTimerRef.current);
+            }
+            followUpSyncTimerRef.current = window.setTimeout(() => {
+              followUpSyncTimerRef.current = null;
+              if (isStillTarget()) {
+                void revalidateSessionInBackground(devId, sessionId, summary, loadSeq);
+              }
+            }, 1500);
+          }
+        }
+      }
+    } catch {
+      // Keep cached transcript visible on transient background sync failure
+    } finally {
+      resyncInFlightByKeyRef.current.delete(resyncKey);
+      const shouldRetry = pendingResyncByKeyRef.current.delete(resyncKey);
+      if (isStillTarget()) {
+        setSyncingSession(false);
+        if (shouldRetry) {
+          const latestSummary = sessionsRef.current.find((s) => s.sessionId === sessionId);
+          void revalidateSessionInBackground(devId, sessionId, latestSummary, loadSeq);
+        }
+      }
+    }
+  }
+
+  async function fetchModelUsage(
+    devId: string,
+    force = false,
+    userTriggered = false
+  ): Promise<void> {
+    if (!client) return;
+    const reqSeq = ++usageReqSeqRef.current;
+    setLoadingUsage(true);
+    if (userTriggered) {
+      setUsageError(null);
+    }
+    try {
+      const res = await client.call<ModelUsageReport>(
+        devId,
+        "usage.get",
+        { force },
+        35_000
+      );
+      if (usageReqSeqRef.current !== reqSeq || activeDeviceIdRef.current !== devId) {
+        return;
+      }
+      setModelUsage(res);
+      setUsageError(null);
+      saveCachedDevice(devId, { modelUsage: res });
+    } catch (err) {
+      if (usageReqSeqRef.current !== reqSeq || activeDeviceIdRef.current !== devId) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const isOldDaemon = msg.includes("Unknown RPC method");
+      if (userTriggered) {
+        const friendly = isOldDaemon
+          ? "该电脑端版本较旧，更新并重启本机服务后即可查看模型用量"
+          : `获取模型用量失败：${msg}`;
+        setUsageError(friendly);
+        showToast(friendly);
+      }
+    } finally {
+      if (usageReqSeqRef.current === reqSeq && activeDeviceIdRef.current === devId) {
+        setLoadingUsage(false);
+      }
+    }
+  }
+
+  function handleOpenUsage() {
+    setUsageOpen(true);
+    if (!activeDevice || !activeOnline) return;
+    const cur = modelUsageRef.current;
+    const ageMs = cur?.fetchedAt ? Date.now() - Date.parse(cur.fetchedAt) : Number.POSITIVE_INFINITY;
+    if (!cur || !Number.isFinite(ageMs) || ageMs > 30_000) {
+      void fetchModelUsage(activeDevice.deviceId, false, true);
+    }
+  }
+
+  function hotReloadActiveSession(
+    overrideDevId?: string,
+    opts: { force?: boolean; alsoRefreshList?: boolean } = {}
+  ) {
+    if (!client) return;
+    const devId = overrideDevId ?? activeDeviceIdRef.current;
+    const sid = activeSessionRef.current;
+    if (!devId || !sid || draftTargetRef.current || loadingSessionRef.current) return;
+    if (!activeOnlineRef.current) return;
+
+    const now = Date.now();
+    if (!opts.force && now - lastHotReloadAtRef.current < 800) return;
+    lastHotReloadAtRef.current = now;
+
+    const summary = sessionsRef.current.find((s) => s.sessionId === sid);
+    void revalidateSessionInBackground(
+      devId,
+      sid,
+      summary,
+      sessionLoadSeqRef.current
+    );
+    if (opts.alsoRefreshList !== false) {
+      refreshSessionsOnly(devId);
+    }
+  }
+
+  useEffect(() => {
+    if (!client || !activeDevice || !activeOnline) return;
+    void refreshDeviceData(activeDevice.deviceId);
+  }, [client, activeDevice?.deviceId, activeOnline]);
+
+  // Running-turn safety watchdog: self-heals if a streaming event was lost while active
+  useEffect(() => {
+    if (
+      !client ||
+      !activeDevice ||
+      !activeOnline ||
+      !activeSessionId ||
+      draftTarget ||
+      !(running || Boolean(activeSession?.running))
+    ) {
+      return;
+    }
+    const devId = activeDevice.deviceId;
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastLiveChunkAtRef.current < 7500) return;
+      hotReloadActiveSession(devId, { force: true, alsoRefreshList: false });
+    }, 8000);
+    return () => window.clearInterval(id);
+  }, [
+    client,
+    activeDevice?.deviceId,
+    activeOnline,
+    activeSessionId,
+    draftTarget,
+    running,
+    activeSession?.running
+  ]);
+
+  // Foreground resume & network recovery handler: verifies WebSocket liveness (killing zombie sockets)
+  // and immediately hot-reloads the active conversation in parallel with device state refresh.
+  useEffect(() => {
+    if (!client) return;
+
+    const triggerResume = async (fromFocus = false) => {
+      const now = Date.now();
+      if (now - lastResumeAtRef.current < (fromFocus ? 1200 : 450)) return;
+      lastResumeAtRef.current = now;
+
+      const alive = await client.ensureAliveAndResume(1200);
+      if (!alive) {
+        needsActiveSessionResyncRef.current = true;
+        return;
+      }
+
+      const devId = activeDeviceIdRef.current;
+      if (alive && activeOnlineRef.current && devId) {
+        needsActiveSessionResyncRef.current = false;
+        hotReloadActiveSession(devId, { force: true, alsoRefreshList: false });
+        void refreshDeviceData(devId, { resyncActiveSession: false });
+        setOverviewDirtyPulse((v) => v + 1);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        needsActiveSessionResyncRef.current = true;
+        flushActiveSessionToCache();
+      } else if (document.visibilityState === "visible") {
+        void triggerResume(false);
+      }
+    };
+
+    const onPageShow = () => {
+      void triggerResume(false);
+    };
+
+    const onOnline = () => {
+      needsActiveSessionResyncRef.current = true;
+      void triggerResume(false);
+    };
+
+    const onFocus = () => {
+      void triggerResume(!needsActiveSessionResyncRef.current);
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [client]);
+
+  useEffect(() => {
+    const devId = activeDevice?.deviceId;
+    const sid = activeSessionId;
+    if (!client || !devId || !activeOnline || !sid || draftTarget) return;
+    const delayMs = activeOverview?.sessionId === sid ? 180 : 0;
+    const timer = window.setTimeout(() => {
+      refreshActiveOverview(devId, sid);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [client, activeDevice?.deviceId, activeOnline, activeSessionId, Boolean(draftTarget), overviewDirtyPulse]);
+
+  const hasActiveBackgroundItems = Boolean(
+    activeSessionId &&
+      (running ||
+        activeSession?.running ||
+        (activeSession?.activeSubagentCount ?? 0) > 0 ||
+        (activeSession?.activeTaskCount ?? 0) > 0 ||
+        (activeOverview?.sessionId === activeSessionId &&
+          (activeOverview.subagents.some((sa) => sa.running) ||
+            activeOverview.backgroundTasks.some((t) => t.running) ||
+            activeOverview.sideQuestions.some((sq) => sq.running))))
+  );
+
+  useEffect(() => {
+    const devId = activeDevice?.deviceId;
+    const sid = activeSessionId;
+    if (!client || !devId || !activeOnline || !sid || draftTarget || !hasActiveBackgroundItems) {
+      return;
+    }
+    const overviewDrawerVisible =
+      inspectorSnap !== "closed" && activeInspectorTabId === "overview";
+    if (overviewDrawerVisible) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      refreshActiveOverview(devId, sid);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [
+    client,
+    activeDevice?.deviceId,
+    activeOnline,
+    activeSessionId,
+    Boolean(draftTarget),
+    hasActiveBackgroundItems,
+    inspectorSnap,
+    activeInspectorTabId
+  ]);
+
+  async function refreshDeviceData(
+    devId: string,
+    opts: { forceUsage?: boolean; resyncActiveSession?: boolean } = {}
+  ) {
+    if (!client) return;
+    const reqSeq = ++deviceRefreshSeqRef.current;
+    setLoadingSessions(true);
+
+    // Fire active conversation hot-reload immediately in parallel (zero waterfall behind device.info/session.list)
+    const earlySid = activeSessionRef.current;
+    const earlyPending = pendingOnlineSyncRef.current;
+    const earlyNeedsResync =
+      Boolean(earlySid) &&
+      !draftTargetRef.current &&
+      (needsActiveSessionResyncRef.current || Boolean(opts.resyncActiveSession));
+    let triggeredEarlyResync = false;
+    if (
+      earlyNeedsResync &&
+      earlySid &&
+      (!earlyPending || earlyPending.deviceId !== devId || earlyPending.sessionId !== earlySid)
+    ) {
+      needsActiveSessionResyncRef.current = false;
+      triggeredEarlyResync = true;
+      const cachedSummary = sessionsRef.current.find((s) => s.sessionId === earlySid);
+      void revalidateSessionInBackground(
+        devId,
+        earlySid,
+        cachedSummary,
+        sessionLoadSeqRef.current
+      );
+    }
+
+    try {
+      const slSeq = ++sessionListReqSeqRef.current;
+      const [infoRes, skRes, slRes] = await Promise.allSettled([
+        client.call<DeviceInfo>(devId, "device.info"),
+        client.call<{ skills: SlashCommandItem[] }>(devId, "skills.list"),
+        client.call<{ sessions: SessionSummary[] }>(devId, "session.list")
+      ]);
+      if (
+        deviceRefreshSeqRef.current !== reqSeq ||
+        activeDeviceIdRef.current !== devId
+      ) {
+        return;
+      }
+      const cachePatch: {
+        deviceInfo?: DeviceInfo | null;
+        skills?: SlashCommandItem[];
+        sessions?: SessionSummary[];
+      } = {};
+      if (infoRes.status === "fulfilled") {
+        setDeviceInfo(infoRes.value);
+        cachePatch.deviceInfo = infoRes.value;
+        if (
+          !activeSessionRef.current &&
+          (!sessionConfigRef.current ||
+            (!sessionConfigRef.current.sessionId && !draftConfigDirtyRef.current))
+        ) {
+          setSessionConfig(
+            buildDraftSessionConfig(
+              devId,
+              sessionConfigRef.current,
+              infoRes.value.availableModels ?? [],
+              skRes.status === "fulfilled" ? skRes.value.skills : skillsRef.current
+            )
+          );
+        }
+      }
+      if (skRes.status === "fulfilled") {
+        setSkills(skRes.value.skills);
+        cachePatch.skills = skRes.value.skills;
+      }
+      if (slRes.status === "fulfilled" && sessionListReqSeqRef.current === slSeq) {
+        setSessions(slRes.value.sessions);
+        cachePatch.sessions = slRes.value.sessions;
+      } else if (slRes.status === "rejected") {
+        const reason = slRes.reason;
+        showToast(reason instanceof Error ? reason.message : "同步会话列表失败");
+      }
+      if (
+        cachePatch.deviceInfo !== undefined ||
+        cachePatch.skills !== undefined ||
+        cachePatch.sessions !== undefined
+      ) {
+        saveCachedDevice(devId, cachePatch);
+      }
+      void fetchModelUsage(devId, Boolean(opts.forceUsage), false);
+
+      // Reconcile any cached session hydrated offline / on cold boot OR after returning from background
+      const pending = pendingOnlineSyncRef.current;
+      const curSid = activeSessionRef.current;
+      const shouldForceResync =
+        Boolean(curSid) &&
+        !draftTargetRef.current &&
+        (needsActiveSessionResyncRef.current || Boolean(opts.resyncActiveSession));
+
+      if (pending && pending.deviceId === devId && pending.sessionId === curSid) {
+        pendingOnlineSyncRef.current = null;
+        needsActiveSessionResyncRef.current = false;
+        const freshSummary =
+          slRes.status === "fulfilled"
+            ? slRes.value.sessions.find((s) => s.sessionId === pending.sessionId)
+            : sessionsRef.current.find((s) => s.sessionId === pending.sessionId);
+        const isFresh =
+          !shouldForceResync &&
+          !hasUnparsedImagePath(messagesRef.current) &&
+          Boolean(freshSummary) &&
+          !freshSummary!.running &&
+          !freshSummary!.unread &&
+          Boolean(pending.cachedUpdatedAt) &&
+          freshSummary!.updatedAt === pending.cachedUpdatedAt &&
+          sessionConfigRef.current !== null;
+        if (isFresh) {
+          void startBackgroundWatch(devId, pending.sessionId, sessionLoadSeqRef.current);
+        } else {
+          void revalidateSessionInBackground(
+            devId,
+            pending.sessionId,
+            freshSummary,
+            sessionLoadSeqRef.current
+          );
+        }
+      } else if (shouldForceResync && curSid && !triggeredEarlyResync) {
+        needsActiveSessionResyncRef.current = false;
+        const freshSummary =
+          slRes.status === "fulfilled"
+            ? slRes.value.sessions.find((s) => s.sessionId === curSid)
+            : sessionsRef.current.find((s) => s.sessionId === curSid);
+        void revalidateSessionInBackground(
+          devId,
+          curSid,
+          freshSummary,
+          sessionLoadSeqRef.current
+        );
+      } else if (needsActiveSessionResyncRef.current) {
+        needsActiveSessionResyncRef.current = false;
+      }
+    } catch (err) {
+      if (
+        deviceRefreshSeqRef.current !== reqSeq ||
+        activeDeviceIdRef.current !== devId
+      ) {
+        return;
+      }
+      showToast(err instanceof Error ? err.message : "同步设备信息失败");
+    } finally {
+      if (
+        deviceRefreshSeqRef.current === reqSeq &&
+        activeDeviceIdRef.current === devId
+      ) {
+        setLoadingSessions(false);
+      }
+    }
+  }
+
+  function refreshSessionsOnly(devId: string) {
+    if (!client) return;
+    const slSeq = ++sessionListReqSeqRef.current;
+    void client
+      .call<{ sessions: SessionSummary[] }>(devId, "session.list")
+      .then((r) => {
+        if (
+          activeDeviceIdRef.current === devId &&
+          sessionListReqSeqRef.current === slSeq
+        ) {
+          setSessions(r.sessions);
+          saveCachedDevice(devId, { sessions: r.sessions });
+
+          const curSid = activeSessionRef.current;
+          if (
+            curSid &&
+            !draftTargetRef.current &&
+            !loadingSessionRef.current &&
+            !resyncInFlightByKeyRef.current.has(`${devId}::${curSid}`) &&
+            document.visibilityState === "visible"
+          ) {
+            const freshSummary = r.sessions.find((s) => s.sessionId === curSid);
+            if (freshSummary) {
+              const last = lastSyncedSessionRef.current;
+              const promptAge =
+                lastPromptSentRef.current?.sessionId === curSid
+                  ? Date.now() - lastPromptSentRef.current.at
+                  : Number.POSITIVE_INFINITY;
+              if (freshSummary.running && !runningRef.current) {
+                runningRef.current = true;
+                setRunning(true);
+              } else if (!freshSummary.running && runningRef.current && promptAge > 2500) {
+                runningRef.current = false;
+                setRunning(false);
+                clearEmptyOptimisticPlaceholder(devId, curSid);
+              }
+              const missedTurnDone =
+                runningRef.current && !freshSummary.running && promptAge > 2500;
+              const desktopTurnFinished = Boolean(
+                last &&
+                  last.sessionId === curSid &&
+                  last.running &&
+                  !freshSummary.running
+              );
+              const updatedWhileIdle = Boolean(
+                !freshSummary.running &&
+                  freshSummary.updatedAt &&
+                  last?.sessionId === curSid &&
+                  last.updatedAt &&
+                  freshSummary.updatedAt !== last.updatedAt &&
+                  Date.now() - last.at > 1500
+              );
+              if (missedTurnDone || desktopTurnFinished || updatedWhileIdle) {
+                void revalidateSessionInBackground(
+                  devId,
+                  curSid,
+                  freshSummary,
+                  sessionLoadSeqRef.current
+                );
+              }
+              if (
+                (freshSummary.activeSubagentCount ?? 0) > 0 ||
+                (freshSummary.activeTaskCount ?? 0) > 0 ||
+                freshSummary.running
+              ) {
+                setOverviewDirtyPulse((v) => v + 1);
+              }
+            }
+          }
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  function refreshActiveOverview(devId: string, sid: string) {
+    if (!client || !devId || !sid) return;
+    const seq = ++overviewReqSeqRef.current;
+    void client
+      .call<{ overview: ConversationOverview }>(devId, "brain.overview", {
+        sessionId: sid
+      })
+      .then((res) => {
+        if (
+          overviewReqSeqRef.current === seq &&
+          activeDeviceIdRef.current === devId &&
+          activeSessionRef.current === sid
+        ) {
+          setActiveOverview(res.overview);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  async function handleApplyPwaUpdate(): Promise<void> {
+    const res = await applyUpdate();
+    if (!res.ok) {
+      if (res.reason === "unreachable") {
+        showToast("暂时无法连接更新服务，已保留本地缓存，请稍后重试");
+      } else if (res.reason === "guard") {
+        showToast("正在切换版本，请稍候再试");
+      }
+    }
+  }
+
+  async function handleManualCheckPwaUpdate(): Promise<void> {
+    const res = await checkForUpdate({ force: true });
+    if (res === "up-to-date") {
+      showToast("当前已是最新版本");
+    } else if (res === "failed") {
+      showToast("检查更新失败，请检查网络后重试");
+    }
+  }
+
+  async function handleLoadMoreHistory(): Promise<void> {
+    if (!client || !activeDevice || !activeOnline) return;
+    const devId = activeDevice.deviceId;
+    const sid = activeSessionRef.current;
+    const cur = historyStateRef.current;
+    if (!sid || cur.sessionId !== sid || !cur.hasMore || cur.loading || cur.oldestLineIdx <= 0) {
+      return;
+    }
+    const reqEpoch = contextEpochRef.current;
+    const reqBefore = cur.oldestLineIdx;
+    updateSessionHistoryState(sid, { loading: true });
+    try {
+      const page = await client.call<{
+        items: TranscriptItem[];
+        oldestLineIdx: number;
+        hasMoreHistory: boolean;
+      }>(devId, "session.history", {
+        sessionId: sid,
+        beforeLineIdx: reqBefore,
+        maxTurns: 25
+      });
+      if (
+        activeDeviceIdRef.current !== devId ||
+        contextEpochRef.current !== reqEpoch ||
+        activeSessionRef.current !== sid
+      ) {
+        return;
+      }
+      const committed = commitActiveMessages(devId, sid, (prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        const older = page.items.filter((m) => !seen.has(m.id));
+        return older.length > 0 ? [...older, ...prev] : prev;
+      });
+      updateSessionHistoryState(sid, {
+        hasMore: Boolean(page.hasMoreHistory),
+        oldestLineIdx: page.oldestLineIdx ?? 0,
+        loading: false
+      });
+      if (committed) {
+        const summary = sessionsRef.current.find((s) => s.sessionId === sid);
+        saveCachedSession({
+          deviceId: devId,
+          sessionId: sid,
+          messages: committed.next,
+          config: sessionConfigRef.current,
+          updatedAt: summary?.updatedAt,
+          hasMoreHistory: Boolean(page.hasMoreHistory),
+          oldestLineIdx: page.oldestLineIdx ?? 0
+        });
+      }
+    } catch {
+      if (activeSessionRef.current === sid) {
+        updateSessionHistoryState(sid, { loading: false });
+      }
+    }
+  }
+
+  eventHandlerRef.current = (devId: string, event: string, data: unknown) => {
+    const rec = (data ?? {}) as Record<string, unknown>;
+    if (!activeDeviceIdRef.current || devId !== activeDeviceIdRef.current) return;
+
+    if (event === "permission.request") {
+      const perm = data as PermissionRequestEvent;
+      if (perm.sessionId && perm.sessionId !== activeSessionRef.current) {
+        showToast("其他会话有待审批操作，请切换会话处理");
+        return;
+      }
+      setPermissionRequest(perm);
+      return;
+    }
+
+    if (event === "sessions.changed") {
+      refreshSessionsOnly(devId);
+      setOverviewDirtyPulse((v) => v + 1);
+      return;
+    }
+
+    if (event === "brain.overview.dirty") {
+      const sid = String(rec.sessionId ?? "");
+      if (!sid || sid === activeSessionRef.current) {
+        setOverviewDirtyPulse((v) => v + 1);
+      }
+      return;
+    }
+
+    if (event === "brain.transcript.chunk") {
+      const sid = String(rec.sessionId ?? "");
+      if (!sid || sid !== activeSessionRef.current) return;
+      setOverviewDirtyPulse((v) => v + 1);
+      const chunkRev = typeof rec.rev === "number" ? rec.rev : 0;
+      if (chunkRev > 0) {
+        const revKey = `${devId}::${sid}`;
+        const prevRev = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
+        if (chunkRev > prevRev) {
+          latestChunkRevByKeyRef.current.set(revKey, chunkRev);
+        }
+      }
+      const items = (rec.items ?? []) as TranscriptItem[];
+      const resetFlag = Boolean(rec.reset);
+      if (items.length > 0 || resetFlag) {
+        lastLiveChunkAtRef.current = Date.now();
+        const committed = commitActiveMessages(devId, sid, (prevMsgs) =>
+          upsertBrainTranscriptItems(prevMsgs, items, { reset: resetFlag })
+        );
+        if (!committed) return;
+        const diff = detectNewAssistantContent(committed.prev, committed.next);
+        if (diff) {
+          setLiveReveal((cur) =>
+            cur && cur.messageId === diff.messageId ? cur : diff
+          );
+        }
+        const curSummary = sessionsRef.current.find((it) => it.sessionId === sid);
+        lastSyncedSessionRef.current = {
+          sessionId: sid,
+          updatedAt: curSummary?.updatedAt,
+          running: runningRef.current,
+          at: Date.now()
+        };
+      }
+      return;
+    }
+
+    if (event !== "session.event") return;
+    const sid = String(rec.sessionId ?? "");
+    if (!sid || !activeSessionRef.current || sid !== activeSessionRef.current) {
+      return;
+    }
+
+    const kind = String(rec.kind ?? "");
+    switch (kind) {
+      case "user_message": {
+        const origin = String(rec.originClientId ?? "");
+        if (origin && origin === profile?.clientId) break;
+        const msgText = String(rec.text ?? "");
+        const imgs = (rec.images ?? []) as PromptImage[];
+        commitActiveMessages(devId, sid, (prev) => [
+          ...prev,
+          {
+            id: `sync-user-${Date.now()}`,
+            role: "user",
+            content: msgText,
+            images: imgs.length > 0 ? imgs : undefined,
+            createdAt: typeof rec.createdAt === "string" ? rec.createdAt : undefined
+          }
+        ]);
+        break;
+      }
+      case "run_state": {
+        const isRun = Boolean(rec.running);
+        runningRef.current = isRun;
+        setRunning(isRun);
+        if (isRun) {
+          lastLiveChunkAtRef.current = Date.now();
+        } else {
+          clearEmptyOptimisticPlaceholder(devId, sid);
+        }
+        setOverviewDirtyPulse((v) => v + 1);
+        break;
+      }
+      case "turn_start": {
+        lastLiveChunkAtRef.current = Date.now();
+        runningRef.current = true;
+        setRunning(true);
+        setOverviewDirtyPulse((v) => v + 1);
+        setLiveReveal(null);
+        commitActiveMessages(devId, sid, (prev) => {
+          const last = prev[prev.length - 1];
+          if (
+            last &&
+            last.role === "assistant" &&
+            last.id.startsWith("opt-turn-") &&
+            !last.content &&
+            !last.thinking &&
+            (!last.toolCalls || last.toolCalls.length === 0)
+          ) {
+            return prev;
+          }
+          return [
+            ...prev,
+            {
+              id: `turn-${Date.now()}`,
+              role: "assistant",
+              content: "",
+              thinking: "",
+              toolCalls: []
+            }
+          ];
+        });
+        break;
+      }
+      case "thought_delta": {
+        lastLiveChunkAtRef.current = Date.now();
+        const delta = String(rec.text ?? "");
+        commitActiveMessages(devId, sid, (prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant") {
+            next[next.length - 1] = {
+              ...last,
+              thinking: (last.thinking ?? "") + delta
+            };
+          } else {
+            next.push({
+              id: `turn-${Date.now()}`,
+              role: "assistant",
+              content: "",
+              thinking: delta,
+              toolCalls: []
+            });
+          }
+          return next;
+        });
+        break;
+      }
+      case "text_delta": {
+        lastLiveChunkAtRef.current = Date.now();
+        const delta = String(rec.text ?? "");
+        commitActiveMessages(devId, sid, (prevMsgs) => {
+          const lastPrev = prevMsgs[prevMsgs.length - 1];
+          if (lastPrev && lastPrev.role === "assistant") {
+            const targetId = lastPrev.id;
+            if (!liveRevealRef.current || liveRevealRef.current.messageId !== targetId) {
+              setLiveReveal({ messageId: targetId, fromLen: lastPrev.content.length });
+            }
+            const next = [...prevMsgs];
+            next[next.length - 1] = {
+              ...lastPrev,
+              content: (lastPrev.content ?? "") + delta
+            };
+            return next;
+          }
+          const newId = `msg-${Date.now()}`;
+          setLiveReveal({ messageId: newId, fromLen: 0 });
+          return [
+            ...prevMsgs,
+            {
+              id: newId,
+              role: "assistant",
+              content: delta
+            }
+          ];
+        });
+        break;
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        const tcId = String(rec.toolCallId ?? "tc");
+        const title = String(rec.title ?? rec.toolKind ?? "tool");
+        const status =
+          (rec.status as "pending" | "running" | "completed" | "failed") ||
+          (kind === "tool_call" ? "running" : "completed");
+        commitActiveMessages(devId, sid, (prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (!last || last.role !== "assistant") return prev;
+          const existingTools = [...(last.toolCalls ?? [])];
+          const idx = existingTools.findIndex((t) => t.id === tcId);
+          if (idx >= 0) {
+            existingTools[idx] = {
+              ...existingTools[idx],
+              name: title || existingTools[idx].name,
+              status,
+              input: rec.rawInput ?? existingTools[idx].input,
+              output: rec.rawOutput ?? rec.content ?? existingTools[idx].output
+            };
+          } else {
+            existingTools.push({
+              id: tcId,
+              name: title,
+              status,
+              input: rec.rawInput,
+              output: rec.rawOutput ?? rec.content
+            });
+          }
+          next[next.length - 1] = { ...last, toolCalls: existingTools };
+          return next;
+        });
+        break;
+      }
+      case "commands_update": {
+        const cmds = (rec.commands ?? []) as SlashCommandItem[];
+        setSessionConfig((prev) =>
+          prev ? { ...prev, availableCommands: cmds } : prev
+        );
+        break;
+      }
+      case "config_update": {
+        const cfg = rec.config as SessionConfigState;
+        if (cfg) {
+          sessionConfigRef.current = cfg;
+          setSessionConfig(cfg);
+        }
+        break;
+      }
+      case "permission_auto_approved": {
+        const title = String(rec.title ?? "操作");
+        showToast(`全自动放行: ${title}`);
+        break;
+      }
+      case "turn_done": {
+        runningRef.current = false;
+        setRunning(false);
+        clearEmptyOptimisticPlaceholder(devId, sid);
+        setOverviewDirtyPulse((v) => v + 1);
+        if (sid) {
+          const curSummary = sessionsRef.current.find((it) => it.sessionId === sid);
+          lastSyncedSessionRef.current = {
+            sessionId: sid,
+            updatedAt: curSummary?.updatedAt,
+            running: false,
+            at: Date.now()
+          };
+        }
+        if (sid && sid === activeSessionRef.current && document.visibilityState === "visible") {
+          void client
+            ?.call(devId, "session.meta.update", {
+              sessionId: sid,
+              patch: { lastViewedAt: new Date().toISOString() }
+            })
+            .catch(() => undefined);
+        }
+        refreshSessionsOnly(devId);
+        if (usageOpenRef.current) {
+          void fetchModelUsage(devId, true, false);
+        }
+        break;
+      }
+      case "error": {
+        runningRef.current = false;
+        setRunning(false);
+        clearEmptyOptimisticPlaceholder(devId, sid);
+        setOverviewDirtyPulse((v) => v + 1);
+        const msg = String(rec.message ?? "执行出错");
+        commitActiveMessages(devId, sid, (prev) => [
+          ...prev,
+          { id: `err-${Date.now()}`, role: "system", content: `错误: ${msg}` }
+        ]);
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
+  function resetWorkspaceAndInspector(preserveSeq = false) {
+    if (followUpSyncTimerRef.current) {
+      window.clearTimeout(followUpSyncTimerRef.current);
+      followUpSyncTimerRef.current = null;
+    }
+    if (!preserveSeq) {
+      sessionLoadSeqRef.current++;
+      contextEpochRef.current++;
+    }
+    deviceRefreshSeqRef.current++;
+    gitDiffReqSeq.current++;
+    fileReqSeqMap.current = {};
+    if (!preserveSeq) {
+      seenBrainIdsRef.current.clear();
+    }
+    setLiveReveal(null);
+    setPermissionRequest(null);
+    setInspectorSnap("closed");
+    setInspectorTabs([]);
+    setActiveInspectorTabId(null);
+    setGitDiffState((prev) => ({
+      branch: "",
+      files: [],
+      loading: false,
+      nonce: prev.nonce + 1
+    }));
+  }
+
+  function openChatView() {
+    if (mobileViewRef.current !== "chat") {
+      mobileViewRef.current = "chat";
+      persistLastMobileView("chat");
+      setMobileView("chat");
+      if (typeof window !== "undefined" && window.innerWidth < 1024) {
+        setChatPushAnim(true);
+        window.setTimeout(() => setChatPushAnim(false), 420);
+      }
+    }
+  }
+
+  function goBackToList() {
+    mobileViewRef.current = "list";
+    persistLastMobileView("list");
+    setMobileView("list");
+    setChatPushAnim(false);
+    flushActiveSessionToCache();
+    if (activeDeviceIdRef.current) {
+      refreshSessionsOnly(activeDeviceIdRef.current);
+    }
+  }
+
+  function handleSwitchDevice(id: string) {
+    mobileViewRef.current = "list";
+    persistLastMobileView("list");
+    setMobileView("list");
+    flushActiveSessionToCache();
+    pendingOnlineSyncRef.current = null;
+    const prevDevId = activeDeviceIdRef.current;
+    if (watchedSessionRef.current && client && prevDevId) {
+      void client
+        .call(prevDevId, "brain.unwatch", {
+          sessionId: watchedSessionRef.current
+        })
+        .catch(() => undefined);
+      watchedSessionRef.current = null;
+    }
+    setActiveDevId(id);
+    setActiveDeviceId(id);
+    setLoadingSession(false);
+    setSyncingSession(false);
+    setDraftTarget(null);
+    setParentSessionReturn(null);
+    setSideQuestionTitle(null);
+    draftConfigDirtyRef.current = false;
+    activateSessionContext({
+      deviceId: id,
+      sessionId: null,
+      messages: [],
+      config: buildDraftSessionConfig(id, null, [], []),
+      running: false,
+      resetInspector: true
+    });
+    setDeviceInfo(null);
+    setModelUsage(null);
+    setLoadingUsage(false);
+    setUsageError(null);
+    setUsageOpen(false);
+    setSessions([]);
+    setSkills([]);
+    setScreenShot(null);
+  }
+
+  async function handlePairCode(code: string) {
+    if (!client) return;
+    const paired = await client.pairWithCode(code);
+    setDevices((prev) => {
+      const next = [...prev.filter((d) => d.deviceId !== paired.deviceId), paired];
+      savePairedDevices(next);
+      return next;
+    });
+    handleSwitchDevice(paired.deviceId);
+    showToast(`已绑定「${paired.deviceName}」 · 安全码 ${paired.safetyCode}`);
+  }
+
+  async function startBackgroundWatch(
+    devId: string,
+    sessionId: string,
+    loadSeq?: number
+  ) {
+    if (!client) return;
+    if (watchedSessionRef.current && watchedSessionRef.current !== sessionId) {
+      void client
+        .call(devId, "brain.unwatch", { sessionId: watchedSessionRef.current })
+        .catch(() => undefined);
+    }
+    watchedSessionRef.current = sessionId;
+    try {
+      const res = await client.call<{
+        items: TranscriptItem[];
+        config?: SessionConfigState;
+      }>(devId, "brain.watch", { sessionId, skipInitial: true });
+      if (
+        res.config &&
+        activeDeviceIdRef.current === devId &&
+        activeSessionRef.current === sessionId &&
+        (loadSeq === undefined || sessionLoadSeqRef.current === loadSeq)
+      ) {
+        sessionConfigRef.current = res.config;
+        setSessionConfig(res.config);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async function handleSelectSession(s: SessionSummary) {
+    if (!client || !activeDevice) return;
+    const devId = activeDevice.deviceId;
+    openChatView();
+
+    // If re-tapping the currently open session, keep UI instant and silently hot-reload latest
+    if (
+      activeSessionRef.current === s.sessionId &&
+      !draftTargetRef.current &&
+      messagesRef.current.length > 0 &&
+      !loadingSessionRef.current
+    ) {
+      hotReloadActiveSession(devId, { force: true, alsoRefreshList: false });
+      return;
+    }
+
+    flushActiveSessionToCache();
+    pendingOnlineSyncRef.current = null;
+
+    if (watchedSessionRef.current && watchedSessionRef.current !== s.sessionId) {
+      void client
+        .call(devId, "brain.unwatch", { sessionId: watchedSessionRef.current })
+        .catch(() => undefined);
+      watchedSessionRef.current = null;
+    }
+
+    let cached = getCachedSessionSync(devId, s.sessionId);
+    const hasSyncCache = Boolean(cached && cached.messages.length > 0);
+    setDraftTarget(null);
+    setParentSessionReturn(null);
+    setSideQuestionTitle(null);
+    draftConfigDirtyRef.current = false;
+    setLoadingSession(false);
+    setSyncingSession(false);
+
+    const loadSeq = activateSessionContext({
+      deviceId: devId,
+      sessionId: s.sessionId,
+      messages: hasSyncCache && cached ? cached.messages : [],
+      config: hasSyncCache && cached ? cached.config : null,
+      running: Boolean(s.running),
+      resetInspector: true,
+      hasMoreHistory: cached?.hasMoreHistory,
+      oldestLineIdx: cached?.oldestLineIdx
+    });
+    saveCachedDevice(devId, { lastSessionId: s.sessionId });
+    if (s.unread || s.meta.markedAsUnread) {
+      setSessions((prev) =>
+        prev.map((item) =>
+          item.sessionId === s.sessionId
+            ? {
+                ...item,
+                unread: false,
+                meta: { ...item.meta, markedAsUnread: false }
+              }
+            : item
+        )
+      );
+    }
+
+    // L2 IndexedDB cache lookup (scoped to deviceId::sessionId) if L1 missed
+    if (!cached) {
+      cached = await getCachedSession(devId, s.sessionId);
+      if (
+        sessionLoadSeqRef.current !== loadSeq ||
+        activeDeviceIdRef.current !== devId ||
+        activeSessionRef.current !== s.sessionId
+      ) {
+        return;
+      }
+      if (cached && cached.messages.length > 0) {
+        commitActiveMessages(devId, s.sessionId, () => cached!.messages);
+        sessionConfigRef.current = cached.config;
+        setSessionConfig(cached.config);
+        updateSessionHistoryState(s.sessionId, {
+          hasMore: Boolean(cached.hasMoreHistory),
+          oldestLineIdx: cached.oldestLineIdx ?? 0,
+          loading: false
+        });
+      }
+    }
+
+    const hasCachedMessages = Boolean(cached && cached.messages.length > 0);
+    if (hasCachedMessages && cached) {
+      setLoadingSession(false);
+
+      if (!activeOnline) {
+        pendingOnlineSyncRef.current = {
+          deviceId: devId,
+          sessionId: s.sessionId,
+          cachedUpdatedAt: cached.updatedAt
+        };
+        setSyncingSession(false);
+        return;
+      }
+
+      const isCacheFresh =
+        !s.running &&
+        !s.unread &&
+        !s.meta.markedAsUnread &&
+        !hasUnparsedImagePath(cached.messages) &&
+        typeof cached.hasMoreHistory === "boolean" &&
+        Boolean(cached.updatedAt) &&
+        Boolean(s.updatedAt) &&
+        cached.updatedAt === s.updatedAt &&
+        cached.config !== null;
+
+      if (isCacheFresh) {
+        setSyncingSession(false);
+        lastSyncedSessionRef.current = {
+          sessionId: s.sessionId,
+          updatedAt: s.updatedAt,
+          running: Boolean(s.running),
+          at: Date.now()
+        };
+        void startBackgroundWatch(devId, s.sessionId, loadSeq);
+        return;
+      }
+
+      // Stale / running / unread -> keep cached transcript rendered immediately, sync silently in background
+      await revalidateSessionInBackground(devId, s.sessionId, s, loadSeq);
+      return;
+    }
+
+    // Cold cache miss -> show skeleton & fetch full transcript
+    if (!activeOnline) {
+      setLoadingSession(false);
+      setSyncingSession(false);
+      showToast("设备连接中，暂未缓存该会话");
+      return;
+    }
+
+    setLoadingSession(true);
+    setSyncingSession(false);
+
+    const isStillSelected = () =>
+      sessionLoadSeqRef.current === loadSeq &&
+      activeDeviceIdRef.current === devId &&
+      activeSessionRef.current === s.sessionId;
+    const revKey = `${devId}::${s.sessionId}`;
+    const revBeforeCold = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
+
+    try {
+      if (s.source === "brain") {
+        watchedSessionRef.current = s.sessionId;
+        const res = await client.call<{
+          items: TranscriptItem[];
+          config?: SessionConfigState;
+          running?: boolean;
+          watchToken?: string;
+          snapshotRev?: number;
+          hasMoreHistory?: boolean;
+          oldestLineIdx?: number;
+        }>(
+          devId,
+          "brain.watch",
+          { sessionId: s.sessionId }
+        );
+        if (!isStillSelected()) {
+          if (res.watchToken) {
+            void client
+              .call(devId, "brain.unwatch", {
+                sessionId: s.sessionId,
+                watchToken: res.watchToken
+              })
+              .catch(() => undefined);
+          }
+          return;
+        }
+        if (res.config) {
+          sessionConfigRef.current = res.config;
+          setSessionConfig(res.config);
+        }
+        const isRun = typeof res.running === "boolean" ? res.running : Boolean(s.running);
+        runningRef.current = isRun;
+        setRunning(isRun);
+        updateSessionHistoryState(s.sessionId, {
+          hasMore: Boolean(res.hasMoreHistory),
+          oldestLineIdx: res.oldestLineIdx ?? 0,
+          loading: false
+        });
+        const latestRev = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
+        const preserveNewer =
+          latestRev > revBeforeCold &&
+          typeof res.snapshotRev === "number" &&
+          res.snapshotRev < latestRev;
+        commitActiveMessages(devId, s.sessionId, (prevMsgs) =>
+          preserveNewer ? upsertBrainTranscriptItems(res.items, prevMsgs) : res.items
+        );
+        saveCachedSession({
+          deviceId: devId,
+          sessionId: s.sessionId,
+          messages: messagesRef.current,
+          config: res.config ?? null,
+          updatedAt: s.updatedAt,
+          hasMoreHistory: Boolean(res.hasMoreHistory),
+          oldestLineIdx: res.oldestLineIdx ?? 0
+        });
+        lastSyncedSessionRef.current = {
+          sessionId: s.sessionId,
+          updatedAt: s.updatedAt,
+          running: isRun,
+          at: Date.now()
+        };
+      } else {
+        const res = await client.call<{
+          config: SessionConfigState;
+          transcript: TranscriptItem[];
+          running?: boolean;
+          watching?: boolean;
+          watchToken?: string;
+          snapshotRev?: number;
+          hasMoreHistory?: boolean;
+          oldestLineIdx?: number;
+        }>(devId, "session.load", {
+          sessionId: s.sessionId,
+          cwd: s.cwd
+        });
+        if (!isStillSelected()) {
+          if (res.watching && res.watchToken) {
+            void client
+              .call(devId, "brain.unwatch", {
+                sessionId: s.sessionId,
+                watchToken: res.watchToken
+              })
+              .catch(() => undefined);
+          }
+          return;
+        }
+        sessionConfigRef.current = res.config;
+        setSessionConfig(res.config);
+        const isRun = typeof res.running === "boolean" ? res.running : Boolean(s.running);
+        runningRef.current = isRun;
+        setRunning(isRun);
+        updateSessionHistoryState(s.sessionId, {
+          hasMore: Boolean(res.hasMoreHistory),
+          oldestLineIdx: res.oldestLineIdx ?? 0,
+          loading: false
+        });
+        const latestRev = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
+        const preserveNewer =
+          latestRev > revBeforeCold &&
+          typeof res.snapshotRev === "number" &&
+          res.snapshotRev < latestRev;
+        commitActiveMessages(devId, s.sessionId, (prevMsgs) =>
+          preserveNewer
+            ? upsertBrainTranscriptItems(res.transcript, prevMsgs)
+            : res.transcript
+        );
+        saveCachedSession({
+          deviceId: devId,
+          sessionId: s.sessionId,
+          messages: messagesRef.current,
+          config: res.config,
+          updatedAt: s.updatedAt,
+          hasMoreHistory: Boolean(res.hasMoreHistory),
+          oldestLineIdx: res.oldestLineIdx ?? 0
+        });
+        lastSyncedSessionRef.current = {
+          sessionId: s.sessionId,
+          updatedAt: s.updatedAt,
+          running: isRun,
+          at: Date.now()
+        };
+        if (res.watching) {
+          watchedSessionRef.current = s.sessionId;
+        } else {
+          void startBackgroundWatch(devId, s.sessionId, loadSeq);
+        }
+      }
+    } catch (err) {
+      if (!isStillSelected()) return;
+      try {
+        watchedSessionRef.current = s.sessionId;
+        const res = await client.call<{
+          items: TranscriptItem[];
+          config?: SessionConfigState;
+          hasMoreHistory?: boolean;
+          oldestLineIdx?: number;
+        }>(
+          devId,
+          "brain.watch",
+          { sessionId: s.sessionId }
+        );
+        if (!isStillSelected()) return;
+        if (res.config) {
+          sessionConfigRef.current = res.config;
+          setSessionConfig(res.config);
+        }
+        updateSessionHistoryState(s.sessionId, {
+          hasMore: Boolean(res.hasMoreHistory),
+          oldestLineIdx: res.oldestLineIdx ?? 0,
+          loading: false
+        });
+        commitActiveMessages(devId, s.sessionId, () => res.items);
+        saveCachedSession({
+          deviceId: devId,
+          sessionId: s.sessionId,
+          messages: res.items,
+          config: res.config ?? null,
+          updatedAt: s.updatedAt,
+          hasMoreHistory: Boolean(res.hasMoreHistory),
+          oldestLineIdx: res.oldestLineIdx ?? 0
+        });
+      } catch {
+        // ignore fallback error
+      }
+      showToast(err instanceof Error ? err.message : "加载会话失败");
+    } finally {
+      if (sessionLoadSeqRef.current === loadSeq) {
+        setLoadingSession(false);
+      }
+    }
+  }
+
+  function handleStartNewDraft(
+    cwd: string,
+    projectId?: string,
+    projectName?: string
+  ) {
+    openChatView();
+    flushActiveSessionToCache();
+    pendingOnlineSyncRef.current = null;
+    const devId = activeDeviceIdRef.current;
+    if (watchedSessionRef.current && client && devId) {
+      void client
+        .call(devId, "brain.unwatch", {
+          sessionId: watchedSessionRef.current
+        })
+        .catch(() => undefined);
+      watchedSessionRef.current = null;
+    }
+    const carriedCfg = buildDraftSessionConfig(
+      devId,
+      sessionConfigRef.current,
+      sessionConfigRef.current?.availableModels?.length
+        ? sessionConfigRef.current.availableModels
+        : deviceInfoRef.current?.availableModels ?? [],
+      sessionConfigRef.current?.availableCommands?.length
+        ? sessionConfigRef.current.availableCommands
+        : skillsRef.current
+    );
+    setLoadingSession(false);
+    setSyncingSession(false);
+    setDraftTarget({ cwd, projectId, projectName });
+    setParentSessionReturn(null);
+    setSideQuestionTitle(null);
+    draftConfigDirtyRef.current = false;
+    activateSessionContext({
+      deviceId: devId,
+      sessionId: null,
+      messages: [],
+      config: carriedCfg,
+      running: false,
+      resetInspector: true
+    });
+  }
+
+  async function handleCreateSession(
+    cwd: string,
+    projectId?: string,
+    initialCfg?: Pick<SessionConfigState, "model" | "thoughtLevel" | "execPolicy">
+  ): Promise<string | null> {
+    if (!client || !activeDevice) return null;
+    const devId = activeDevice.deviceId;
+    const createSeq = sessionLoadSeqRef.current;
+    const createEpoch = contextEpochRef.current;
+    const res = await client.call<{ config: SessionConfigState; cwd: string }>(
+      devId,
+      "session.create",
+      {
+        cwd,
+        execPolicy: initialCfg?.execPolicy ?? "auto",
+        ...(projectId ? { projectId } : {}),
+        ...(initialCfg?.model ? { model: initialCfg.model } : {}),
+        ...(initialCfg?.thoughtLevel ? { thoughtLevel: initialCfg.thoughtLevel } : {})
+      }
+    );
+    if (
+      sessionLoadSeqRef.current !== createSeq ||
+      contextEpochRef.current !== createEpoch ||
+      activeDeviceIdRef.current !== devId
+    ) {
+      return null;
+    }
+    const newSeq = activateSessionContext({
+      deviceId: devId,
+      sessionId: res.config.sessionId,
+      messages: [],
+      config: res.config,
+      running: false,
+      resetInspector: false
+    });
+    saveCachedDevice(devId, { lastSessionId: res.config.sessionId });
+    void startBackgroundWatch(devId, res.config.sessionId, newSeq);
+    return res.config.sessionId;
+  }
+
+  async function handleSendPrompt(text: string, images: PromptImage[]) {
+    if (!client || !activeDevice) return;
+    if (!text.trim() && images.length === 0) return;
+
+    const devId = activeDevice.deviceId;
+    let reqEpoch = contextEpochRef.current;
+    const sendTargetCwd =
+      activeSession?.cwd ?? draftTarget?.cwd ?? deviceInfoRef.current?.defaultCwd ?? ".";
+    let sid = activeSessionRef.current;
+    let newlyCreated = false;
+    if (!sid) {
+      const desiredCfg =
+        sessionConfigRef.current ??
+        buildDraftSessionConfig(
+          devId,
+          null,
+          deviceInfoRef.current?.availableModels ?? [],
+          skillsRef.current
+        );
+      sid = await handleCreateSession(
+        draftTarget?.cwd || deviceInfoRef.current?.defaultCwd || ".",
+        draftTarget?.projectId ?? activeSession?.projectId,
+        desiredCfg
+      );
+      if (!sid) return;
+      if (activeDeviceIdRef.current !== devId || activeSessionRef.current !== sid) {
+        return;
+      }
+      reqEpoch = contextEpochRef.current;
+      newlyCreated = true;
+      setDraftTarget(null);
+      draftConfigDirtyRef.current = false;
+      const latestCfg = sessionConfigRef.current;
+      if (
+        desiredCfg &&
+        (!latestCfg ||
+          latestCfg.model !== desiredCfg.model ||
+          latestCfg.thoughtLevel !== desiredCfg.thoughtLevel ||
+          latestCfg.execPolicy !== desiredCfg.execPolicy)
+      ) {
+        try {
+          const updated = await client.call<{ config: SessionConfigState }>(
+            devId,
+            "session.setConfig",
+            {
+              sessionId: sid,
+              model: desiredCfg.model,
+              thoughtLevel: desiredCfg.thoughtLevel,
+              execPolicy: desiredCfg.execPolicy
+            }
+          );
+          if (
+            activeDeviceIdRef.current !== devId ||
+            contextEpochRef.current !== reqEpoch ||
+            activeSessionRef.current !== sid
+          ) {
+            return;
+          }
+          sessionConfigRef.current = updated.config;
+          setSessionConfig(updated.config);
+        } catch {
+          if (
+            activeDeviceIdRef.current !== devId ||
+            contextEpochRef.current !== reqEpoch ||
+            activeSessionRef.current !== sid
+          ) {
+            return;
+          }
+          // Non-fatal; prompt proceeds with default session config
+        }
+      }
+    }
+    if (!sid) return;
+
+    // If watching a desktop-only brain session:
+    // - when Sidecar is connected for "antigravity", ensure brain.watch without spawning ACP
+    // - otherwise resume it in ACP seamlessly while keeping background watch
+    const currentSummary = sessionsRef.current.find((s) => s.sessionId === sid);
+    if (currentSummary?.source === "brain") {
+      if (
+        deviceInfoRef.current?.desktopBridgeConnected &&
+        (currentSummary.appDataDir ?? "antigravity") === "antigravity"
+      ) {
+        if (watchedSessionRef.current !== sid) {
+          void startBackgroundWatch(devId, sid, sessionLoadSeqRef.current);
+        }
+      } else {
+        const loaded = await client.call<{
+          config: SessionConfigState;
+          watching?: boolean;
+        }>(
+          devId,
+          "session.load",
+          { sessionId: sid, cwd: currentSummary.cwd }
+        );
+        if (
+          activeDeviceIdRef.current !== devId ||
+          contextEpochRef.current !== reqEpoch ||
+          activeSessionRef.current !== sid
+        ) {
+          return;
+        }
+        sessionConfigRef.current = loaded.config;
+        setSessionConfig(loaded.config);
+        setSessions((prev) =>
+          prev.map((s) => (s.sessionId === sid ? { ...s, source: "both" } : s))
+        );
+        if (loaded.watching) {
+          watchedSessionRef.current = sid;
+        } else {
+          void startBackgroundWatch(devId, sid, sessionLoadSeqRef.current);
+        }
+      }
+    }
+
+    if (
+      activeDeviceIdRef.current !== devId ||
+      contextEpochRef.current !== reqEpoch ||
+      activeSessionRef.current !== sid
+    ) {
+      return;
+    }
+
+    const userMsgId = `user-${Date.now()}`;
+    const optTurnId = `opt-turn-${Date.now()}`;
+    lastPromptSentRef.current = { sessionId: sid, at: Date.now() };
+    commitActiveMessages(devId, sid, (prev) => [
+      ...prev,
+      {
+        id: userMsgId,
+        role: "user",
+        content: text,
+        images: images.length > 0 ? images : undefined,
+        createdAt: new Date().toISOString()
+      },
+      {
+        id: optTurnId,
+        role: "assistant",
+        content: "",
+        thinking: "",
+        toolCalls: []
+      }
+    ]);
+    runningRef.current = true;
+    setRunning(true);
+
+    let promptRes: {
+      started: boolean;
+      sessionId?: string;
+      relayedFromSessionId?: string;
+      config?: SessionConfigState;
+    };
+    try {
+      promptRes = await client.call<{
+        started: boolean;
+        sessionId?: string;
+        relayedFromSessionId?: string;
+        config?: SessionConfigState;
+      }>(devId, "session.prompt", {
+        sessionId: sid,
+        text,
+        images,
+        cwd: sendTargetCwd
+      });
+    } catch (err) {
+      if (
+        activeDeviceIdRef.current === devId &&
+        contextEpochRef.current === reqEpoch &&
+        activeSessionRef.current === sid
+      ) {
+        commitActiveMessages(devId, sid, (prev) =>
+          prev.filter(
+            (m) =>
+              m.id !== optTurnId ||
+              Boolean(m.content || m.thinking || (m.toolCalls && m.toolCalls.length > 0))
+          )
+        );
+        runningRef.current = false;
+        setRunning(false);
+      }
+      throw err;
+    }
+
+    if (
+      activeDeviceIdRef.current !== devId ||
+      contextEpochRef.current !== reqEpoch ||
+      activeSessionRef.current !== sid
+    ) {
+      return;
+    }
+
+    if (promptRes?.sessionId && promptRes.sessionId !== sid) {
+      const nextSid = promptRes.sessionId;
+      if (watchedSessionRef.current === sid) {
+        void client.call(devId, "brain.unwatch", { sessionId: sid }).catch(() => undefined);
+      }
+      watchedSessionRef.current = nextSid;
+
+      const contPrefix = `cont-${sid.slice(0, 8)}-`;
+      const relayedMsgs = messagesRef.current.map((m) =>
+        m.id === userMsgId || m.id === optTurnId || m.id.startsWith("cont-")
+          ? m
+          : { ...m, id: `${contPrefix}${m.id}` }
+      );
+      activeSessionRef.current = nextSid;
+      setActiveSessionId(nextSid);
+      commitActiveMessages(devId, nextSid, () => relayedMsgs);
+      lastPromptSentRef.current = { sessionId: nextSid, at: Date.now() };
+      runningRef.current = true;
+      setRunning(true);
+      if (promptRes.config) {
+        sessionConfigRef.current = promptRes.config;
+        setSessionConfig(promptRes.config);
+      }
+
+      const prevSummary = sessionsRef.current.find((s) => s.sessionId === sid);
+      const nextSummary: SessionSummary = prevSummary
+        ? {
+            ...prevSummary,
+            sessionId: nextSid,
+            running: true,
+            unread: false,
+            updatedAt: new Date().toISOString()
+          }
+        : {
+            sessionId: nextSid,
+            cwd: sendTargetCwd,
+            title: currentSummary?.title || text.trim().slice(0, 40) || "对话",
+            updatedAt: new Date().toISOString(),
+            source: "brain",
+            running: true,
+            unread: false,
+            appDataDir: "antigravity",
+            projectId: currentSummary?.projectId,
+            projectName: currentSummary?.projectName,
+            projectPath: currentSummary?.projectPath ?? sendTargetCwd,
+            meta: { ...(currentSummary?.meta ?? { sessionId: nextSid }), sessionId: nextSid }
+          };
+
+      const nextSessionsList = [
+        nextSummary,
+        ...sessionsRef.current.filter((s) => s.sessionId !== sid && s.sessionId !== nextSid)
+      ];
+      setSessions(nextSessionsList);
+      saveCachedDevice(devId, {
+        lastSessionId: nextSid,
+        sessions: nextSessionsList
+      });
+      saveCachedSession({
+        deviceId: devId,
+        sessionId: nextSid,
+        messages: relayedMsgs,
+        config: promptRes.config ?? sessionConfigRef.current,
+        updatedAt: nextSummary.updatedAt
+      });
+      void deleteCachedSession(devId, sid);
+
+      void startBackgroundWatch(devId, nextSid, sessionLoadSeqRef.current);
+      refreshSessionsOnly(devId);
+      showToast("已衔接作答，正在手机端继续推进");
+      return;
+    }
+
+    if (newlyCreated) {
+      refreshSessionsOnly(devId);
+    }
+  }
+
+  async function handleCancelTurn() {
+    if (!client || !activeDevice || !activeSessionId) return;
+    const devId = activeDevice.deviceId;
+    const sid = activeSessionId;
+    const reqEpoch = contextEpochRef.current;
+    const qKey = `${devId}::${sid}`;
+    const qItems = queuedPromptsRef.current[qKey] ?? [];
+    if (qItems.length > 0) {
+      dirtyQueueKeysRef.current.add(qKey);
+      const nextPaused = { ...queuePausedRef.current, [qKey]: true };
+      queuePausedRef.current = nextPaused;
+      setQueuePausedByKey(nextPaused);
+      persistSessionQueue(qKey, qItems, true);
+    }
+    try {
+      const res = await client.call<{ cancelled?: boolean; reason?: string }>(
+        devId,
+        "session.cancel",
+        {
+          sessionId: sid
+        }
+      );
+      if (
+        activeDeviceIdRef.current !== devId ||
+        contextEpochRef.current !== reqEpoch ||
+        activeSessionRef.current !== sid
+      ) {
+        return;
+      }
+      if (res.cancelled === false) {
+        showToast(res.reason || "桌面客户端运行中，请在 Antigravity 桌面端点击停止");
+        return;
+      }
+      runningRef.current = false;
+      setRunning(false);
+      showToast("已发送中断指令");
+    } catch (err) {
+      if (
+        activeDeviceIdRef.current === devId &&
+        contextEpochRef.current === reqEpoch &&
+        activeSessionRef.current === sid
+      ) {
+        showToast(err instanceof Error ? err.message : "中断指令发送失败");
+      }
+    }
+  }
+
+  async function handleUpdateConfig(patch: {
+    model?: string;
+    thoughtLevel?: ThoughtLevel;
+    execPolicy?: ExecPolicy;
+  }): Promise<boolean> {
+    if (!client || !activeDevice) return false;
+    const devId = activeDevice.deviceId;
+    const sid = activeSessionRef.current;
+    const reqEpoch = contextEpochRef.current;
+    if (!sid) {
+      const nextCfg = buildDraftSessionConfig(
+        devId,
+        {
+          model: patch.model ?? sessionConfigRef.current?.model ?? "gemini-4-neon",
+          thoughtLevel: patch.thoughtLevel ?? sessionConfigRef.current?.thoughtLevel ?? "high",
+          execPolicy: patch.execPolicy ?? sessionConfigRef.current?.execPolicy ?? "auto",
+          availableThoughtLevels: sessionConfigRef.current?.availableThoughtLevels,
+          availableCommands: sessionConfigRef.current?.availableCommands
+        },
+        sessionConfigRef.current?.availableModels?.length
+          ? sessionConfigRef.current.availableModels
+          : deviceInfoRef.current?.availableModels ?? [],
+        skillsRef.current
+      );
+      draftConfigDirtyRef.current = true;
+      sessionConfigRef.current = nextCfg;
+      setSessionConfig(nextCfg);
+      saveDefaultModelPrefs(devId, {
+        model: nextCfg.model,
+        thoughtLevel: nextCfg.thoughtLevel,
+        execPolicy: nextCfg.execPolicy
+      });
+      showToast("已设为默认配置，新对话立即生效");
+      return true;
+    }
+    try {
+      const res = await client.call<{ config: SessionConfigState }>(
+        devId,
+        "session.setConfig",
+        { sessionId: sid, ...patch }
+      );
+      if (
+        activeDeviceIdRef.current !== devId ||
+        contextEpochRef.current !== reqEpoch ||
+        activeSessionRef.current !== sid
+      ) {
+        return false;
+      }
+      sessionConfigRef.current = res.config;
+      setSessionConfig(res.config);
+      saveDefaultModelPrefs(devId, {
+        model: res.config.model,
+        thoughtLevel: res.config.thoughtLevel,
+        execPolicy: res.config.execPolicy
+      });
+      showToast("会话配置已更新");
+      return true;
+    } catch (err) {
+      if (
+        activeDeviceIdRef.current === devId &&
+        contextEpochRef.current === reqEpoch &&
+        activeSessionRef.current === sid
+      ) {
+        showToast(err instanceof Error ? err.message : "更新会话配置失败");
+      }
+      return false;
+    }
+  }
+
+  async function handleRespondPermission(
+    requestId: string,
+    optionId: string | null
+  ) {
+    if (!client || !activeDevice) return;
+    try {
+      const res = await client.call<{ ok?: boolean }>(
+        activeDevice.deviceId,
+        "permission.respond",
+        {
+          requestId,
+          optionId
+        }
+      );
+      if (res?.ok === false) {
+        setPermissionRequest((cur) => (cur?.requestId === requestId ? null : cur));
+        showToast("该审批请求已过期或已处理");
+        return;
+      }
+      setPermissionRequest((cur) => (cur?.requestId === requestId ? null : cur));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "发送审批失败，请重试");
+    }
+  }
+
+  async function handleResumeBrainSession() {
+    if (!client || !activeDevice || !activeSession) return;
+    const devId = activeDevice.deviceId;
+    const reqEpoch = contextEpochRef.current;
+    const sid = activeSession.sessionId;
+    try {
+      await client.call(devId, "brain.unwatch", { sessionId: sid });
+      const res = await client.call<{ config: SessionConfigState; watching?: boolean }>(
+        devId,
+        "session.load",
+        { sessionId: sid, cwd: activeSession.cwd }
+      );
+      if (
+        activeDeviceIdRef.current !== devId ||
+        contextEpochRef.current !== reqEpoch ||
+        activeSessionRef.current !== sid
+      ) {
+        return;
+      }
+      sessionConfigRef.current = res.config;
+      setSessionConfig(res.config);
+      if (res.watching) {
+        watchedSessionRef.current = sid;
+      } else {
+        void startBackgroundWatch(devId, sid, sessionLoadSeqRef.current);
+      }
+      setSessions((prev) =>
+        prev.map((s) => (s.sessionId === sid ? { ...s, source: "both" } : s))
+      );
+      showToast("已接力到手机端，现在可以直接发指令");
+    } catch (err) {
+      if (
+        activeDeviceIdRef.current === devId &&
+        contextEpochRef.current === reqEpoch &&
+        activeSessionRef.current === sid
+      ) {
+        showToast(err instanceof Error ? err.message : "接力会话失败，请重试");
+      }
+    }
+  }
+
+  async function handleUpdateMeta(sessionId: string, patch: Partial<SessionMeta>) {
+    if (!client || !activeDevice) return;
+    const devId = activeDevice.deviceId;
+    const reqEpoch = contextEpochRef.current;
+
+    // Optimistic UI update for instant feedback
+    const prevSnapshot = sessionsRef.current;
+    setSessions((prev) =>
+      prev.map((s) => {
+        if (s.sessionId !== sessionId) return s;
+        const nextMeta: SessionMeta = { ...s.meta, ...patch };
+        if (typeof patch.customTitle === "string") {
+          nextMeta.customTitle = patch.customTitle.trim() || undefined;
+        }
+        const nextTitle =
+          typeof patch.customTitle === "string" && patch.customTitle.trim()
+            ? patch.customTitle.trim()
+            : s.title;
+        const nextUnread =
+          patch.markedAsUnread === true
+            ? true
+            : patch.markedAsUnread === false
+              ? false
+              : s.unread;
+        return {
+          ...s,
+          title: nextTitle,
+          unread: nextUnread,
+          meta: nextMeta
+        };
+      })
+    );
+
+    try {
+      const res = await client.call<{ meta: SessionMeta }>(
+        devId,
+        "session.meta.update",
+        { sessionId, patch }
+      );
+      if (
+        activeDeviceIdRef.current !== devId ||
+        contextEpochRef.current !== reqEpoch
+      ) {
+        return;
+      }
+      setSessions((prev) => {
+        const next = prev.map((s) => {
+          if (s.sessionId !== sessionId) return s;
+          const nextTitle =
+            typeof patch.customTitle === "string" && patch.customTitle.trim()
+              ? patch.customTitle.trim()
+              : s.title;
+          const nextUnread =
+            patch.markedAsUnread === true
+              ? true
+              : patch.markedAsUnread === false
+                ? false
+                : s.unread;
+          return {
+            ...s,
+            title: nextTitle,
+            unread: nextUnread,
+            meta: res.meta
+          };
+        });
+        saveCachedDevice(devId, { sessions: next });
+        return next;
+      });
+
+      if (patch.markedAsUnread === true) showToast("已标记为未读");
+      else if (patch.markedAsUnread === false) showToast("已标记为已读");
+      else if (typeof patch.customTitle === "string") {
+        showToast(patch.customTitle.trim() ? "已重命名对话" : "已恢复默认标题");
+        refreshSessionsOnly(devId);
+      } else if (patch.archived === true) showToast("已归档对话");
+      else if (patch.archived === false) showToast("已恢复对话");
+      else if (patch.pinned === true) showToast("已置顶对话");
+      else if (patch.pinned === false) showToast("已取消置顶");
+      else if (patch.starred === true) showToast("已收藏对话");
+      else if (patch.starred === false) showToast("已取消收藏");
+    } catch (err) {
+      if (
+        activeDeviceIdRef.current === devId &&
+        contextEpochRef.current === reqEpoch
+      ) {
+        setSessions(prevSnapshot);
+      }
+      showToast(err instanceof Error ? err.message : "更新会话状态失败");
+    }
+  }
+
+  async function handleDeleteSession(sessionId: string) {
+    if (!client || !activeDevice) return;
+    const devId = activeDevice.deviceId;
+    const reqEpoch = contextEpochRef.current;
+    try {
+      await client.call<{ deleted: boolean; via?: string }>(
+        devId,
+        "session.delete",
+        { sessionId }
+      );
+      if (
+        activeDeviceIdRef.current !== devId ||
+        contextEpochRef.current !== reqEpoch
+      ) {
+        return;
+      }
+      if (watchedSessionRef.current === sessionId) {
+        watchedSessionRef.current = null;
+      }
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.sessionId !== sessionId);
+        saveCachedDevice(devId, {
+          sessions: next,
+          ...(activeSessionRef.current === sessionId ? { lastSessionId: null } : {})
+        });
+        return next;
+      });
+      void deleteCachedSession(devId, sessionId);
+      const qKey = `${devId}::${sessionId}`;
+      dirtyQueueKeysRef.current.add(qKey);
+      persistSessionQueue(qKey, [], false);
+      if (qKey in queuedPromptsRef.current) {
+        const nextQueues = { ...queuedPromptsRef.current };
+        delete nextQueues[qKey];
+        queuedPromptsRef.current = nextQueues;
+        setQueuedPromptsByKey(nextQueues);
+      }
+      if (qKey in queuePausedRef.current) {
+        const nextPaused = { ...queuePausedRef.current };
+        delete nextPaused[qKey];
+        queuePausedRef.current = nextPaused;
+        setQueuePausedByKey(nextPaused);
+      }
+      if (activeSessionRef.current === sessionId) {
+        mobileViewRef.current = "list";
+        persistLastMobileView("list");
+        setMobileView("list");
+        pendingOnlineSyncRef.current = null;
+        setLoadingSession(false);
+        setSyncingSession(false);
+        setParentSessionReturn(null);
+        setSideQuestionTitle(null);
+        activateSessionContext({
+          deviceId: devId,
+          sessionId: null,
+          messages: [],
+          config: buildDraftSessionConfig(
+            devId,
+            sessionConfigRef.current,
+            deviceInfoRef.current?.availableModels ?? [],
+            skillsRef.current
+          ),
+          running: false,
+          resetInspector: true
+        });
+      }
+      showToast("已永久删除对话");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "删除对话失败");
+    }
+  }
+
+  async function handleQuickScreenshot() {
+    if (!client || !activeDevice) return;
+    const devId = activeDevice.deviceId;
+    const reqEpoch = contextEpochRef.current;
+    handleOpenScreenTab();
+    setLoadingScreenShot(true);
+    try {
+      const shot = await client.call<{
+        mimeType: string;
+        dataBase64: string;
+        capturedAt: string;
+      }>(devId, "screen.capture", {}, 20_000);
+      if (
+        activeDeviceIdRef.current !== devId ||
+        contextEpochRef.current !== reqEpoch
+      ) {
+        return;
+      }
+      setScreenShot(shot);
+      showToast("已截取最新桌面画面");
+    } catch (err) {
+      if (
+        activeDeviceIdRef.current === devId &&
+        contextEpochRef.current === reqEpoch
+      ) {
+        showToast(err instanceof Error ? err.message : "截屏失败");
+      }
+    } finally {
+      if (
+        activeDeviceIdRef.current === devId &&
+        contextEpochRef.current === reqEpoch
+      ) {
+        setLoadingScreenShot(false);
+      }
+    }
+  }
+
+  function activeQueueKey(): string | null {
+    if (!activeDevice) return null;
+    return `${activeDevice.deviceId}::${activeSessionId ?? "__draft__"}`;
+  }
+
+  function handleEnqueuePrompt(text: string, images: PromptImage[]) {
+    const key = activeQueueKey();
+    if (!key) return;
+    if (!text.trim() && images.length === 0) return;
+    const item: QueuedPromptItem = {
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      text,
+      images,
+      createdAt: new Date().toISOString()
+    };
+    dirtyQueueKeysRef.current.add(key);
+    const nextItems = [...(queuedPromptsRef.current[key] ?? []), item];
+    const nextQueues = { ...queuedPromptsRef.current, [key]: nextItems };
+    queuedPromptsRef.current = nextQueues;
+    setQueuedPromptsByKey(nextQueues);
+    persistSessionQueue(key, nextItems, Boolean(queuePausedRef.current[key]));
+    if (activeSessionRef.current && activeDevice) {
+      saveCachedDevice(activeDevice.deviceId, { lastSessionId: activeSessionRef.current });
+      flushActiveSessionToCache();
+    }
+    showToast("已加入等待队列，可随时点击「推入」提前发送");
+  }
+
+  function handleRemoveQueuedPrompt(id: string) {
+    const key = activeQueueKey();
+    if (!key) return;
+    dirtyQueueKeysRef.current.add(key);
+    const nextItems = (queuedPromptsRef.current[key] ?? []).filter((item) => item.id !== id);
+    const nextQueues = { ...queuedPromptsRef.current };
+    if (nextItems.length === 0) delete nextQueues[key];
+    else nextQueues[key] = nextItems;
+    queuedPromptsRef.current = nextQueues;
+    setQueuedPromptsByKey(nextQueues);
+
+    let nextPausedFlag = Boolean(queuePausedRef.current[key]);
+    if (nextItems.length === 0 && nextPausedFlag) {
+      nextPausedFlag = false;
+      const nextPaused = { ...queuePausedRef.current };
+      delete nextPaused[key];
+      queuePausedRef.current = nextPaused;
+      setQueuePausedByKey(nextPaused);
+    }
+    persistSessionQueue(key, nextItems, nextPausedFlag);
+  }
+
+  function handleClearQueuedPrompts() {
+    const key = activeQueueKey();
+    if (!key) return;
+    dirtyQueueKeysRef.current.add(key);
+    const nextQueues = { ...queuedPromptsRef.current };
+    delete nextQueues[key];
+    queuedPromptsRef.current = nextQueues;
+    setQueuedPromptsByKey(nextQueues);
+
+    if (queuePausedRef.current[key]) {
+      const nextPaused = { ...queuePausedRef.current };
+      delete nextPaused[key];
+      queuePausedRef.current = nextPaused;
+      setQueuePausedByKey(nextPaused);
+    }
+    persistSessionQueue(key, [], false);
+  }
+
+  async function handlePushQueuedPrompt(id: string) {
+    const key = activeQueueKey();
+    if (!key || pushingQueueId) return;
+    const list = queuedPromptsRef.current[key] ?? [];
+    const target = list.find((item) => item.id === id);
+    if (!target) return;
+
+    setPushingQueueId(id);
+    dirtyQueueKeysRef.current.add(key);
+    const remaining = list.filter((item) => item.id !== id);
+    const nextQueues = { ...queuedPromptsRef.current };
+    if (remaining.length === 0) delete nextQueues[key];
+    else nextQueues[key] = remaining;
+    queuedPromptsRef.current = nextQueues;
+    setQueuedPromptsByKey(nextQueues);
+
+    if (queuePausedRef.current[key]) {
+      const nextPaused = { ...queuePausedRef.current };
+      delete nextPaused[key];
+      queuePausedRef.current = nextPaused;
+      setQueuePausedByKey(nextPaused);
+    }
+    persistSessionQueue(key, remaining, false);
+
+    try {
+      await handleSendPrompt(target.text, target.images);
+      showToast("已推入当前对话");
+    } catch (err) {
+      // Restore back to front of queue if dispatch failed
+      const restored = [target, ...(queuedPromptsRef.current[key] ?? [])];
+      const restoredQueues = { ...queuedPromptsRef.current, [key]: restored };
+      queuedPromptsRef.current = restoredQueues;
+      setQueuedPromptsByKey(restoredQueues);
+      persistSessionQueue(key, restored, Boolean(queuePausedRef.current[key]));
+      showToast(err instanceof Error ? err.message : "推入消息失败");
+    } finally {
+      setPushingQueueId(null);
+    }
+  }
+
+  function handleResumeQueueAutoDrain() {
+    const key = activeQueueKey();
+    if (!key) return;
+    dirtyQueueKeysRef.current.add(key);
+    if (queuePausedRef.current[key]) {
+      const nextPaused = { ...queuePausedRef.current };
+      delete nextPaused[key];
+      queuePausedRef.current = nextPaused;
+      setQueuePausedByKey(nextPaused);
+    }
+    const list = queuedPromptsRef.current[key] ?? [];
+    persistSessionQueue(key, list, false);
+    const isNowRunning = running || Boolean(activeSession?.running);
+    if (!isNowRunning && list.length > 0 && activeOnline && !loadingSession) {
+      void handlePushQueuedPrompt(list[0].id);
+    }
+  }
+
+  // Auto-drain the head queued message when the current turn transitions running -> idle
+  const effectiveRunningNow = running || Boolean(activeSession?.running);
+  const currentQueueKey = activeDevice
+    ? `${activeDevice.deviceId}::${activeSessionId ?? "__draft__"}`
+    : null;
+  const currentQueue = currentQueueKey ? (queuedPromptsByKey[currentQueueKey] ?? []) : [];
+  const currentQueuePaused = currentQueueKey ? Boolean(queuePausedByKey[currentQueueKey]) : false;
+
+  useEffect(() => {
+    const wasRunning = prevEffectiveRunningRef.current;
+    const prevKey = prevQueueKeyRef.current;
+    prevEffectiveRunningRef.current = effectiveRunningNow;
+    prevQueueKeyRef.current = currentQueueKey;
+    if (
+      prevKey !== currentQueueKey ||
+      !wasRunning ||
+      effectiveRunningNow ||
+      !currentQueueKey ||
+      currentQueue.length === 0 ||
+      currentQueuePaused ||
+      !activeOnline ||
+      loadingSession ||
+      autoDrainingRef.current
+    ) {
+      return;
+    }
+    const nextItem = currentQueue[0];
+    const timer = window.setTimeout(() => {
+      if (autoDrainingRef.current) return;
+      autoDrainingRef.current = true;
+      void handlePushQueuedPrompt(nextItem.id).finally(() => {
+        autoDrainingRef.current = false;
+      });
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [
+    effectiveRunningNow,
+    currentQueueKey,
+    currentQueue,
+    currentQueuePaused,
+    activeOnline,
+    loadingSession
+  ]);
+
+  function handleRemoveDevice(deviceId: string) {
+    clearDeviceKeyCache(deviceId);
+    void clearDeviceCache(deviceId);
+    const prefix = `${deviceId}::`;
+    const nextQueues: Record<string, QueuedPromptItem[]> = {};
+    for (const [k, v] of Object.entries(queuedPromptsRef.current)) {
+      if (k.startsWith(prefix)) dirtyQueueKeysRef.current.add(k);
+      else nextQueues[k] = v;
+    }
+    queuedPromptsRef.current = nextQueues;
+    setQueuedPromptsByKey(nextQueues);
+    const nextPaused: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(queuePausedRef.current)) {
+      if (!k.startsWith(prefix)) nextPaused[k] = v;
+    }
+    queuePausedRef.current = nextPaused;
+    setQueuePausedByKey(nextPaused);
+    setDevices((prev) => {
+      const next = prev.filter((d) => d.deviceId !== deviceId);
+      savePairedDevices(next);
+      return next;
+    });
+    if (activeDeviceId === deviceId) {
+      resetWorkspaceAndInspector();
+      setActiveDevId(null);
+      setActiveDeviceId(null);
+      setActiveSessionId(null);
+      setMessages([]);
+    }
+    showToast("已解绑该电脑");
+  }
+
+  async function refreshGitDiff(overrideCwd?: string) {
+    if (!client || !activeDevice || !activeOnline) return;
+    const targetCwd =
+      overrideCwd ||
+      activeSession?.projectPath ||
+      activeSession?.cwd ||
+      deviceInfo?.defaultCwd ||
+      ".";
+    const reqSeq = ++gitDiffReqSeq.current;
+    setGitDiffState((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await client.call<{
+        isGitRepo: boolean;
+        branch: string;
+        statusLines: string[];
+        diff: string;
+      }>(activeDevice.deviceId, "workspace.gitDiff", { path: targetCwd });
+      if (gitDiffReqSeq.current !== reqSeq) return;
+      const parsed = parseUnifiedGitDiff(res.diff, targetCwd);
+      setGitDiffState((prev) => ({
+        branch: res.isGitRepo ? res.branch : "非 Git 仓库",
+        files: parsed,
+        loading: false,
+        nonce: prev.nonce + 1
+      }));
+    } catch {
+      if (gitDiffReqSeq.current !== reqSeq) return;
+      setGitDiffState((prev) => ({ ...prev, loading: false }));
+    }
+  }
+
+  function handleOpenScreenTab() {
+    setInspectorTabs((prev) => {
+      if (prev.some((t) => t.id === "screen")) {
+        return prev.filter((t) => t.id !== "picker");
+      }
+      return [...prev.filter((t) => t.id !== "picker"), { id: "screen", kind: "screen", title: "桌面屏幕" }];
+    });
+    setActiveInspectorTabId("screen");
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+  }
+
+  function handleOpenTurnReview(
+    messageId: string,
+    label: string,
+    files: TurnFileChange[]
+  ) {
+    setInspectorTabs((prev) => {
+      const existingIdx = prev.findIndex((t) => t.id === "review");
+      const nextReview: InspectorTab = {
+        id: "review",
+        kind: "review",
+        title: "Review",
+        turnFilter: { messageId, label, files }
+      };
+      if (existingIdx >= 0) {
+        const copy = [...prev];
+        copy[existingIdx] = nextReview;
+        return copy;
+      }
+      return [nextReview, ...prev];
+    });
+    setActiveInspectorTabId("review");
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+  }
+
+  function handleOpenWorkspaceReview() {
+    setInspectorTabs((prev) => {
+      const existingIdx = prev.findIndex((t) => t.id === "review");
+      const nextReview: InspectorTab = {
+        id: "review",
+        kind: "review",
+        title: "Review",
+        turnFilter: null
+      };
+      if (existingIdx >= 0) {
+        const copy = [...prev];
+        copy[existingIdx] = nextReview;
+        return copy;
+      }
+      return [nextReview, ...prev];
+    });
+    setActiveInspectorTabId("review");
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+    void refreshGitDiff();
+  }
+
+  function handleSelectTurnFilter(messageId: string) {
+    const targetMsg = messages.find((m) => m.id === messageId);
+    if (!targetMsg) return;
+    const files =
+      targetMsg.fileChanges && targetMsg.fileChanges.length > 0
+        ? targetMsg.fileChanges
+        : extractLiveTurnFileChanges(targetMsg.toolCalls);
+    const label = targetMsg.promptPreview || activeSession?.title || "本轮代码变更";
+    handleOpenTurnReview(messageId, label, files);
+  }
+
+  function handleClearTurnFilter() {
+    setInspectorTabs((prev) =>
+      prev.map((t) =>
+        t.id === "review" && t.kind === "review"
+          ? { ...t, turnFilter: null }
+          : t
+      )
+    );
+    void refreshGitDiff();
+  }
+
+  function handleOpenOverviewTab() {
+    if (!activeSessionId) {
+      showToast("请先打开一个会话再查看概览");
+      return;
+    }
+    setInspectorTabs((prev) => {
+      if (prev.some((t) => t.id === "overview")) return prev;
+      return [{ id: "overview", kind: "overview", title: "Overview" }, ...prev];
+    });
+    setActiveInspectorTabId("overview");
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+  }
+
+  function handleOpenSubsessionTab(
+    sessionId: string,
+    title: string,
+    sessionKind: "subagent" | "side_question",
+    subtitle?: string
+  ) {
+    const tabId = `sub:${sessionId}`;
+    const cleanTitle = title.trim() || sessionId.slice(0, 8);
+    setInspectorTabs((prev) => {
+      const nextTab: InspectorTab = {
+        id: tabId,
+        kind: "subsession",
+        title: cleanTitle,
+        subtitle,
+        sessionId,
+        sessionKind
+      };
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = nextTab;
+        return copy;
+      }
+      return [...prev, nextTab];
+    });
+    setActiveInspectorTabId(tabId);
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+  }
+
+  async function handleAskSideQuestion(
+    question: string,
+    images: PromptImage[]
+  ): Promise<void> {
+    if (!client || !activeDevice) {
+      throw new Error("设备未连接，请先连接或选择一台设备");
+    }
+    const cleanQ = question.trim();
+    if (!cleanQ && images.length === 0) return;
+    const devId = activeDevice.deviceId;
+    const parentSid = activeSessionRef.current;
+    const reqEpoch = contextEpochRef.current;
+    const cwd =
+      activeSession?.cwd ?? draftTarget?.cwd ?? deviceInfoRef.current?.defaultCwd ?? ".";
+    const projectId = activeSession?.projectId ?? draftTarget?.projectId;
+    const model = sessionConfigRef.current?.model;
+
+    showToast("正在并行开启旁路快问...");
+    const res = await client.call<{
+      sessionId: string;
+      title?: string;
+      parentSessionId?: string;
+      via?: string;
+    }>(devId, "session.btw", {
+      ...(parentSid ? { parentSessionId: parentSid } : {}),
+      question: cleanQ,
+      ...(images.length > 0 ? { images } : {}),
+      cwd,
+      ...(projectId ? { projectId } : {}),
+      ...(model ? { model } : {})
+    });
+    if (
+      activeDeviceIdRef.current !== devId ||
+      contextEpochRef.current !== reqEpoch ||
+      activeSessionRef.current !== parentSid
+    ) {
+      showToast("旁路快问已在原对话启动，切回后可在概览查看");
+      return;
+    }
+    const sqTitle = res.title?.trim() || cleanQ.slice(0, 32) || "旁路快问";
+    handleOpenSubsessionTab(
+      res.sessionId,
+      sqTitle,
+      "side_question",
+      parentSid ? "旁路分支提问 · 正在并行作答" : "旁路快问 · 正在并行作答"
+    );
+  }
+
+  async function handleOpenSideQuestionInMain(sessionId: string, title: string) {
+    if (!client || !activeDevice) return;
+    openChatView();
+    const devId = activeDevice.deviceId;
+    const currentSid = activeSessionRef.current;
+    const currentSummary = currentSid
+      ? sessionsRef.current.find((s) => s.sessionId === currentSid) ?? null
+      : null;
+    const prevParent = currentSid
+      ? {
+          sessionId: currentSid,
+          title:
+            currentSummary?.title ||
+            (sideQuestionTitle?.sessionId === currentSid
+              ? sideQuestionTitle.title
+              : "原对话"),
+          cwd: currentSummary?.cwd
+        }
+      : parentSessionReturn;
+
+    flushActiveSessionToCache();
+    pendingOnlineSyncRef.current = null;
+
+    if (watchedSessionRef.current && watchedSessionRef.current !== sessionId) {
+      void client
+        .call(devId, "brain.unwatch", { sessionId: watchedSessionRef.current })
+        .catch(() => undefined);
+      watchedSessionRef.current = null;
+    }
+
+    let cached = getCachedSessionSync(devId, sessionId);
+    const hasSyncCache = Boolean(cached && cached.messages.length > 0);
+    setDraftTarget(null);
+    draftConfigDirtyRef.current = false;
+    if (prevParent && prevParent.sessionId !== sessionId) {
+      setParentSessionReturn(prevParent);
+    }
+    setSideQuestionTitle({ sessionId, title });
+    setLoadingSession(false);
+    setSyncingSession(hasSyncCache);
+
+    const loadSeq = activateSessionContext({
+      deviceId: devId,
+      sessionId,
+      messages: hasSyncCache && cached ? cached.messages : [],
+      config: hasSyncCache && cached ? cached.config : null,
+      running: false,
+      resetInspector: true,
+      hasMoreHistory: cached?.hasMoreHistory,
+      oldestLineIdx: cached?.oldestLineIdx
+    });
+
+    if (!cached) {
+      cached = await getCachedSession(devId, sessionId);
+      if (
+        sessionLoadSeqRef.current !== loadSeq ||
+        activeDeviceIdRef.current !== devId ||
+        activeSessionRef.current !== sessionId
+      ) {
+        return;
+      }
+      if (cached && cached.messages.length > 0) {
+        commitActiveMessages(devId, sessionId, () => cached!.messages);
+        sessionConfigRef.current = cached.config;
+        setSessionConfig(cached.config);
+        updateSessionHistoryState(sessionId, {
+          hasMore: Boolean(cached.hasMoreHistory),
+          oldestLineIdx: cached.oldestLineIdx ?? 0,
+          loading: false
+        });
+      }
+    }
+
+    const hasCached = Boolean(cached && cached.messages.length > 0);
+    if (hasCached) {
+      setLoadingSession(false);
+      setSyncingSession(true);
+    } else {
+      setLoadingSession(true);
+      setSyncingSession(false);
+    }
+
+    try {
+      watchedSessionRef.current = sessionId;
+      const res = await client.call<{
+        items: TranscriptItem[];
+        config?: SessionConfigState;
+        running?: boolean;
+        hasMoreHistory?: boolean;
+        oldestLineIdx?: number;
+      }>(devId, "brain.watch", { sessionId });
+      if (
+        sessionLoadSeqRef.current !== loadSeq ||
+        activeDeviceIdRef.current !== devId ||
+        activeSessionRef.current !== sessionId
+      ) {
+        return;
+      }
+      if (res.config) {
+        sessionConfigRef.current = res.config;
+        setSessionConfig(res.config);
+      }
+      if (typeof res.running === "boolean") {
+        runningRef.current = res.running;
+        setRunning(res.running);
+      }
+      updateSessionHistoryState(sessionId, {
+        hasMore: Boolean(res.hasMoreHistory),
+        oldestLineIdx: res.oldestLineIdx ?? 0,
+        loading: false
+      });
+      commitActiveMessages(devId, sessionId, () => res.items);
+      saveCachedSession({
+        deviceId: devId,
+        sessionId,
+        messages: res.items,
+        config: res.config ?? cached?.config ?? null,
+        hasMoreHistory: Boolean(res.hasMoreHistory),
+        oldestLineIdx: res.oldestLineIdx ?? 0
+      });
+    } catch (err) {
+      if (
+        sessionLoadSeqRef.current !== loadSeq ||
+        activeDeviceIdRef.current !== devId ||
+        activeSessionRef.current !== sessionId
+      ) {
+        return;
+      }
+      if (!hasCached) {
+        showToast(err instanceof Error ? err.message : "打开分支对话失败");
+      }
+    } finally {
+      if (sessionLoadSeqRef.current === loadSeq) {
+        setLoadingSession(false);
+        setSyncingSession(false);
+      }
+    }
+  }
+
+  async function handleReturnToParentSession() {
+    if (!parentSessionReturn) return;
+    const target = sessions.find((s) => s.sessionId === parentSessionReturn.sessionId);
+    if (target) {
+      await handleSelectSession(target);
+      return;
+    }
+    const { sessionId, title } = parentSessionReturn;
+    setParentSessionReturn(null);
+    await handleOpenSideQuestionInMain(sessionId, title);
+  }
+
+  function handleToggleInspector() {
+    if (inspectorSnap !== "closed") {
+      setInspectorSnap("closed");
+      return;
+    }
+    if (inspectorTabs.length > 0) {
+      setInspectorSnap("half");
+      if (!activeInspectorTabId) {
+        setActiveInspectorTabId(inspectorTabs[0].id);
+      }
+      return;
+    }
+    if (activeSessionId) {
+      handleOpenOverviewTab();
+    } else {
+      handleOpenWorkspaceReview();
+    }
+  }
+
+  function handleOpenPickerTab() {
+    setInspectorTabs((prev) => {
+      if (prev.some((t) => t.id === "picker")) return prev;
+      return [...prev, { id: "picker", kind: "picker", title: "打开文件" }];
+    });
+    setActiveInspectorTabId("picker");
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+  }
+
+  function handleCloseInspectorTab(tabId: string) {
+    setInspectorTabs((prev) => {
+      const closedIdx = prev.findIndex((t) => t.id === tabId);
+      const next = prev.filter((t) => t.id !== tabId);
+      if (next.length === 0) {
+        setInspectorSnap("closed");
+        setActiveInspectorTabId(null);
+      } else if (activeInspectorTabId === tabId) {
+        const nextIdx = Math.min(Math.max(0, closedIdx), next.length - 1);
+        setActiveInspectorTabId(next[nextIdx].id);
+      }
+      return next;
+    });
+  }
+
+  async function handleOpenFile(filePath: string, lineRange?: string) {
+    if (!client || !activeDevice) {
+      showToast("请先绑定并连接电脑后再预览文件");
+      return;
+    }
+    if (!activeOnline) {
+      showToast("当前电脑不在线，无法读取文件");
+      return;
+    }
+
+    const devId = activeDevice.deviceId;
+    const normKey = normalizePathKey(filePath);
+    const tabId = `file:${normKey}`;
+    const reqEpoch = contextEpochRef.current;
+    const nextSeq = ++globalFileReqSeqRef.current;
+    fileReqSeqMap.current[tabId] = nextSeq;
+
+    const initialTab: InspectorTab = {
+      id: tabId,
+      kind: "file",
+      title: getBaseName(normKey) || normKey,
+      path: normKey,
+      lineRange,
+      loading: true,
+      error: null,
+      file: null
+    };
+
+    setInspectorTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = initialTab;
+        return copy;
+      }
+      const withoutPicker = prev.filter((t) => t.id !== "picker");
+      return [...withoutPicker, initialTab];
+    });
+    setActiveInspectorTabId(tabId);
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+
+    try {
+      const res = await client.call<FilePreviewResult>(
+        devId,
+        "file.preview",
+        { path: filePath, lineRange }
+      );
+      if (
+        contextEpochRef.current !== reqEpoch ||
+        fileReqSeqMap.current[tabId] !== nextSeq
+      ) {
+        return;
+      }
+      setInspectorTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId && t.kind === "file"
+            ? {
+                ...t,
+                title: res.name || t.title,
+                path: res.path || filePath,
+                lineRange: res.lineRange || lineRange,
+                loading: false,
+                error: null,
+                file: res
+              }
+            : t
+        )
+      );
+    } catch (err) {
+      if (
+        contextEpochRef.current !== reqEpoch ||
+        fileReqSeqMap.current[tabId] !== nextSeq
+      ) {
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : "读取文件失败";
+      setInspectorTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId && t.kind === "file"
+            ? { ...t, loading: false, error: errMsg, file: null }
+            : t
+        )
+      );
+    }
+  }
+
+  async function handleRefreshFileTab(filePath: string, lineRange?: string) {
+    if (!client || !activeDevice || !activeOnline) return;
+    const devId = activeDevice.deviceId;
+    const normKey = normalizePathKey(filePath);
+    const tabId = `file:${normKey}`;
+    const reqEpoch = contextEpochRef.current;
+    try {
+      const res = await client.call<FilePreviewResult>(devId, "file.preview", {
+        path: filePath,
+        lineRange
+      });
+      if (
+        contextEpochRef.current !== reqEpoch ||
+        activeDeviceIdRef.current !== devId
+      ) {
+        return;
+      }
+      setInspectorTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId && t.kind === "file"
+            ? {
+                ...t,
+                title: res.name || t.title,
+                path: res.path || filePath,
+                lineRange: res.lineRange || lineRange,
+                loading: false,
+                error: null,
+                file: res
+              }
+            : t
+        )
+      );
+    } catch {
+      // Quietly ignore transient background tail error
+    }
+  }
+
+  async function handleFetchFileLines(
+    filePath: string
+  ): Promise<{ lines: string[]; truncated: boolean } | null> {
+    if (!client || !activeDevice || !activeOnline) return null;
+    try {
+      const res = await client.call<FilePreviewResult>(
+        activeDevice.deviceId,
+        "file.preview",
+        { path: filePath }
+      );
+      if (res.isBase64) return null;
+      return {
+        lines: res.content.split(/\r?\n/),
+        truncated: res.truncated
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const turnOptions = useMemo<TurnSummaryOption[]>(() => {
+    const out: TurnSummaryOption[] = [];
+    for (const m of messages) {
+      if (m.role !== "assistant") continue;
+      const fc =
+        m.fileChanges && m.fileChanges.length > 0
+          ? m.fileChanges
+          : extractLiveTurnFileChanges(m.toolCalls);
+      if (fc.length === 0) continue;
+      const stats = fc.reduce(
+        (acc, item) => ({ added: acc.added + item.added, removed: acc.removed + item.removed }),
+        { added: 0, removed: 0 }
+      );
+      out.push({
+        messageId: m.id,
+        label: m.promptPreview || activeSession?.title || "代码变更",
+        fileCount: fc.length,
+        added: stats.added,
+        removed: stats.removed
+      });
+    }
+    return out.reverse();
+  }, [messages, activeSession?.title]);
+
+  // Keep open Review tab synced live with latest turn changes from messages
+  const resolvedInspectorTabs = useMemo<InspectorTab[]>(() => {
+    return inspectorTabs.map((t) => {
+      if (t.kind !== "review" || !t.turnFilter) return t;
+      const liveMsg = messages.find((m) => m.id === t.turnFilter!.messageId);
+      if (!liveMsg) return t;
+      const liveFiles =
+        liveMsg.fileChanges && liveMsg.fileChanges.length > 0
+          ? liveMsg.fileChanges
+          : extractLiveTurnFileChanges(liveMsg.toolCalls);
+      if (liveFiles.length === 0) return t;
+      return {
+        ...t,
+        turnFilter: {
+          ...t.turnFilter,
+          files: liveFiles
+        }
+      };
+    });
+  }, [inspectorTabs, messages]);
+
+  const activeReviewTab = resolvedInspectorTabs.find(
+    (t): t is Extract<InspectorTab, { kind: "review" }> => t.kind === "review"
+  );
+  const reviewKey = activeReviewTab?.turnFilter
+    ? `turn:${activeSessionId ?? ""}:${activeReviewTab.turnFilter.messageId}`
+    : `git:${activeSessionId ?? ""}:${gitDiffState.nonce}`;
+
+  async function tryUnlockWith(code: string) {
+    if (!/^\d{4,6}$/.test(code)) return false;
+    const h = await hashPin(code);
+    if (h === getSavedPinHash()) {
+      setLocked(false);
+      setPinAttempt("");
+      setPinError(null);
+      return true;
+    }
+    return false;
+  }
+
+  function pressPinDigit(d: string) {
+    if (pinAttempt.length >= 6) return;
+    const next = pinAttempt + d;
+    setPinAttempt(next);
+    setPinError(null);
+    void (async () => {
+      const ok = await tryUnlockWith(next);
+      if (!ok && next.length >= 6) {
+        setPinError("密码不正确");
+        setPinShakeSeq((s) => s + 1);
+        window.setTimeout(() => setPinAttempt(""), 380);
+      }
+    })();
+  }
+
+  if (locked) {
+    const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
+    const letters: Record<string, string> = {
+      "2": "ABC",
+      "3": "DEF",
+      "4": "GHI",
+      "5": "JKL",
+      "6": "MNO",
+      "7": "PQRS",
+      "8": "TUV",
+      "9": "WXYZ"
+    };
+    return (
+      <div
+        className="fixed inset-0 flex flex-col items-center justify-center bg-[var(--bg-system)] text-[var(--label)] px-6 select-none"
+        style={{
+          paddingTop: "env(safe-area-inset-top, 0px)",
+          paddingBottom: "max(env(safe-area-inset-bottom, 0px), 24px)"
+        }}
+      >
+        <div className="flex flex-col items-center gap-3 mb-10">
+          <Lock className="w-6 h-6 text-[var(--label-2)]" strokeWidth={2} />
+          <h2 className="ios-title3">输入密码</h2>
+          <div
+            key={pinShakeSeq}
+            className={`flex items-center gap-4 h-4 ${pinShakeSeq > 0 ? "ios-anim-shake" : ""}`}
+          >
+            {[0, 1, 2, 3, 4, 5].map((i) => (
+              <span
+                key={i}
+                className={`w-[13px] h-[13px] rounded-full border-[1.5px] transition-colors duration-150 ${
+                  i < pinAttempt.length
+                    ? "bg-[var(--label)] border-[var(--label)]"
+                    : "border-[var(--label-2)]"
+                }`}
+              />
+            ))}
+          </div>
+          <p className="ios-footnote h-5 text-[var(--ios-red)]">{pinError ?? ""}</p>
+        </div>
+        <div className="grid grid-cols-3 gap-x-6 gap-y-4">
+          {keys.map((k, idx) =>
+            k === "" ? (
+              <span key={idx} />
+            ) : k === "del" ? (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => {
+                  setPinAttempt((p) => p.slice(0, -1));
+                  setPinError(null);
+                }}
+                className="w-[78px] h-[78px] rounded-full flex items-center justify-center ios-body text-[var(--label)] active:opacity-50"
+              >
+                {pinAttempt.length > 0 ? "删除" : ""}
+              </button>
+            ) : (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => pressPinDigit(k)}
+                className="w-[78px] h-[78px] rounded-full bg-[var(--fill-3)] active:bg-[var(--fill)] flex flex-col items-center justify-center transition-colors"
+              >
+                <span className="text-[32px] leading-[36px] font-normal tabular-nums">{k}</span>
+                {letters[k] && (
+                  <span className="text-[10px] leading-3 tracking-[0.18em] font-semibold text-[var(--label-2)]">
+                    {letters[k]}
+                  </span>
+                )}
+              </button>
+            )
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!profile || !client) {
+    return (
+      <div className="fixed inset-0 flex flex-col items-center justify-center gap-4 bg-[var(--agy-base-top-bg,var(--bg-system))] text-[var(--label)] px-6">
+        <img
+          src="./icons/icon-192.png?v=2"
+          alt="AgyLink"
+          width={72}
+          height={72}
+          className="w-[72px] h-[72px] rounded-[16px] shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
+        />
+        <div className="w-28 h-[3px] rounded-full bg-[var(--fill-3)] overflow-hidden">
+          <div className="h-full w-2/5 rounded-full bg-[var(--ios-blue)] agy-indeterminate-bar" />
+        </div>
+        <div className="ios-footnote text-[var(--label-2)]">正在初始化本地端到端密钥…</div>
+      </div>
+    );
+  }
+
+  const currentProjectDir =
+    activeSession?.projectPath ||
+    activeSession?.cwd ||
+    draftTarget?.cwd ||
+    deviceInfo?.defaultCwd ||
+    "";
+  const effectiveMobileView: "list" | "chat" = activeDevice ? mobileView : "chat";
+
+  return (
+    <div
+      style={
+        viewportBox
+          ? { top: `${viewportBox.top}px`, height: `${viewportBox.height}px`, bottom: "auto" }
+          : undefined
+      }
+      className="fixed inset-0 flex bg-[var(--agy-effective-top-bg,var(--agy-base-top-bg,var(--bg-app)))] overflow-hidden"
+    >
+      {/* Non-transformed safe-area top cap below z-10 chat/modals so push transitions never expose header color seams */}
+      <div
+        id="agy-top-safe-cap"
+        aria-hidden="true"
+        className="fixed inset-x-0 top-0 z-[5] pointer-events-none"
+        style={{
+          height: "env(safe-area-inset-top, 0px)",
+          backgroundColor: "var(--agy-base-top-bg, var(--bg-system))"
+        }}
+      />
+      {/* Desktop Persistent Sidebar */}
+      <div className="hidden lg:flex h-full">
+        <SessionDrawer
+          key={`sidebar-${activeDevice?.deviceId ?? "none"}`}
+          open={true}
+          mode="sidebar"
+          activeDeviceId={activeDevice?.deviceId ?? null}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          workspaceRoots={deviceInfo?.workspaceRoots ?? []}
+          defaultCwd={deviceInfo?.defaultCwd ?? "."}
+          loading={loadingSessions}
+          modelUsage={modelUsage}
+          loadingUsage={loadingUsage}
+          onOpenUsage={handleOpenUsage}
+          deviceName={activeDevice?.deviceName ?? null}
+          deviceOnline={activeOnline}
+          relayConnected={relayConnected}
+          onOpenDevices={() => setDevicesOpen(true)}
+          onQuickNewSession={() =>
+            handleStartNewDraft(
+              currentProjectDir || deviceInfo?.defaultCwd || ".",
+              activeSession?.projectId ?? draftTarget?.projectId,
+              activeSession?.projectName ?? draftTarget?.projectName
+            )
+          }
+          onClose={() => undefined}
+          onSelectSession={(s) => void handleSelectSession(s)}
+          onCreateSession={(cwd, projectId, projectName) => {
+            handleStartNewDraft(cwd, projectId, projectName);
+          }}
+          onUpdateMeta={handleUpdateMeta}
+          onDeleteSession={handleDeleteSession}
+        />
+      </div>
+
+      {/* Mobile iOS Home: 「对话」 list page (always mounted underneath chat for native edge-swipe back) */}
+      {activeDevice && (
+        <div
+          className={`lg:hidden absolute inset-0 z-0 flex ${
+            effectiveMobileView === "chat" && edgeSwipeX === 0 ? "invisible" : ""
+          }`}
+          style={
+            effectiveMobileView === "chat" && edgeSwipeX > 0
+              ? {
+                  transform: `translateX(${Math.min(0, -90 + edgeSwipeX * 0.28)}px)`,
+                  transition: edgeSwipeRef.current ? "none" : "transform 300ms var(--ease-ios)"
+                }
+              : undefined
+          }
+        >
+          <SessionDrawer
+            key={`page-${activeDevice.deviceId}`}
+            open={true}
+            mode="page"
+            activeDeviceId={activeDevice.deviceId}
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            readingSessionId={effectiveMobileView === "chat" ? activeSessionId : null}
+            workspaceRoots={deviceInfo?.workspaceRoots ?? []}
+            defaultCwd={deviceInfo?.defaultCwd ?? "."}
+            loading={loadingSessions}
+            modelUsage={modelUsage}
+            loadingUsage={loadingUsage}
+            onOpenUsage={handleOpenUsage}
+            deviceName={activeDevice.deviceName}
+            deviceOnline={activeOnline}
+            relayConnected={relayConnected}
+            onOpenDevices={() => setDevicesOpen(true)}
+            onQuickNewSession={() =>
+              handleStartNewDraft(
+                currentProjectDir || deviceInfo?.defaultCwd || ".",
+                activeSession?.projectId ?? draftTarget?.projectId,
+                activeSession?.projectName ?? draftTarget?.projectName
+              )
+            }
+            onClose={() => undefined}
+            onSelectSession={(s) => void handleSelectSession(s)}
+            onCreateSession={(cwd, projectId, projectName) => {
+              handleStartNewDraft(cwd, projectId, projectName);
+            }}
+            onUpdateMeta={handleUpdateMeta}
+            onDeleteSession={handleDeleteSession}
+          />
+        </div>
+      )}
+
+      {/* Main Column + Scoped Bottom/Right Inspector Container */}
+      <div
+        className={`flex-1 min-w-0 min-h-0 relative z-10 bg-[var(--bg-app)] ${
+          effectiveMobileView === "list" ? "hidden lg:flex" : "flex"
+        } ${chatPushAnim ? "ios-anim-push lg:[animation:none]" : ""}`}
+        style={
+          edgeSwipeX > 0
+            ? {
+                transform: `translateX(${edgeSwipeX}px)`,
+                transition: edgeSwipeRef.current ? "none" : "transform 300ms var(--ease-ios)",
+                boxShadow: "-12px 0 32px rgba(0,0,0,0.14)"
+              }
+            : undefined
+        }
+        onTouchStart={(e) => {
+          if (typeof window === "undefined" || window.innerWidth >= 1024) return;
+          if (effectiveMobileView !== "chat" || !activeDevice) return;
+          if (inspectorSnap !== "closed" || devicesOpen || pairOpen || usageOpen) return;
+          const targetEl = e.target as HTMLElement | null;
+          if (targetEl?.closest("[data-no-edge-back], [role='dialog'], .md-table-scroll, pre")) {
+            return;
+          }
+          const t = e.touches[0];
+          if (!t || t.clientX > 22) return;
+          edgeSwipeRef.current = { x: t.clientX, y: t.clientY, t: Date.now(), locked: null };
+        }}
+        onTouchMove={(e) => {
+          const s = edgeSwipeRef.current;
+          if (!s) return;
+          const t = e.touches[0];
+          if (!t) return;
+          const dx = t.clientX - s.x;
+          const dy = t.clientY - s.y;
+          if (s.locked === null) {
+            if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+            s.locked = dx > Math.abs(dy);
+            if (!s.locked) {
+              edgeSwipeRef.current = null;
+              return;
+            }
+          }
+          setEdgeSwipeX(Math.max(0, dx));
+        }}
+        onTouchEnd={(e) => {
+          const s = edgeSwipeRef.current;
+          edgeSwipeRef.current = null;
+          if (!s || !s.locked) {
+            setEdgeSwipeX(0);
+            return;
+          }
+          const t = e.changedTouches[0];
+          const dx = t ? t.clientX - s.x : edgeSwipeX;
+          const dt = Math.max(1, Date.now() - s.t);
+          if (dx > window.innerWidth * 0.33 || dx / dt > 0.5) {
+            setEdgeSwipeX(window.innerWidth);
+            window.setTimeout(() => {
+              goBackToList();
+              setEdgeSwipeX(0);
+            }, 260);
+          } else {
+            setEdgeSwipeX(0);
+          }
+        }}
+        onTouchCancel={() => {
+          edgeSwipeRef.current = null;
+          setEdgeSwipeX(0);
+        }}
+      >
+        <main className="flex-1 flex flex-col min-w-0 min-h-0">
+          <ChatView
+            client={client}
+            devices={devices}
+            activeDevice={activeDevice}
+            presence={presence}
+            relayConnected={relayConnected}
+            activeSession={activeSession}
+            customTitle={
+              !activeSession && sideQuestionTitle?.sessionId === activeSessionId
+                ? sideQuestionTitle.title
+                : undefined
+            }
+            parentSessionReturn={parentSessionReturn}
+            onReturnToParentSession={() => void handleReturnToParentSession()}
+            draftProjectName={draftTarget?.projectName}
+            sessionConfig={sessionConfig}
+            deviceModels={deviceInfo?.availableModels}
+            modelUsage={modelUsage}
+            onOpenUsage={handleOpenUsage}
+            projectDir={currentProjectDir}
+            messages={messages}
+            loadingSession={loadingSession}
+            syncingSession={syncingSession}
+            loadingSessions={loadingSessions}
+            running={running || Boolean(activeSession?.running)}
+            liveReveal={liveReveal}
+            hasOtherRunning={sessions.some(
+              (s) => s.sessionId !== activeSessionId && !s.meta.archived && Boolean(s.running)
+            )}
+            hasOtherUnread={sessions.some(
+              (s) =>
+                !s.meta.archived &&
+                !s.running &&
+                (Boolean(s.meta.markedAsUnread) ||
+                  (s.sessionId !== activeSessionId && Boolean(s.unread)))
+            )}
+            permissionRequest={permissionRequest}
+            skills={skills}
+            onSwitchDevice={handleSwitchDevice}
+            onOpenDrawer={() => goBackToList()}
+            onOpenDevicesSheet={() => setDevicesOpen(true)}
+            onOpenPair={() => setPairOpen(true)}
+            onNewSession={() => {
+              handleStartNewDraft(
+                currentProjectDir || ".",
+                activeSession?.projectId ?? draftTarget?.projectId,
+                activeSession?.projectName ?? draftTarget?.projectName
+              );
+            }}
+            onQuickScreenshot={() => void handleQuickScreenshot()}
+            onSendPrompt={handleSendPrompt}
+            onAskSideQuestion={handleAskSideQuestion}
+            queuedMessages={currentQueue}
+            queuePaused={currentQueuePaused}
+            pushingQueueId={pushingQueueId}
+            onEnqueuePrompt={handleEnqueuePrompt}
+            onPushQueuedPrompt={handlePushQueuedPrompt}
+            onRemoveQueuedPrompt={handleRemoveQueuedPrompt}
+            onClearQueuedPrompts={handleClearQueuedPrompts}
+            onResumeQueueAutoDrain={handleResumeQueueAutoDrain}
+            onCancelTurn={handleCancelTurn}
+            onUpdateConfig={handleUpdateConfig}
+            onUpdateMeta={handleUpdateMeta}
+            onDeleteSession={handleDeleteSession}
+            onRespondPermission={handleRespondPermission}
+            onResumeBrainSession={handleResumeBrainSession}
+            onOpenFile={(fp, lr) => void handleOpenFile(fp, lr)}
+            onOpenTurnReview={handleOpenTurnReview}
+            onOpenOverviewTab={handleOpenOverviewTab}
+            onOpenSubsessionTab={handleOpenSubsessionTab}
+            activeOverview={activeOverview}
+            hasMoreHistory={
+              historyState.sessionId === activeSessionId ? historyState.hasMore : false
+            }
+            loadingHistory={
+              historyState.sessionId === activeSessionId ? historyState.loading : false
+            }
+            onLoadMoreHistory={() => void handleLoadMoreHistory()}
+            onOpenPickerTab={handleOpenPickerTab}
+            onOpenWorkspaceReview={handleOpenWorkspaceReview}
+            onToggleInspector={handleToggleInspector}
+            inspectorOpen={inspectorSnap !== "closed"}
+            inspectorTabCount={resolvedInspectorTabs.length}
+            drawerHalfOpen={inspectorSnap === "half" && !keyboardOpen}
+            onToast={showToast}
+          />
+        </main>
+
+        <BottomInspectorDrawer
+          snap={inspectorSnap}
+          onChangeSnap={setInspectorSnap}
+          tabs={resolvedInspectorTabs}
+          activeTabId={activeInspectorTabId}
+          onSelectTab={setActiveInspectorTabId}
+          onCloseTab={handleCloseInspectorTab}
+          onOpenOverviewTab={handleOpenOverviewTab}
+          onOpenPickerTab={handleOpenPickerTab}
+          onOpenFileTab={(fp, lr) => void handleOpenFile(fp, lr)}
+          onRefreshFileTab={handleRefreshFileTab}
+          onOpenWorkspaceReview={handleOpenWorkspaceReview}
+          onOpenScreenTab={() => void handleQuickScreenshot()}
+          onOpenSubsessionTab={handleOpenSubsessionTab}
+          onOpenSideQuestionInMain={(sid, title) =>
+            void handleOpenSideQuestionInMain(sid, title)
+          }
+          reviewKey={reviewKey}
+          turnOptions={turnOptions}
+          onSelectTurnFilter={handleSelectTurnFilter}
+          onClearTurnFilter={handleClearTurnFilter}
+          gitDiffFiles={gitDiffState.files}
+          gitBranch={gitDiffState.branch}
+          loadingGitDiff={gitDiffState.loading}
+          onRefreshGitDiff={() => void refreshGitDiff()}
+          onFetchFileLines={handleFetchFileLines}
+          screenShot={screenShot}
+          loadingScreenShot={loadingScreenShot}
+          onCaptureScreen={() => void handleQuickScreenshot()}
+          client={client}
+          activeDeviceId={activeDevice?.deviceId ?? null}
+          deviceOnline={activeOnline}
+          activeSessionId={activeSessionId}
+          projectDir={currentProjectDir}
+          liveOverview={activeOverview}
+          overviewLivePulse={overviewDirtyPulse}
+          parentRunning={running || Boolean(activeSession?.running)}
+          onOverviewLoaded={(ov) => {
+            if (ov.sessionId === activeSessionRef.current) {
+              setActiveOverview(ov);
+            }
+          }}
+          onToast={showToast}
+        />
+      </div>
+
+      {/* Slide-Over Devices & Security Settings Sheet */}
+      {devicesOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-transparent sm:bg-black/30 ios-anim-fade"
+          onClick={() => {
+            setDevicesOpen(false);
+            hotReloadActiveSession(undefined, { alsoRefreshList: false });
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md h-full bg-[var(--bg-grouped)] flex flex-col sm:shadow-2xl ios-anim-push"
+          >
+            <DevicesView
+              client={client}
+              devices={devices}
+              activeDevice={activeDevice}
+              deviceInfo={deviceInfo}
+              modelUsage={modelUsage}
+              loadingUsage={loadingUsage}
+              onOpenUsage={handleOpenUsage}
+              presence={presence}
+              relayConnected={relayConnected}
+              theme={theme}
+              onChangeTheme={setTheme}
+              onSelectDevice={(id) => {
+                handleSwitchDevice(id);
+                setDevicesOpen(false);
+              }}
+              onRemoveDevice={handleRemoveDevice}
+              onOpenPair={() => {
+                setDevicesOpen(false);
+                setPairOpen(true);
+              }}
+              onClose={() => {
+                setDevicesOpen(false);
+                hotReloadActiveSession(undefined, { alsoRefreshList: false });
+              }}
+              onToast={showToast}
+              pwaUpdate={pwaUpdate}
+              onApplyPwaUpdate={() => void handleApplyPwaUpdate()}
+              onCheckPwaUpdate={() => void handleManualCheckPwaUpdate()}
+            />
+          </div>
+        </div>
+      )}
+
+      <PairModal
+        open={pairOpen}
+        initialCode={initialPairCode}
+        onClose={() => setPairOpen(false)}
+        onSubmitCode={handlePairCode}
+      />
+
+      <UsageModal
+        open={usageOpen}
+        onClose={() => {
+          setUsageOpen(false);
+          hotReloadActiveSession(undefined, { alsoRefreshList: false });
+        }}
+        deviceName={activeDevice?.deviceName ?? null}
+        deviceOnline={activeOnline}
+        usage={modelUsage}
+        loading={loadingUsage}
+        error={usageError}
+        onRefresh={(force = true) => {
+          if (activeDevice && activeOnline) {
+            void fetchModelUsage(activeDevice.deviceId, force, true);
+          }
+        }}
+      />
+
+      {/* Update prompt banner */}
+      <UpdatePromptBanner
+        open={pwaUpdate.available && !pwaUpdate.dismissed}
+        updating={pwaUpdate.updating}
+        onUpdate={() => void handleApplyPwaUpdate()}
+        onDismiss={dismissUpdate}
+      />
+
+      {/* Toast */}
+      {toast && (
+        <div
+          className="fixed left-1/2 -translate-x-1/2 z-[80] px-4 py-2 rounded-full ios-menu-glass ios-subhead font-medium text-[var(--label)] pointer-events-none max-w-[88vw] truncate ios-anim-pop"
+          style={{
+            top: "calc(env(safe-area-inset-top, 0px) + 8px)",
+            boxShadow: "var(--pop-shadow)"
+          }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
