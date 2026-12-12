@@ -38,9 +38,20 @@ interface PendingPermission {
 
 export interface AcpBridgeHooks {
   onSessionEvent: (eventName: string, data: unknown) => void;
-  getInstalledSkills: () => SlashCommandItem[];
+  getInstalledSkills: (cwd?: string) => SlashCommandItem[];
   defaultExecPolicy: () => ExecPolicy;
   getDeepLinkUrl?: (sessionId: string) => string | undefined;
+}
+
+function mapAcpModeToExecPolicy(modeId: unknown): ExecPolicy | null {
+  const clean = String(modeId ?? "").trim().toLowerCase();
+  if (!clean) return null;
+  if (clean === "plan" || clean === "readonly" || clean === "read-only") return "plan";
+  if (clean === "auto" || clean === "bypasspermissions" || clean === "yolo") return "auto";
+  if (clean === "default" || clean === "ask" || clean === "accept-edits" || clean === "acceptedits") {
+    return "ask";
+  }
+  return null;
 }
 
 export function decodeCwd(raw: string): string {
@@ -61,6 +72,8 @@ export class AcpBridge {
   private pendingPermissions = new Map<string, PendingPermission>();
   private sessionPolicies = new Map<string, ExecPolicy>();
   private sessionConfigs = new Map<string, SessionConfigState>();
+  private sessionCwds = new Map<string, string>();
+  private sessionModeOptions = new Map<string, string[]>();
   private runningSessions = new Set<string>();
   private acpCommands = new Map<string, SlashCommandItem[]>();
 
@@ -486,20 +499,43 @@ export class AcpBridge {
         break;
       }
       case "usage_update": {
+        const used = typeof update.used === "number" ? update.used : undefined;
+        const size = typeof update.size === "number" ? update.size : undefined;
+        const existing = this.sessionConfigs.get(sessionId);
+        if (existing && (used !== undefined || size !== undefined)) {
+          existing.contextUsage = { used, size };
+        }
         this.hooks.onSessionEvent("session.event", {
           sessionId,
           kind: "usage_update",
-          used: update.used,
-          size: update.size
+          used,
+          size
         });
         break;
       }
       case "current_mode_update": {
+        const mapped = mapAcpModeToExecPolicy(update.currentModeId);
+        const existing = this.sessionConfigs.get(sessionId);
+        if (mapped) {
+          this.sessionPolicies.set(sessionId, mapped);
+          this.metaStore.update(sessionId, { execPolicy: mapped });
+          if (existing) {
+            existing.execPolicy = mapped;
+          }
+        }
         this.hooks.onSessionEvent("session.event", {
           sessionId,
           kind: "mode_update",
-          modeId: update.currentModeId
+          modeId: update.currentModeId,
+          ...(mapped ? { execPolicy: mapped } : {})
         });
+        if (existing && mapped) {
+          this.hooks.onSessionEvent("session.event", {
+            sessionId,
+            kind: "config_update",
+            config: existing
+          });
+        }
         break;
       }
       default:
@@ -512,10 +548,15 @@ export class AcpBridge {
     for (const c of this.acpCommands.get(sessionId) ?? []) {
       map.set(c.name, c);
     }
-    for (const s of this.hooks.getInstalledSkills()) {
+    const cwd = this.sessionCwds.get(sessionId) || this.metaStore.get(sessionId).projectPath;
+    for (const s of this.hooks.getInstalledSkills(cwd)) {
       if (!map.has(s.name)) map.set(s.name, s);
     }
     return Array.from(map.values());
+  }
+
+  getSessionConfig(sessionId: string): SessionConfigState | undefined {
+    return this.sessionConfigs.get(sessionId);
   }
 
   private buildSessionConfigState(
@@ -534,6 +575,7 @@ export class AcpBridge {
       model: "gemini-4-neon",
       thoughtLevel: "high",
       execPolicy: savedPolicy,
+      executionChannel: "acp",
       availableModels: [],
       availableThoughtLevels: [
         { id: "low", name: "Low" },
@@ -597,8 +639,33 @@ export class AcpBridge {
             };
           });
         }
+      } else if (id === "mode") {
+        if (Array.isArray(opt.options)) {
+          const vals = opt.options
+            .map((o) => String((o as Record<string, unknown>)?.value ?? "").trim())
+            .filter(Boolean);
+          if (vals.length > 0) {
+            this.sessionModeOptions.set(state.sessionId, vals);
+          }
+        }
+        const mapped = mapAcpModeToExecPolicy(opt.currentValue);
+        if (mapped) {
+          state.execPolicy = mapped;
+          this.sessionPolicies.set(state.sessionId, mapped);
+        }
       }
     }
+  }
+
+  private resolveAcpModeValue(sessionId: string, policy: ExecPolicy): string {
+    const known = this.sessionModeOptions.get(sessionId) ?? [];
+    if (policy === "plan") {
+      return known.find((v) => mapAcpModeToExecPolicy(v) === "plan") ?? "plan";
+    }
+    if (policy === "ask") {
+      return known.find((v) => mapAcpModeToExecPolicy(v) === "ask") ?? "default";
+    }
+    return known.find((v) => mapAcpModeToExecPolicy(v) === "auto") ?? "auto";
   }
 
   async listSessions(): Promise<AcpSessionInfo[]> {
@@ -621,10 +688,22 @@ export class AcpBridge {
       mcpServers: []
     })) as Record<string, unknown>;
     const sessionId = String(res.sessionId);
+    this.sessionCwds.set(sessionId, cleanCwd);
     const chosenPolicy = execPolicy ?? this.hooks.defaultExecPolicy();
-    this.sessionPolicies.set(sessionId, chosenPolicy);
-    this.metaStore.update(sessionId, { execPolicy: chosenPolicy });
-    return this.buildSessionConfigState(sessionId, res);
+    const initialState = this.buildSessionConfigState(sessionId, res);
+    if (execPolicy && initialState.execPolicy !== chosenPolicy) {
+      try {
+        return await this.setConfig(
+          sessionId,
+          { execPolicy: chosenPolicy },
+          { strictMode: chosenPolicy === "plan" }
+        );
+      } catch (err) {
+        if (chosenPolicy === "plan") throw err;
+      }
+    }
+    this.metaStore.update(sessionId, { execPolicy: initialState.execPolicy });
+    return initialState;
   }
 
   async loadOrResumeSession(
@@ -632,6 +711,7 @@ export class AcpBridge {
     cwd: string
   ): Promise<SessionConfigState> {
     const cleanCwd = decodeCwd(cwd);
+    this.sessionCwds.set(sessionId, cleanCwd);
     try {
       const res = (await this.rpc("session/resume", {
         sessionId,
@@ -658,29 +738,28 @@ export class AcpBridge {
     },
     opts?: { strictMode?: boolean }
   ): Promise<SessionConfigState> {
+    const current =
+      this.sessionConfigs.get(sessionId) ??
+      this.buildSessionConfigState(sessionId, {});
+
+    let appliedPolicy: ExecPolicy | undefined;
     if (patch.execPolicy) {
       const effectivePolicy: ExecPolicy = this.metaStore.get(sessionId).isSideQuestion
         ? "plan"
         : patch.execPolicy;
-      this.sessionPolicies.set(sessionId, effectivePolicy);
-      this.metaStore.update(sessionId, { execPolicy: effectivePolicy });
-      const acpMode =
-        effectivePolicy === "plan"
-          ? "plan"
-          : effectivePolicy === "ask"
-            ? "default"
-            : "auto";
+      const acpMode = this.resolveAcpModeValue(sessionId, effectivePolicy);
+      const strict = opts?.strictMode ?? true;
       try {
         await this.rpc("session/set_config_option", {
           sessionId,
           configId: "mode",
           value: acpMode
         });
+        appliedPolicy = effectivePolicy;
       } catch (err) {
-        if (opts?.strictMode) {
+        if (strict) {
           throw err instanceof Error ? err : new Error("ACP mode switch failed");
         }
-        // non-fatal if mode option differs
       }
     }
 
@@ -690,6 +769,7 @@ export class AcpBridge {
         configId: "model",
         value: patch.model
       });
+      current.model = patch.model;
     }
 
     if (patch.thoughtLevel) {
@@ -698,14 +778,16 @@ export class AcpBridge {
         configId: "thought_level",
         value: patch.thoughtLevel
       });
+      current.thoughtLevel = patch.thoughtLevel;
     }
 
-    const current =
-      this.sessionConfigs.get(sessionId) ??
-      this.buildSessionConfigState(sessionId, {});
-    if (patch.model) current.model = patch.model;
-    if (patch.thoughtLevel) current.thoughtLevel = patch.thoughtLevel;
-    if (patch.execPolicy) current.execPolicy = patch.execPolicy;
+    if (appliedPolicy) {
+      current.execPolicy = appliedPolicy;
+      this.sessionPolicies.set(sessionId, appliedPolicy);
+      this.metaStore.update(sessionId, { execPolicy: appliedPolicy });
+    }
+
+    current.executionChannel = "acp";
     this.sessionConfigs.set(sessionId, current);
     return current;
   }

@@ -24,9 +24,11 @@ import {
   type EncryptedEnvelope,
   type DeviceInfo,
   type ExecPolicy,
+  type ExecutionChannel,
   type ModelOption,
   type NotifierConfig,
   type PermissionRequestEvent,
+  type PromptFileAttachment,
   type PromptImage,
   type SessionConfigState,
   type SessionMeta,
@@ -62,11 +64,14 @@ import {
 import {
   CODEX_MODEL_ID,
   FALLBACK_BASE_MODELS,
+  clampThoughtLevel,
+  getSupportedThoughtLevels,
   isCodexModel,
   isInternalWorkerModel,
   parseAgyModelsOutput,
   parseModelAndThought,
-  resolveFullModelId
+  resolveFullModelId,
+  toThoughtLevelOptions
 } from "./model-utils.js";
 import {
   CodexBridge,
@@ -294,15 +299,52 @@ export function formatRelayContextBlock(
   return sections.join("\n\n");
 }
 
+export function formatPromptWithAttachments(
+  rawText: string,
+  attachments?: PromptFileAttachment[]
+): { promptText: string; displayText: string } {
+  const valid = (attachments ?? []).filter(
+    (a) => a && typeof a.name === "string" && a.name.trim() && typeof a.content === "string"
+  );
+  if (valid.length === 0) {
+    return { promptText: rawText, displayText: rawText };
+  }
+  const blocks: string[] = [];
+  const tags: string[] = [];
+  for (const att of valid.slice(0, 8)) {
+    const safeName = att.name.replace(/["\r\n<>]/g, "_").trim() || "file.txt";
+    const clipped =
+      att.content.length > 120_000
+        ? `${att.content.slice(0, 120_000)}\n... [truncated]`
+        : att.content;
+    blocks.push(
+      `<AGY_LINK_ATTACHED_FILE name="${safeName}">\n${clipped}\n</AGY_LINK_ATTACHED_FILE>`
+    );
+    tags.push(`[已附文件: ${safeName}]`);
+  }
+  const promptText = rawText.trim()
+    ? `${rawText}\n\n${blocks.join("\n\n")}`
+    : blocks.join("\n\n");
+  const displayText = rawText.trim()
+    ? `${rawText}\n\n${tags.join(" ")}`
+    : tags.join(" ");
+  return { promptText, displayText };
+}
+
 export function buildUniversalChannelPrompt(
   rawText: string,
-  mode: "grill-me" | "qa-followup" | "general"
+  mode: "grill-me" | "qa-followup" | "general",
+  options?: { readOnlyPlan?: boolean }
 ): string {
   if (!rawText.trim()) return rawText;
+  const planRule = options?.readOnlyPlan
+    ? `[当前会话处于「只读规划 (Plan)」模式：本轮仅允许执行只读检索、代码分析与方案规划，严禁调用 write_file、edit_file、replace_file_content 等写文件工具，严禁通过 run_command 修改任何工作区文件、Git 状态或系统配置；如需产出实施方案请直接在回复中给出，等待用户切换为自动模式或批准后再落地修改。]\n`
+    : "";
   if (mode === "grill-me") {
     return (
       `${rawText}\n\n` +
       `<AGY_LINK_CHANNEL>\n` +
+      planRule +
       `用户当前正在手机端 PWA 进行 /grill-me 交互式访谈。请不要调用会阻塞桌面端界面的 ask_question 工具（否则手机端无法直接点选）。\n` +
       `改为直接在你的文本回复末尾附带如下 JSON 代码块并正常结束本轮对话，等待用户点击选择：\n` +
       "```agy-qa\n" +
@@ -316,6 +358,7 @@ export function buildUniversalChannelPrompt(
     return (
       `${rawText}\n\n` +
       `<AGY_LINK_CHANNEL>\n` +
+      planRule +
       `继续手机端 PWA 交互式访谈：不要调用阻塞桌面的 ask_question 工具。若还需继续追问，请继续在回复末尾附带 \`\`\`agy-qa JSON 代码块（含 questions 数组）并结束本轮等待作答；若已全部对齐，请直接给出最终结论且不再输出 agy-qa 块。\n` +
       `</AGY_LINK_CHANNEL>`
     );
@@ -323,6 +366,7 @@ export function buildUniversalChannelPrompt(
   return (
     `${rawText}\n\n` +
     `<AGY_LINK_CHANNEL>\n` +
+    planRule +
     `当前消息来自手机端 PWA：如需向用户提出选择题或澄清问题，请勿调用会阻塞桌面端弹窗的 ask_question 工具，改为在回复末尾输出 \`\`\`agy-qa JSON 代码块（格式：{"questions":[{"question":"待确认问题","isMultiSelect":false,"options":["选项1 (Recommended)","选项2"]}]}）并正常结束本轮等待手机点选；无需提问时正常回复即可。\n` +
     `</AGY_LINK_CHANNEL>`
   );
@@ -437,8 +481,9 @@ export class DaemonRuntime {
   private desktopSessionModels = new Map<string, string>();
   private createdDesktopMetadata = new Map<
     string,
-    { cwd: string; projectId?: string; projectName: string }
+    { cwd: string; projectId?: string; projectName: string; createdAt: string }
   >();
+  private lastDesktopBridgeAvailable = false;
   private promptedDesktopSessions = new Map<
     string,
     { cwd: string; projectId?: string; projectName: string; title: string; createdAt: string }
@@ -1570,7 +1615,12 @@ export class DaemonRuntime {
       case "tool_call_update": {
         const cur = getOrCreate();
         const tcId = String(rec.toolCallId ?? "tc");
-        const title = String(rec.title ?? rec.toolKind ?? "tool");
+        const explicitTitle =
+          typeof rec.title === "string" && rec.title.trim()
+            ? rec.title.trim()
+            : typeof rec.toolKind === "string" && rec.toolKind.trim()
+              ? rec.toolKind.trim()
+              : "";
         const status =
           (rec.status as "pending" | "running" | "completed" | "failed") ||
           (kind === "tool_call" ? "running" : "completed");
@@ -1578,7 +1628,7 @@ export class DaemonRuntime {
         if (idx >= 0) {
           cur.toolCalls[idx] = {
             ...cur.toolCalls[idx],
-            name: title || cur.toolCalls[idx].name,
+            name: explicitTitle || cur.toolCalls[idx].name,
             status,
             input: rec.rawInput ?? cur.toolCalls[idx].input,
             output: rec.rawOutput ?? rec.content ?? cur.toolCalls[idx].output
@@ -1586,7 +1636,7 @@ export class DaemonRuntime {
         } else {
           cur.toolCalls.push({
             id: tcId,
-            name: title,
+            name: explicitTitle || "tool",
             status,
             input: rec.rawInput,
             output: rec.rawOutput ?? rec.content
@@ -1928,6 +1978,7 @@ export class DaemonRuntime {
 
       case "device.info": {
         const desktopBridgeConnected = await this.desktopBridge.isAvailable();
+        this.lastDesktopBridgeAvailable = desktopBridgeConnected;
         this.codexBridge.detectStatus(true);
         const info: DeviceInfo = {
           deviceId: this.identity.deviceId,
@@ -1945,8 +1996,13 @@ export class DaemonRuntime {
         return info;
       }
 
-      case "skills.list":
-        return { skills: scanInstalledSkills() };
+      case "skills.list": {
+        const rawCwd =
+          typeof params.cwd === "string" && params.cwd.trim()
+            ? decodeCwd(params.cwd.trim())
+            : undefined;
+        return { skills: scanInstalledSkills(undefined, rawCwd) };
+      }
 
       case "notifier.get":
         return { notifier: this.config.notifier };
@@ -2129,6 +2185,31 @@ export class DaemonRuntime {
           });
         }
 
+        for (const [sid, created] of this.createdDesktopMetadata.entries()) {
+          if (merged.has(sid) || nowMs - Date.parse(created.createdAt) > 2 * 60 * 60 * 1000) {
+            this.createdDesktopMetadata.delete(sid);
+            continue;
+          }
+          const meta = this.metaStore.get(sid);
+          if (meta.deleted || meta.archived || meta.isSideQuestion) continue;
+          merged.set(sid, {
+            sessionId: sid,
+            cwd: created.cwd,
+            title: meta.customTitle || "新对话",
+            updatedAt: created.createdAt,
+            source: "brain",
+            running:
+              this.desktopRunningSessions.has(sid) ||
+              this.isAnyBridgeRunning(sid),
+            appDataDir: "antigravity",
+            projectId: created.projectId,
+            projectName: created.projectName,
+            projectPath: created.cwd,
+            isCliTemp: false,
+            meta
+          });
+        }
+
         // Preserve sessions that have local Codex turns even if desktop placeholder was empty
         for (const meta of this.metaStore.listAll()) {
           if (meta.deleted || !meta.codexUpdatedAt) continue;
@@ -2276,19 +2357,77 @@ export class DaemonRuntime {
       }
 
       case "session.search": {
-        const query = String(params.query ?? "").trim().toLowerCase();
+        const rawQuery = String(params.query ?? "").trim();
+        const query = rawQuery.toLowerCase();
         const { sessions } = (await this.dispatchRpc("session.list", {})) as {
           sessions: SessionSummary[];
         };
-        if (!query) return { sessions };
-        return {
-          sessions: sessions.filter(
-            (s) =>
-              s.title.toLowerCase().includes(query) ||
-              s.cwd.toLowerCase().includes(query) ||
-              s.sessionId.toLowerCase().includes(query)
-          )
-        };
+        if (!query) return { sessions, snippets: {} };
+
+        const ftsHits = this.brainWatcher.searchConversations(rawQuery, 100);
+        const snippets: Record<string, string> = {};
+        for (const [sid, snip] of ftsHits.entries()) {
+          if (snip) snippets[sid] = snip;
+        }
+
+        // Also scan local Codex transcripts for full-text hits
+        for (const meta of this.metaStore.listAll()) {
+          if (meta.deleted || meta.isSideQuestion || !meta.codexUpdatedAt) continue;
+          if (snippets[meta.sessionId]) continue;
+          const items = this.codexTranscripts.readItems(meta.sessionId);
+          for (const it of items) {
+            const text = (it.content || "").trim();
+            if (text && text.toLowerCase().includes(query)) {
+              const idx = text.toLowerCase().indexOf(query);
+              const start = Math.max(0, idx - 28);
+              const end = Math.min(text.length, idx + rawQuery.length + 64);
+              snippets[meta.sessionId] =
+                `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ")}${end < text.length ? "…" : ""}`;
+              ftsHits.set(meta.sessionId, snippets[meta.sessionId]!);
+              break;
+            }
+          }
+        }
+
+        const matched = sessions.filter(
+          (s) =>
+            s.title.toLowerCase().includes(query) ||
+            (s.projectName ?? "").toLowerCase().includes(query) ||
+            s.cwd.toLowerCase().includes(query) ||
+            s.sessionId.toLowerCase().includes(query) ||
+            ftsHits.has(s.sessionId)
+        );
+        const seenIds = new Set(matched.map((s) => s.sessionId));
+
+        // Backfill older FTS hits beyond the 200-item session.list window
+        const { summaries: sqlIndex, childIds } = this.brainWatcher.getSqliteSnapshot();
+        for (const [sid] of ftsHits.entries()) {
+          if (seenIds.has(sid) || childIds.has(sid)) continue;
+          const sqlMeta = sqlIndex.get(sid);
+          if (!sqlMeta || sqlMeta.isChild || sqlMeta.isEmptyPlaceholder) continue;
+          const meta = this.metaStore.get(sid);
+          if (meta.deleted || meta.isSideQuestion || meta.supersededBySessionId) continue;
+          seenIds.add(sid);
+          matched.push({
+            sessionId: sid,
+            cwd: sqlMeta.projectPath || this.config.defaultCwd,
+            title: meta.customTitle || sqlMeta.title,
+            updatedAt: sqlMeta.updatedAt,
+            source: "brain",
+            running: Boolean(sqlMeta.running),
+            appDataDir: sqlMeta.appDataDir || "antigravity",
+            projectId: sqlMeta.projectId,
+            projectName: sqlMeta.projectName ?? "未分类项目",
+            projectPath: sqlMeta.projectPath,
+            isCliTemp: sqlMeta.isCliTemp,
+            meta: {
+              ...meta,
+              archived: meta.archived ?? sqlMeta.archived
+            }
+          });
+        }
+
+        return { sessions: matched, snippets };
       }
 
       case "session.create": {
@@ -2305,8 +2444,11 @@ export class DaemonRuntime {
             ? CODEX_MODEL_ID
             : (parsedReq?.model ?? requestedModel)
           : undefined;
-        const resolvedThought: ThoughtLevel | undefined =
+        const rawResolvedThought: ThoughtLevel | undefined =
           requestedThought ?? parsedReq?.thoughtLevel;
+        const resolvedThought: ThoughtLevel | undefined = resolvedBaseModel
+          ? clampThoughtLevel(resolvedBaseModel, rawResolvedThought, this.availableFullModelIds)
+          : rawResolvedThought;
 
         const explicitProjectId =
           typeof params.projectId === "string" && params.projectId.trim()
@@ -2324,6 +2466,7 @@ export class DaemonRuntime {
           (path.basename(cwd) || "新项目");
 
         if (await this.desktopBridge.isAvailable()) {
+          this.lastDesktopBridgeAvailable = true;
           try {
             const created = await this.desktopBridge.createConversation({
               projectId: resolvedProjectId
@@ -2334,10 +2477,15 @@ export class DaemonRuntime {
               this.createdDesktopMetadata.set(sid, {
                 cwd,
                 projectId: created.projectId || resolvedProjectId,
-                projectName: resolvedProjectName
+                projectName: resolvedProjectName,
+                createdAt: new Date().toISOString()
               });
+              const effectivePolicy: ExecPolicy =
+                resolvedBaseModel && isCodexModel(resolvedBaseModel) && policy === "ask"
+                  ? "auto"
+                  : (policy ?? this.config.defaultExecPolicy);
               const metaPatch: Partial<SessionMeta> = {
-                execPolicy: policy ?? this.config.defaultExecPolicy,
+                execPolicy: effectivePolicy,
                 projectName: resolvedProjectName,
                 projectPath: cwd
               };
@@ -2357,7 +2505,11 @@ export class DaemonRuntime {
                   )
                 );
               }
-              const cfg = this.buildDesktopSessionConfig(sid);
+              void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+              const cfg = this.buildDesktopSessionConfig(
+                sid,
+                resolvedBaseModel && isCodexModel(resolvedBaseModel) ? "codex" : "desktop"
+              );
               return { config: cfg, cwd, via: "desktop", projectId: resolvedProjectId };
             }
           } catch (err) {
@@ -2382,16 +2534,26 @@ export class DaemonRuntime {
         }
         this.metaStore.update(cfg.sessionId, acpMetaPatch);
         if (resolvedBaseModel && !isCodexModel(resolvedBaseModel)) {
+          const supported = getSupportedThoughtLevels(
+            resolvedBaseModel,
+            this.availableFullModelIds
+          );
           try {
-            cfg = await bridge.setConfig(cfg.sessionId, {
-              model: resolveFullModelId(
-                resolvedBaseModel,
-                resolvedThought ?? "high",
-                this.availableFullModelIds
-              ),
-              ...(resolvedThought ? { thoughtLevel: resolvedThought } : {}),
-              ...(policy ? { execPolicy: policy } : {})
-            });
+            cfg = await bridge.setConfig(
+              cfg.sessionId,
+              {
+                model: resolveFullModelId(
+                  resolvedBaseModel,
+                  resolvedThought ?? "high",
+                  this.availableFullModelIds
+                ),
+                ...(supported.length > 0 && resolvedThought
+                  ? { thoughtLevel: resolvedThought }
+                  : {}),
+                ...(policy ? { execPolicy: policy } : {})
+              },
+              { strictMode: policy === "plan" }
+            );
           } catch {
             // Best-effort initial model apply on ACP session
           }
@@ -2481,9 +2643,10 @@ export class DaemonRuntime {
           try {
             const st = await this.desktopBridge.getConversationState(sessionId);
             if (st.exists) {
+              this.lastDesktopBridgeAvailable = true;
               const effRunning = runningNow || this.isRunStateActive(st.runState);
               return {
-                config: this.buildDesktopSessionConfig(sessionId),
+                config: this.buildDesktopSessionConfig(sessionId, "desktop"),
                 via: "desktop",
                 running: effRunning,
                 ...buildCursorTranscriptAndWatch(effRunning)
@@ -2555,8 +2718,13 @@ export class DaemonRuntime {
 
       case "session.prompt": {
         const sessionId = String(params.sessionId ?? "");
-        const text = String(params.text ?? "");
+        const rawText = String(params.text ?? "");
         const images = (params.images ?? []) as PromptImage[];
+        const attachments = (params.attachments ?? []) as PromptFileAttachment[];
+        const { promptText: text, displayText } = formatPromptWithAttachments(
+          rawText,
+          attachments
+        );
         const cwd = typeof params.cwd === "string" ? params.cwd : this.config.defaultCwd;
 
         const sel = this.resolveSessionModelSelection(sessionId);
@@ -2700,7 +2868,7 @@ export class DaemonRuntime {
                     startedAt: nowMs,
                     userMessage: {
                       id: `live-u-${nowMs}`,
-                      text,
+                      text: displayText,
                       images: images.length > 0 ? images : undefined,
                       createdAt: nowIso
                     },
@@ -2725,7 +2893,7 @@ export class DaemonRuntime {
                   const relayTimer = setTimeout(() => {
                     void this.sendPromptSmart(newSid, {
                       text: relayedPrompt,
-                      displayText: text,
+                      displayText,
                       images,
                       cwd: resolvedCwd
                     });
@@ -2757,7 +2925,7 @@ export class DaemonRuntime {
             const resolvedCwd = created?.cwd || decodeCwd(cwd);
             const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
             const title =
-              text.trim().replace(/\s+/g, " ").slice(0, 40) || "图片对话";
+              displayText.trim().replace(/\s+/g, " ").slice(0, 40) || "图片对话";
             this.promptedDesktopSessions.set(sessionId, {
               cwd: resolvedCwd,
               projectId: created?.projectId ?? fallbackProj?.projectId,
@@ -2778,7 +2946,7 @@ export class DaemonRuntime {
           startedAt: promptNow,
           userMessage: {
             id: `live-u-${promptNow}`,
-            text,
+            text: displayText,
             images: images.length > 0 ? images : undefined,
             createdAt: new Date(promptNow).toISOString()
           },
@@ -2791,7 +2959,7 @@ export class DaemonRuntime {
         void this.broadcastEvent("session.event", {
           sessionId,
           kind: "user_message",
-          text,
+          text: displayText,
           images,
           originClientId: fromClientId,
           createdAt: new Date().toISOString()
@@ -2799,7 +2967,7 @@ export class DaemonRuntime {
         const effectivePrompt = this.prepareInteractivePrompt(sessionId, text);
         void this.sendPromptSmart(sessionId, {
           text: effectivePrompt,
-          displayText: text,
+          displayText,
           images,
           cwd
         });
@@ -3111,7 +3279,7 @@ export class DaemonRuntime {
           typeof params.execPolicy === "string"
             ? (params.execPolicy as ExecPolicy)
             : undefined;
-        const execPolicy =
+        const requestedPolicy =
           existingMeta.isSideQuestion && rawExecPolicy && rawExecPolicy !== "plan"
             ? ("plan" as ExecPolicy)
             : rawExecPolicy;
@@ -3119,29 +3287,38 @@ export class DaemonRuntime {
         const nowMs = Date.now();
         const currentSel = this.resolveSessionModelSelection(sessionId);
         const nextBaseModel = model
-          ? parseModelAndThought(model)?.model ?? model
+          ? isCodexModel(model)
+            ? CODEX_MODEL_ID
+            : (parseModelAndThought(model)?.model ?? model)
           : currentSel.model;
-        const nextThought = thoughtLevel ?? currentSel.thoughtLevel;
-
-        if (model || thoughtLevel) {
-          const fullId = resolveFullModelId(
-            nextBaseModel,
-            nextThought,
-            this.availableFullModelIds
-          );
-          this.desktopSessionModels.set(sessionId, fullId);
-          this.metaStore.update(sessionId, {
-            lastModel: nextBaseModel,
-            lastThoughtLevel: nextThought,
-            lastModelUpdatedAt: nowMs
-          });
-        }
-        if (execPolicy) {
-          this.metaStore.update(sessionId, { execPolicy });
-        }
+        const supportedLevels = getSupportedThoughtLevels(
+          nextBaseModel,
+          this.availableFullModelIds
+        );
+        const nextThought = clampThoughtLevel(
+          nextBaseModel,
+          thoughtLevel ?? currentSel.thoughtLevel,
+          this.availableFullModelIds
+        );
 
         if (isCodexModel(nextBaseModel)) {
-          const codexCfg = this.buildDesktopSessionConfig(sessionId);
+          const codexPolicy: ExecPolicy | undefined =
+            requestedPolicy === "ask" ? "auto" : requestedPolicy;
+          this.metaStore.update(sessionId, {
+            ...(model || thoughtLevel
+              ? {
+                  lastModel: CODEX_MODEL_ID,
+                  lastThoughtLevel: nextThought,
+                  lastModelUpdatedAt: nowMs
+                }
+              : {}),
+            ...(codexPolicy
+              ? { execPolicy: codexPolicy }
+              : existingMeta.execPolicy === "ask"
+                ? { execPolicy: "auto" }
+                : {})
+          });
+          const codexCfg = this.buildDesktopSessionConfig(sessionId, "codex");
           void this.broadcastEvent("session.event", {
             sessionId,
             kind: "config_update",
@@ -3158,10 +3335,29 @@ export class DaemonRuntime {
           appDir === "antigravity" &&
           (await this.desktopBridge.isAvailable())
         ) {
+          this.lastDesktopBridgeAvailable = true;
           try {
             const st = await this.desktopBridge.getConversationState(sessionId);
             if (st.exists) {
-              const updatedCfg = this.buildDesktopSessionConfig(sessionId);
+              const desktopPolicy: ExecPolicy | undefined =
+                requestedPolicy === "ask" ? "auto" : requestedPolicy;
+              if (model || thoughtLevel) {
+                const fullId = resolveFullModelId(
+                  nextBaseModel,
+                  nextThought,
+                  this.availableFullModelIds
+                );
+                this.desktopSessionModels.set(sessionId, fullId);
+                this.metaStore.update(sessionId, {
+                  lastModel: nextBaseModel,
+                  lastThoughtLevel: nextThought,
+                  lastModelUpdatedAt: nowMs
+                });
+              }
+              if (desktopPolicy) {
+                this.metaStore.update(sessionId, { execPolicy: desktopPolicy });
+              }
+              const updatedCfg = this.buildDesktopSessionConfig(sessionId, "desktop");
               void this.broadcastEvent("session.event", {
                 sessionId,
                 kind: "config_update",
@@ -3180,17 +3376,52 @@ export class DaemonRuntime {
           bridge = this.getAcpBridge(loaded.appDataDir);
         }
 
-        const cfg = await bridge.setConfig(sessionId, {
-          model: nextBaseModel,
-          thoughtLevel: nextThought,
-          execPolicy
-        });
+        const existingAcpCfg = bridge.getSessionConfig(sessionId);
+        const fullModelId = resolveFullModelId(
+          nextBaseModel,
+          nextThought,
+          this.availableFullModelIds
+        );
+        const acpModelArg =
+          model || thoughtLevel
+            ? existingAcpCfg?.availableModels?.some((m) => m.id === nextBaseModel)
+              ? nextBaseModel
+              : existingAcpCfg?.availableModels?.some((m) => m.id === fullModelId)
+                ? fullModelId
+                : nextBaseModel
+            : undefined;
+
+        const cfg = await bridge.setConfig(
+          sessionId,
+          {
+            ...(acpModelArg ? { model: acpModelArg } : {}),
+            ...((model || thoughtLevel) && supportedLevels.length > 0
+              ? { thoughtLevel: nextThought }
+              : {}),
+            ...(requestedPolicy ? { execPolicy: requestedPolicy } : {})
+          },
+          { strictMode: true }
+        );
+
+        if (model || thoughtLevel) {
+          this.desktopSessionModels.set(sessionId, fullModelId);
+          this.metaStore.update(sessionId, {
+            lastModel: nextBaseModel,
+            lastThoughtLevel: nextThought,
+            lastModelUpdatedAt: nowMs
+          });
+        }
+        if (requestedPolicy) {
+          this.metaStore.update(sessionId, { execPolicy: cfg.execPolicy });
+        }
+
+        const mergedCfg = this.mergeConfigWithTranscriptTruth(sessionId, cfg);
         void this.broadcastEvent("session.event", {
           sessionId,
           kind: "config_update",
-          config: cfg
+          config: mergedCfg
         });
-        return { config: cfg };
+        return { config: mergedCfg };
       }
 
       case "session.meta.update": {
@@ -3610,6 +3841,13 @@ export class DaemonRuntime {
         return { path: target, entries: this.workspace.listTree(target) };
       }
 
+      case "workspace.searchFiles": {
+        const target = String(params.path ?? this.config.defaultCwd);
+        const query = String(params.query ?? "");
+        const limit = typeof params.limit === "number" ? params.limit : 60;
+        return { path: target, entries: this.workspace.searchFiles(target, query, limit) };
+      }
+
       case "workspace.readFile": {
         const target = String(params.path ?? "");
         return this.workspace.readFile(target);
@@ -3619,8 +3857,10 @@ export class DaemonRuntime {
         const target = String(params.path ?? "");
         const lineRange =
           typeof params.lineRange === "string" ? params.lineRange : undefined;
+        const tail = Boolean(params.tail);
         return this.workspace.previewFile(target, {
           lineRange,
+          tail,
           extraAllowedRoots: [
             os.homedir(),
             path.join(os.homedir(), ".gemini", "antigravity", "brain"),
@@ -3673,7 +3913,7 @@ export class DaemonRuntime {
         onSessionEvent: (eventName, data) => {
           void this.broadcastEvent(eventName, data);
         },
-        getInstalledSkills: () => scanInstalledSkills(),
+        getInstalledSkills: (cwd?: string) => scanInstalledSkills(undefined, cwd),
         defaultExecPolicy: () => this.config.defaultExecPolicy,
         getDeepLinkUrl: (sid) => this.buildSessionDeepLink(sid)
       },
@@ -3684,10 +3924,18 @@ export class DaemonRuntime {
   }
 
   private getAvailableModels(): ModelOption[] {
-    const base = [...this.availableBaseModels];
+    const base = this.availableBaseModels.map((m) => ({
+      ...m,
+      supportedThoughtLevels:
+        m.supportedThoughtLevels ??
+        getSupportedThoughtLevels(m.id, this.availableFullModelIds)
+    }));
     const codexOpt = this.codexBridge.detectStatus().modelOption;
     if (codexOpt && !base.some((m) => m.id === codexOpt.id)) {
-      base.push(codexOpt);
+      base.push({
+        ...codexOpt,
+        supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+      });
     }
     return base;
   }
@@ -3878,7 +4126,11 @@ export class DaemonRuntime {
     if (storedLastModel && pwaTs > txTs) {
       const parsed = parseModelAndThought(storedLastModel);
       const base = parsed?.model ?? storedLastModel;
-      const thought = meta.lastThoughtLevel ?? parsed?.thoughtLevel ?? "high";
+      const thought = clampThoughtLevel(
+        base,
+        meta.lastThoughtLevel ?? parsed?.thoughtLevel ?? "high",
+        this.availableFullModelIds
+      );
       return {
         model: base,
         thoughtLevel: thought,
@@ -3891,15 +4143,38 @@ export class DaemonRuntime {
     if (tx.model) {
       return {
         model: tx.model,
-        thoughtLevel: tx.thoughtLevel ?? meta.lastThoughtLevel ?? "high"
+        thoughtLevel: clampThoughtLevel(
+          tx.model,
+          tx.thoughtLevel ?? meta.lastThoughtLevel ?? "high",
+          this.availableFullModelIds
+        )
       };
     }
 
     const fallbackParsed = storedLastModel ? parseModelAndThought(storedLastModel) : null;
+    const fallbackModel = fallbackParsed?.model ?? storedLastModel ?? "gemini-4-neon";
     return {
-      model: fallbackParsed?.model ?? storedLastModel ?? "gemini-4-neon",
-      thoughtLevel: meta.lastThoughtLevel ?? fallbackParsed?.thoughtLevel ?? "high"
+      model: fallbackModel,
+      thoughtLevel: clampThoughtLevel(
+        fallbackModel,
+        meta.lastThoughtLevel ?? fallbackParsed?.thoughtLevel ?? "high",
+        this.availableFullModelIds
+      )
     };
+  }
+
+  private resolveSessionCwd(sessionId: string): string {
+    const meta = this.metaStore.get(sessionId);
+    const created = this.createdDesktopMetadata.get(sessionId);
+    const prompted = this.promptedDesktopSessions.get(sessionId);
+    const sqlMeta = this.brainWatcher.getSqliteSnapshot().summaries.get(sessionId);
+    return decodeCwd(
+      meta.projectPath ||
+        created?.cwd ||
+        prompted?.cwd ||
+        sqlMeta?.projectPath ||
+        this.config.defaultCwd
+    );
   }
 
   private mergeConfigWithTranscriptTruth(
@@ -3908,37 +4183,64 @@ export class DaemonRuntime {
   ): SessionConfigState {
     const sel = this.resolveSessionModelSelection(sessionId);
     const codexOpt = this.codexBridge.detectStatus().modelOption;
-    const baseModels =
+    const baseModels = (
       cfg.availableModels && cfg.availableModels.length > 0
-        ? [...cfg.availableModels]
-        : [...this.availableBaseModels];
+        ? cfg.availableModels
+        : this.availableBaseModels
+    ).map((m) => ({
+      ...m,
+      supportedThoughtLevels:
+        m.supportedThoughtLevels ??
+        getSupportedThoughtLevels(m.id, this.availableFullModelIds)
+    }));
     if (codexOpt && !baseModels.some((m) => m.id === codexOpt.id)) {
-      baseModels.push(codexOpt);
+      baseModels.push({
+        ...codexOpt,
+        supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+      });
     }
+    const supported = getSupportedThoughtLevels(sel.model, this.availableFullModelIds);
+    const clampedThought = clampThoughtLevel(
+      sel.model,
+      sel.thoughtLevel,
+      this.availableFullModelIds
+    );
     return {
       ...cfg,
       model: sel.model,
-      thoughtLevel: sel.thoughtLevel,
-      availableModels: baseModels
+      thoughtLevel: clampedThought,
+      executionChannel: isCodexModel(sel.model) ? "codex" : (cfg.executionChannel ?? "acp"),
+      availableModels: baseModels,
+      availableThoughtLevels: toThoughtLevelOptions(supported)
     };
   }
 
-  private buildDesktopSessionConfig(sessionId: string): SessionConfigState {
+  private buildDesktopSessionConfig(
+    sessionId: string,
+    channelHint?: ExecutionChannel
+  ): SessionConfigState {
     const meta = this.metaStore.get(sessionId);
     const sel = this.resolveSessionModelSelection(sessionId);
+    const channel: ExecutionChannel = isCodexModel(sel.model)
+      ? "codex"
+      : (channelHint ?? (this.lastDesktopBridgeAvailable ? "desktop" : "acp"));
+    const supported = getSupportedThoughtLevels(sel.model, this.availableFullModelIds);
+    const rawPolicy = meta.isSideQuestion
+      ? "plan"
+      : (meta.execPolicy ?? this.config.defaultExecPolicy);
+    const effectivePolicy: ExecPolicy =
+      (channel === "codex" || channel === "desktop") && rawPolicy === "ask"
+        ? "auto"
+        : rawPolicy;
     return {
       sessionId,
       model: sel.model,
-      thoughtLevel: sel.thoughtLevel,
-      execPolicy: meta.execPolicy ?? this.config.defaultExecPolicy,
+      thoughtLevel: clampThoughtLevel(sel.model, sel.thoughtLevel, this.availableFullModelIds),
+      execPolicy: effectivePolicy,
+      executionChannel: channel,
       availableModels: this.getAvailableModels(),
-      availableThoughtLevels: [
-        { id: "low", name: "Low" },
-        { id: "medium", name: "Medium" },
-        { id: "high", name: "High" },
-        { id: "xhigh", name: "Extra" }
-      ],
-      availableCommands: scanInstalledSkills()
+      availableThoughtLevels: toThoughtLevelOptions(supported),
+      availableCommands: scanInstalledSkills(undefined, this.resolveSessionCwd(sessionId))
     };
   }
 
@@ -4157,10 +4459,12 @@ export class DaemonRuntime {
         internalUnsub();
       }
       const elapsedMs = Date.now() - entry.startedAt;
+      const isConfirmedCompletion = stopReason === "end_turn";
       void this.broadcastEvent("session.event", {
         sessionId,
         kind: "turn_done",
         stopReason,
+        ...(isConfirmedCompletion ? {} : { uncertain: true }),
         elapsedMs,
         via: "desktop"
       });
@@ -4172,7 +4476,7 @@ export class DaemonRuntime {
           ts: Date.now()
         });
       }
-      if (options.notify !== false) {
+      if (isConfirmedCompletion && options.notify !== false) {
         void this.notifier.send({
           event: "done",
           sessionId,
@@ -4196,10 +4500,10 @@ export class DaemonRuntime {
         const st = await this.desktopBridge.getConversationState(sessionId);
         if (this.stopped || this.desktopRunningSessions.get(sessionId) !== entry) return;
         const stateStr = (st.runState ?? "").toUpperCase();
-        if (stateStr.includes("RUNNING") || stateStr.includes("CANCELLING")) {
+        if (st.exists && (stateStr.includes("RUNNING") || stateStr.includes("CANCELLING"))) {
           sawRunning = true;
           idleCount = 0;
-        } else if (!stateStr || stateStr.includes("IDLE")) {
+        } else if (st.exists && Boolean(stateStr) && stateStr.includes("IDLE")) {
           idleCount++;
           const stMs = st.updateTime ? Date.parse(st.updateTime) : Number.NaN;
           const preMs = preUpdateTime ? Date.parse(preUpdateTime) : Number.NaN;
@@ -4218,6 +4522,7 @@ export class DaemonRuntime {
       } catch {
         // Keep polling if desktop bridge is temporarily busy; exit if bridge is gone > 15s
         if (!(await this.desktopBridge.isAvailable()) && elapsedMs >= 15_000) {
+          this.lastDesktopBridgeAvailable = false;
           finish("bridge_disconnected");
           return;
         }
@@ -4262,22 +4567,27 @@ export class DaemonRuntime {
       }
     }
 
+    const meta = this.metaStore.get(sessionId);
+    const readOnlyPlan =
+      !meta.isSideQuestion &&
+      (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan";
+
     if (invokesGrillMe) {
       this.grillMeSessions.add(sessionId);
-      return buildUniversalChannelPrompt(rawText, "grill-me");
+      return buildUniversalChannelPrompt(rawText, "grill-me", { readOnlyPlan });
     }
 
     if (invokesOtherSlash && !isAnswerReply) {
       this.grillMeSessions.delete(sessionId);
-      return buildUniversalChannelPrompt(rawText, "general");
+      return buildUniversalChannelPrompt(rawText, "general", { readOnlyPlan });
     }
 
     if (isAnswerReply || lastHadQaBlock || this.grillMeSessions.has(sessionId)) {
       this.grillMeSessions.add(sessionId);
-      return buildUniversalChannelPrompt(rawText, "qa-followup");
+      return buildUniversalChannelPrompt(rawText, "qa-followup", { readOnlyPlan });
     }
 
-    return buildUniversalChannelPrompt(rawText, "general");
+    return buildUniversalChannelPrompt(rawText, "general", { readOnlyPlan });
   }
 
   private async sendPromptViaCodex(
@@ -4291,9 +4601,23 @@ export class DaemonRuntime {
     const userTs = Date.now();
     const userCreatedAt = new Date(userTs).toISOString();
 
-    const priorContext = !meta.codexThreadId
-      ? formatPriorContextForCodex(this.readMergedTranscript(sessionId, 16))
-      : undefined;
+    let priorContext: string | undefined;
+    if (!meta.codexThreadId) {
+      priorContext = formatPriorContextForCodex(this.readMergedTranscript(sessionId, 16));
+    } else if (meta.codexUpdatedAt) {
+      const lastCodexMs = Date.parse(meta.codexUpdatedAt);
+      if (Number.isFinite(lastCodexMs)) {
+        const newerAgyTurns = this.brainWatcher
+          .readTranscript(sessionId, 16)
+          .items.filter((it) => {
+            const ts = it.createdAt ? Date.parse(it.createdAt) : Number.NaN;
+            return Number.isFinite(ts) && ts > lastCodexMs + 500;
+          });
+        if (newerAgyTurns.length > 0) {
+          priorContext = formatPriorContextForCodex(newerAgyTurns);
+        }
+      }
+    }
 
     void this.broadcastEvent("sessions.changed", { ts: Date.now() });
 
@@ -4367,6 +4691,28 @@ export class DaemonRuntime {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const errEndTs = Math.max(userTs + 1, Date.now());
+      const errCreatedAt = new Date(errEndTs).toISOString();
+      this.codexTranscripts.appendItems(sessionId, [
+        {
+          id: `codex-u-${userTs}`,
+          role: "user",
+          content: input.displayText ?? input.text,
+          images: input.images && input.images.length > 0 ? input.images : undefined,
+          createdAt: userCreatedAt
+        },
+        {
+          id: `codex-err-${userTs}`,
+          role: "system",
+          content: `Codex 执行失败：${msg}`,
+          createdAt: errCreatedAt
+        }
+      ]);
+      this.metaStore.update(sessionId, {
+        codexUpdatedAt: errCreatedAt,
+        lastModel: CODEX_MODEL_ID,
+        lastModelUpdatedAt: errEndTs
+      });
       void this.broadcastEvent("session.event", {
         sessionId,
         kind: "error",

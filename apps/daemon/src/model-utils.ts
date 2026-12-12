@@ -17,15 +17,65 @@ export function isInternalWorkerModel(model?: string | null): boolean {
   return clean === "gemini-flash-worker-agy" || clean.includes("-worker-agy");
 }
 
+export const ALL_THOUGHT_LEVELS: ThoughtLevel[] = ["low", "medium", "high", "xhigh"];
+
+export const THOUGHT_LEVEL_LABELS: Record<ThoughtLevel, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra"
+};
+
+export function toThoughtLevelOptions(
+  levels: ThoughtLevel[]
+): Array<{ id: ThoughtLevel; name: string }> {
+  return levels.map((lvl) => ({
+    id: lvl,
+    name: THOUGHT_LEVEL_LABELS[lvl] ?? lvl
+  }));
+}
+
 export const FALLBACK_BASE_MODELS: ModelOption[] = [
-  { id: "gemini-4-neon", name: "Gemini 4 Neon" },
-  { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
-  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
-  { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
-  { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
-  { id: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }
+  {
+    id: "gemini-4-neon",
+    name: "Gemini 4 Neon",
+    supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+  },
+  {
+    id: "gemini-4-carbon",
+    name: "Gemini 4 Carbon",
+    supportedThoughtLevels: ["low", "medium", "high"]
+  },
+  {
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
+    supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+  },
+  {
+    id: "gemini-pro-orchestrator-neon",
+    name: "Orchestrator (Neon)",
+    supportedThoughtLevels: []
+  },
+  {
+    id: "gemini-pro-orchestrator",
+    name: "Orchestrator (Carbon)",
+    supportedThoughtLevels: []
+  },
+  {
+    id: "gemini-pro-orchestrator-argon",
+    name: "Orchestrator (Argon)",
+    supportedThoughtLevels: []
+  },
+  {
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5",
+    supportedThoughtLevels: ["low", "medium", "high"]
+  },
+  {
+    id: "claude-sonnet-5-5",
+    name: "Claude Sonnet 5.5",
+    supportedThoughtLevels: ["low", "medium", "high"]
+  }
 ];
 
 const SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
@@ -114,11 +164,87 @@ export function parseAgyModelsOutput(stdout: string): {
   }
 
   return {
-    baseModels: baseMap.size > 0
-      ? Array.from(baseMap.entries()).map(([id, name]) => ({ id, name }))
-      : [...FALLBACK_BASE_MODELS],
+    baseModels:
+      baseMap.size > 0
+        ? Array.from(baseMap.entries()).map(([id, name]) => ({
+            id,
+            name,
+            supportedThoughtLevels: getSupportedThoughtLevels(id, fullModelIds)
+          }))
+        : FALLBACK_BASE_MODELS.map((m) => ({
+            ...m,
+            supportedThoughtLevels: m.supportedThoughtLevels ? [...m.supportedThoughtLevels] : undefined
+          })),
     fullModelIds
   };
+}
+
+/**
+ * Returns the valid ThoughtLevel list for a base or full model ID.
+ * Orchestrator models return `[]` (no effort tier); Claude 5.5 & Gemini 4 Carbon
+ * return `["low", "medium", "high"]` unless `knownFullIds` explicitly advertises `-xhigh`.
+ */
+export function getSupportedThoughtLevels(
+  modelId: string,
+  knownFullIds: string[] = []
+): ThoughtLevel[] {
+  const raw = String(modelId ?? "").trim();
+  if (!raw) return [...ALL_THOUGHT_LEVELS];
+  if (isCodexModel(raw)) return [...ALL_THOUGHT_LEVELS];
+
+  const parsed = parseModelAndThought(raw);
+  const base = (parsed?.model ?? raw).trim();
+  if (!base) return [...ALL_THOUGHT_LEVELS];
+  if (base.startsWith("gemini-pro-orchestrator")) {
+    return [];
+  }
+
+  if (knownFullIds.length > 0) {
+    const found = new Set<ThoughtLevel>();
+    let matchedExactWithoutTier = false;
+    for (const fid of knownFullIds) {
+      const p = parseModelAndThought(fid);
+      if (p?.model === base) {
+        if (p.thoughtLevel) found.add(p.thoughtLevel);
+        else if (fid.trim() === base) matchedExactWithoutTier = true;
+      }
+    }
+    if (found.size > 0) {
+      return ALL_THOUGHT_LEVELS.filter((lvl) => found.has(lvl));
+    }
+    if (matchedExactWithoutTier) {
+      return [];
+    }
+  }
+
+  if (base.startsWith("claude-") || base === "gemini-4-carbon") {
+    return ["low", "medium", "high"];
+  }
+  return [...ALL_THOUGHT_LEVELS];
+}
+
+/**
+ * Clamps a requested ThoughtLevel to one actually supported by `modelId`.
+ */
+export function clampThoughtLevel(
+  modelId: string,
+  desired: ThoughtLevel | undefined,
+  knownFullIds: string[] = []
+): ThoughtLevel {
+  const supported = getSupportedThoughtLevels(modelId, knownFullIds);
+  if (supported.length === 0) {
+    return "high";
+  }
+  if (desired && supported.includes(desired)) {
+    return desired;
+  }
+  if (desired === "xhigh" && supported.includes("high")) {
+    return "high";
+  }
+  if (supported.includes("high")) {
+    return "high";
+  }
+  return supported[supported.length - 1]!;
 }
 
 /**
@@ -131,29 +257,52 @@ export function resolveFullModelId(
 ): string {
   const clean = model.trim();
   if (!clean) return clean;
-  if (
-    isCodexModel(clean) ||
-    SUFFIX_RE.test(clean) ||
-    clean.startsWith("gemini-pro-orchestrator")
-  ) {
+  if (isCodexModel(clean)) return CODEX_MODEL_ID;
+  if (clean.startsWith("gemini-pro-orchestrator")) {
+    return clean;
+  }
+  if (SUFFIX_RE.test(clean)) {
+    if (knownFullIds.length === 0 || knownFullIds.includes(clean)) {
+      return clean;
+    }
+    const parsed = parseModelAndThought(clean);
+    if (parsed) {
+      return resolveFullModelId(
+        parsed.model,
+        parsed.thoughtLevel ?? thoughtLevel,
+        knownFullIds
+      );
+    }
     return clean;
   }
 
-  const candidates =
-    thoughtLevel === "xhigh"
-      ? [`${clean}-xhigh`, `${clean}-high`, `${clean}-medium`, `${clean}-low`]
-      : [`${clean}-${thoughtLevel}`, `${clean}-high`, `${clean}-medium`, `${clean}-low`];
+  const effectiveThought = clampThoughtLevel(clean, thoughtLevel, knownFullIds);
+  const orderedLevels: ThoughtLevel[] = [];
+  for (const lvl of [effectiveThought, "high", "medium", "low"] as ThoughtLevel[]) {
+    if (!orderedLevels.includes(lvl)) orderedLevels.push(lvl);
+  }
 
   if (knownFullIds.length > 0) {
     const knownSet = new Set(knownFullIds);
-    for (const c of candidates) {
-      if (knownSet.has(c)) return c;
+    for (const lvl of orderedLevels) {
+      const variants =
+        lvl === "xhigh"
+          ? [
+              `${clean}-xhigh`,
+              `${clean}-tiered-xhigh`,
+              `${clean}-max`,
+              `${clean}-tiered-max`
+            ]
+          : [`${clean}-${lvl}`, `${clean}-tiered-${lvl}`];
+      for (const candidate of variants) {
+        if (knownSet.has(candidate)) return candidate;
+      }
     }
     if (knownSet.has(clean)) return clean;
   }
 
   if (clean.startsWith("claude-") || clean === "gemini-4-carbon") {
-    return thoughtLevel === "xhigh" ? `${clean}-high` : `${clean}-${thoughtLevel}`;
+    return effectiveThought === "xhigh" ? `${clean}-high` : `${clean}-${effectiveThought}`;
   }
-  return `${clean}-${thoughtLevel}`;
+  return `${clean}-${effectiveThought}`;
 }

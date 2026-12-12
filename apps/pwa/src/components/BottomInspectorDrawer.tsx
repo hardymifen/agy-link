@@ -20,6 +20,7 @@ import {
   ArrowUpRight,
   Bot,
   Camera,
+  Check,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -31,6 +32,7 @@ import {
   Loader2,
   Maximize2,
   MessageSquare,
+  MessageSquarePlus,
   Minimize2,
   Monitor,
   Pause,
@@ -102,7 +104,15 @@ interface BottomInspectorDrawerProps {
   onOpenOverviewTab?: () => void;
   onOpenPickerTab: () => void;
   onOpenFileTab: (filePath: string, lineRange?: string) => void;
-  onRefreshFileTab?: (filePath: string, lineRange?: string) => Promise<void> | void;
+  onRefreshFileTab?: (
+    filePath: string,
+    lineRange?: string,
+    options?: { tail?: boolean }
+  ) => Promise<void> | void;
+  onSubmitArtifactFeedback?: (
+    artifactPath: string,
+    action: { approved: boolean; comment?: string }
+  ) => Promise<void>;
   onOpenWorkspaceReview: () => void;
   onOpenScreenTab: () => void;
   onOpenSubsessionTab?: (
@@ -242,13 +252,22 @@ function FileTabBody({
   visible,
   isLiveTaskRunning,
   onRefreshFileTab,
+  onSubmitArtifactFeedback,
   onOpenFileTab,
   onToast
 }: {
   tab: Extract<InspectorTab, { kind: "file" }>;
   visible: boolean;
   isLiveTaskRunning?: boolean;
-  onRefreshFileTab?: (filePath: string, lineRange?: string) => Promise<void> | void;
+  onRefreshFileTab?: (
+    filePath: string,
+    lineRange?: string,
+    options?: { tail?: boolean }
+  ) => Promise<void> | void;
+  onSubmitArtifactFeedback?: (
+    artifactPath: string,
+    action: { approved: boolean; comment?: string }
+  ) => Promise<void>;
   onOpenFileTab: (filePath: string, lineRange?: string) => void;
   onToast: (msg: string) => void;
 }) {
@@ -259,6 +278,13 @@ function FileTabBody({
     const p = (tab.file?.path || tab.path || "").replace(/\\/g, "/");
     return /\/\.system_generated\/tasks\/[^/]+$/i.test(p);
   }, [tab.file?.path, tab.path]);
+  const isBrainArtifact = useMemo(() => {
+    const p = (tab.file?.path || tab.path || "").replace(/\\/g, "/");
+    return p.includes("/brain/") && !p.includes("/.system_generated/") && /\.(md|markdown|html)$/i.test(p);
+  }, [tab.file?.path, tab.path]);
+  const [artifactCommentOpen, setArtifactCommentOpen] = useState(false);
+  const [artifactCommentText, setArtifactCommentText] = useState("");
+  const [submittingArtifact, setSubmittingArtifact] = useState(false);
   const [autoTail, setAutoTail] = useState(true);
   const [followBottom, setFollowBottom] = useState(true);
   const targetLineRef = useRef<HTMLDivElement>(null);
@@ -281,7 +307,7 @@ function FileTabBody({
     const timer = window.setInterval(() => {
       if (cancelled || tailInFlightRef.current || !tab.file) return;
       tailInFlightRef.current = true;
-      Promise.resolve(onRefreshFileTab(tab.file.path, tab.lineRange)).finally(() => {
+      Promise.resolve(onRefreshFileTab(tab.file.path, tab.lineRange, { tail: true })).finally(() => {
         tailInFlightRef.current = false;
       });
     }, 1000);
@@ -408,7 +434,7 @@ function FileTabBody({
             type="button"
             onClick={() => {
               setFollowBottom(true);
-              void onRefreshFileTab(file.path, tab.lineRange);
+              void onRefreshFileTab(file.path, tab.lineRange, { tail: true });
             }}
             aria-label="刷新日志"
             className="ios-press w-11 h-11 rounded-full flex items-center justify-center text-[var(--ios-blue)] shrink-0"
@@ -440,6 +466,82 @@ function FileTabBody({
           </button>
         )}
       </div>
+
+      {/* Brain Artifact Review & Proceed Bar */}
+      {isBrainArtifact && onSubmitArtifactFeedback && (
+        <div className="px-4 py-2 ios-hairline-b bg-[var(--fill-4)]/60 shrink-0 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="ios-footnote text-[var(--label-2)] truncate">
+              方案 / 产物文档审阅
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <IOSButton
+                variant="gray"
+                size="sm"
+                disabled={submittingArtifact}
+                onClick={() => setArtifactCommentOpen((v) => !v)}
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5" strokeWidth={2} />
+                批注反馈
+              </IOSButton>
+              <IOSButton
+                variant="filled"
+                size="sm"
+                disabled={submittingArtifact}
+                onClick={async () => {
+                  setSubmittingArtifact(true);
+                  try {
+                    await onSubmitArtifactFeedback(file.path, { approved: true });
+                    setArtifactCommentOpen(false);
+                    setArtifactCommentText("");
+                  } finally {
+                    setSubmittingArtifact(false);
+                  }
+                }}
+              >
+                {submittingArtifact ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" strokeWidth={2.4} />
+                )}
+                批准执行
+              </IOSButton>
+            </div>
+          </div>
+          {artifactCommentOpen && (
+            <div className="flex items-end gap-2">
+              <textarea
+                rows={2}
+                value={artifactCommentText}
+                onChange={(e) => setArtifactCommentText(e.target.value)}
+                placeholder="输入对此文档的修改意见…"
+                className="flex-1 min-w-0 rounded-[10px] bg-[var(--bg-grouped-2)] px-3 py-1.5 text-[14px] leading-[19px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none focus:outline-none ring-[0.5px] ring-inset ring-[var(--separator)]"
+              />
+              <IOSButton
+                variant="filled"
+                size="sm"
+                disabled={submittingArtifact || !artifactCommentText.trim()}
+                onClick={async () => {
+                  if (!artifactCommentText.trim()) return;
+                  setSubmittingArtifact(true);
+                  try {
+                    await onSubmitArtifactFeedback(file.path, {
+                      approved: false,
+                      comment: artifactCommentText.trim()
+                    });
+                    setArtifactCommentText("");
+                    setArtifactCommentOpen(false);
+                  } finally {
+                    setSubmittingArtifact(false);
+                  }
+                }}
+              >
+                发送
+              </IOSButton>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* File Content */}
       <div
@@ -1517,6 +1619,7 @@ export function BottomInspectorDrawer({
   onOpenPickerTab,
   onOpenFileTab,
   onRefreshFileTab,
+  onSubmitArtifactFeedback,
   onOpenWorkspaceReview,
   onOpenScreenTab,
   onOpenSubsessionTab,
@@ -2085,6 +2188,7 @@ export function BottomInspectorDrawer({
             return found ? Boolean(found.running) : undefined;
           })()}
           onRefreshFileTab={onRefreshFileTab}
+          onSubmitArtifactFeedback={onSubmitArtifactFeedback}
           onOpenFileTab={onOpenFileTab}
           onToast={onToast}
         />

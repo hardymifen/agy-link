@@ -196,7 +196,13 @@ function extractTextContent(raw: unknown): string {
 
 export function cleanUserInput(raw: string): string {
   const stripChannelTags = (s: string) =>
-    s.replace(/<AGY_LINK_CHANNEL>[\s\S]*?<\/AGY_LINK_CHANNEL>/g, "").trim();
+    s
+      .replace(/<AGY_LINK_CHANNEL>[\s\S]*?<\/AGY_LINK_CHANNEL>/g, "")
+      .replace(
+        /<AGY_LINK_ATTACHED_FILE\s+name="([^"\n>]+)">[\s\S]*?<\/AGY_LINK_ATTACHED_FILE>/g,
+        (_m, name: string) => `[已附文件: ${name.trim()}]`
+      )
+      .trim();
 
   const trimmed = raw.trim();
   if (!trimmed) return "";
@@ -1718,6 +1724,23 @@ export class BrainWatcher {
         return p;
       }
     }
+    // Match nested subdirectory inside a registered project root (prefer deepest match)
+    let bestNested: { proj: ProjectConfigInfo; len: number } | null = null;
+    for (const p of configs) {
+      for (const cand of p.paths) {
+        const candRes = path.resolve(cand);
+        if (
+          resolved.startsWith(candRes + path.sep) &&
+          (!bestNested || candRes.length > bestNested.len)
+        ) {
+          bestNested = { proj: p, len: candRes.length };
+        }
+      }
+    }
+    if (bestNested) {
+      return bestNested.proj;
+    }
+
     const { projectByPath } = this.readSqliteSnapshot();
     const fromDb = projectByPath.get(resolved);
     if (fromDb?.projectId) {
@@ -1726,6 +1749,26 @@ export class BrainWatcher {
         projectName: fromDb.projectName,
         projectPath: resolved,
         paths: [resolved]
+      };
+    }
+    let bestDb: { pathKey: string; entry: { projectId?: string; projectName: string } } | null =
+      null;
+    for (const [pKey, entry] of projectByPath.entries()) {
+      const candRes = path.resolve(pKey);
+      if (
+        entry.projectId &&
+        resolved.startsWith(candRes + path.sep) &&
+        (!bestDb || candRes.length > bestDb.pathKey.length)
+      ) {
+        bestDb = { pathKey: candRes, entry };
+      }
+    }
+    if (bestDb?.entry.projectId) {
+      return {
+        projectId: bestDb.entry.projectId,
+        projectName: bestDb.entry.projectName,
+        projectPath: bestDb.pathKey,
+        paths: [bestDb.pathKey]
       };
     }
     return null;
@@ -1805,14 +1848,28 @@ export class BrainWatcher {
             content.matchAll(/<USER_SETTINGS_CHANGE>([\s\S]*?)<\/USER_SETTINGS_CHANGE>/g)
           );
           for (const sc of scMatches) {
-            const toMatch = sc[1].match(
-              /changed setting\s+`Model Selection`\s+from\s+[^\n]+?\s+to\s+([^.\n<]+)(?:\.|\n|<|$)/i
+            const backtickMatch = sc[1].match(
+              /changed setting\s+`Model Selection`\s+from\s+(?:`[^`\n]+`|[^\n]+?)\s+to\s+`([^`\n]+)`/i
             );
-            if (toMatch?.[1]) {
-              const parsed = parseModelAndThought(toMatch[1]);
+            const plainMatch = !backtickMatch
+              ? sc[1].match(
+                  /changed setting\s+`Model Selection`\s+from\s+[^\n]+?\s+to\s+([^\n<]+?)(?:\.(?=\s|$|\n|<)|\n|<|$)/i
+                )
+              : null;
+            const rawTarget = (backtickMatch?.[1] ?? plainMatch?.[1] ?? "").trim();
+            if (rawTarget) {
+              const parsed = parseModelAndThought(rawTarget);
               if (parsed) {
+                const prevModel = model;
                 model = parsed.model;
-                if (parsed.thoughtLevel) thoughtLevel = parsed.thoughtLevel;
+                if (parsed.thoughtLevel) {
+                  thoughtLevel = parsed.thoughtLevel;
+                } else if (
+                  parsed.model.startsWith("gemini-pro-orchestrator") ||
+                  parsed.model !== prevModel
+                ) {
+                  thoughtLevel = undefined;
+                }
                 if (Number.isFinite(createdMs)) observedAtMs = createdMs;
               }
             }
@@ -1824,8 +1881,16 @@ export class BrainWatcher {
         ) {
           const parsed = parseModelAndThought(obj.model);
           if (parsed) {
+            const prevModel = model;
             model = parsed.model;
-            if (parsed.thoughtLevel) thoughtLevel = parsed.thoughtLevel;
+            if (parsed.thoughtLevel) {
+              thoughtLevel = parsed.thoughtLevel;
+            } else if (
+              parsed.model.startsWith("gemini-pro-orchestrator") ||
+              parsed.model !== prevModel
+            ) {
+              thoughtLevel = undefined;
+            }
             if (Number.isFinite(createdMs)) observedAtMs = createdMs;
           }
         }
@@ -1839,6 +1904,188 @@ export class BrainWatcher {
   invalidateSummariesCache(): void {
     this.sqliteGeneration++;
     this.sqliteCache = null;
+  }
+
+  /**
+   * Full-text search across Antigravity `conversations_fts` (with FTS5 MATCH + LIKE fallback)
+   * and disk brain transcripts when SQLite is absent. Returns map of `sessionId -> snippet`.
+   */
+  searchConversations(rawQuery: string, limit = 80): Map<string, string> {
+    const out = new Map<string, string>();
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return out;
+
+    const cleanSnippet = (raw: string | null | undefined, needle: string): string => {
+      const compact = String(raw ?? "")
+        .replace(/<[A-Z_]+>/g, " ")
+        .replace(/<\/[A-Z_]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!compact) return "";
+      const low = compact.toLowerCase();
+      const idx = low.indexOf(needle.toLowerCase());
+      if (idx < 0) return compact.slice(0, 120);
+      const start = Math.max(0, idx - 32);
+      const end = Math.min(compact.length, idx + needle.length + 72);
+      return `${start > 0 ? "…" : ""}${compact.slice(start, end)}${end < compact.length ? "…" : ""}`;
+    };
+
+    const dbPath = path.join(this.antigravityRoot, "conversation_summaries.db");
+    if (fs.existsSync(dbPath)) {
+      try {
+        const sqlite = require("node:sqlite") as {
+          DatabaseSync: new (
+            p: string,
+            opts?: { readOnly?: boolean }
+          ) => {
+            prepare: (sql: string) => { all: (...params: unknown[]) => unknown[] };
+            exec: (sql: string) => void;
+            close: () => void;
+          };
+        };
+        const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+        try {
+          db.exec("PRAGMA busy_timeout = 1200;");
+          const tokens = trimmed
+            .split(/\s+/)
+            .map((t) => t.replace(/"/g, '""').trim())
+            .filter(Boolean);
+          if (tokens.length > 0) {
+            const ftsExpr = tokens.map((t) => `"${t}"`).join(" AND ");
+            try {
+              const rows = db
+                .prepare(
+                  `SELECT conversation_id,
+                          snippet(conversations_fts, -1, '', '', ' … ', 18) AS hit_snippet
+                   FROM conversations_fts
+                   WHERE conversations_fts MATCH ?
+                   LIMIT ?`
+                )
+                .all(ftsExpr, Math.max(limit * 2, 40)) as Array<{
+                conversation_id: string;
+                hit_snippet: string | null;
+              }>;
+              for (const r of rows) {
+                if (out.size >= limit) break;
+                if (r.conversation_id && UUID_RE.test(r.conversation_id) && !out.has(r.conversation_id)) {
+                  out.set(r.conversation_id, cleanSnippet(r.hit_snippet, tokens[0]!));
+                }
+              }
+            } catch {
+              // Fall back to LIKE below
+            }
+          }
+
+          if (out.size < Math.min(limit, 20)) {
+            const escaped = trimmed.replace(/[\\%_]/g, "\\$&");
+            const pat = `%${escaped}%`;
+            try {
+              const likeRows = db
+                .prepare(
+                  `SELECT conversation_id, title, user_body, agent_body
+                   FROM conversations_fts
+                   WHERE title LIKE ? ESCAPE '\\'
+                      OR project LIKE ? ESCAPE '\\'
+                      OR workspace LIKE ? ESCAPE '\\'
+                      OR user_body LIKE ? ESCAPE '\\'
+                      OR agent_body LIKE ? ESCAPE '\\'
+                   LIMIT ?`
+                )
+                .all(pat, pat, pat, pat, pat, Math.max(limit * 2, 40)) as Array<{
+                conversation_id: string;
+                title: string | null;
+                user_body: string | null;
+                agent_body: string | null;
+              }>;
+              for (const r of likeRows) {
+                if (out.size >= limit) break;
+                if (!r.conversation_id || !UUID_RE.test(r.conversation_id) || out.has(r.conversation_id)) {
+                  continue;
+                }
+                const sourceText =
+                  (r.user_body && r.user_body.toLowerCase().includes(trimmed.toLowerCase())
+                    ? r.user_body
+                    : r.agent_body && r.agent_body.toLowerCase().includes(trimmed.toLowerCase())
+                      ? r.agent_body
+                      : r.title) ?? "";
+                out.set(r.conversation_id, cleanSnippet(sourceText, trimmed));
+              }
+            } catch {
+              // ignore if table absent
+            }
+          }
+        } finally {
+          db.close();
+        }
+      } catch {
+        // ignore sqlite failure and fall through to brainDir scan
+      }
+    }
+
+    // Also scan recent brain transcript files when out has room (covers CLI/tests or unindexed recent turns)
+    if (out.size < limit && fs.existsSync(this.brainDir)) {
+      try {
+        const needleLow = trimmed.toLowerCase();
+        const dirs: Array<{ id: string; mtimeMs: number; tPath: string }> = [];
+        for (const ent of fs.readdirSync(this.brainDir, { withFileTypes: true })) {
+          if (!ent.isDirectory() || !UUID_RE.test(ent.name) || out.has(ent.name)) continue;
+          const tPath = this.getTranscriptPath(ent.name);
+          if (!fs.existsSync(tPath)) continue;
+          try {
+            dirs.push({ id: ent.name, mtimeMs: fs.statSync(tPath).mtimeMs, tPath });
+          } catch {
+            // skip
+          }
+        }
+        dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const d of dirs.slice(0, 80)) {
+          if (out.size >= limit) break;
+          try {
+            const st = fs.statSync(d.tPath);
+            const maxBytes = 128 * 1024;
+            const offset = Math.max(0, st.size - maxBytes);
+            const len = st.size - offset;
+            if (len <= 0) continue;
+            const fd = fs.openSync(d.tPath, "r");
+            let chunk = "";
+            try {
+              const buf = Buffer.alloc(len);
+              fs.readSync(fd, buf, 0, len, offset);
+              chunk = buf.toString("utf8");
+            } finally {
+              fs.closeSync(fd);
+            }
+            if (!chunk.toLowerCase().includes(needleLow)) continue;
+            for (const ln of chunk.split("\n")) {
+              if (!ln.toLowerCase().includes(needleLow)) continue;
+              try {
+                const obj = JSON.parse(ln) as Record<string, unknown>;
+                const body =
+                  obj.type === "USER_INPUT"
+                    ? cleanUserInput(extractTextContent(obj.content))
+                    : typeof obj.content === "string"
+                      ? obj.content
+                      : typeof obj.response === "string"
+                        ? obj.response
+                        : "";
+                if (body && body.toLowerCase().includes(needleLow)) {
+                  out.set(d.id, cleanSnippet(body, trimmed));
+                  break;
+                }
+              } catch {
+                // ignore malformed jsonl line
+              }
+            }
+          } catch {
+            // ignore unreadable transcript
+          }
+        }
+      } catch {
+        // ignore directory scan error
+      }
+    }
+
+    return out;
   }
 
   private readSqliteSnapshot(): {

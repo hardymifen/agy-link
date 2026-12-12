@@ -27,6 +27,7 @@ import {
   X
 } from "lucide-react";
 import { getShortGroupLabel } from "../utils/usage-utils";
+import type { AgyLinkClient } from "../store/link-client";
 import {
   GlassMenu,
   IOSButton,
@@ -55,6 +56,7 @@ function isSessionUnread(s: SessionSummary, activeSessionId: string | null): boo
 interface SessionDrawerProps {
   open: boolean;
   mode?: "drawer" | "sidebar" | "page";
+  client?: AgyLinkClient | null;
   activeDeviceId?: string | null;
   sessions: SessionSummary[];
   activeSessionId: string | null;
@@ -147,6 +149,7 @@ interface SessionRowProps {
   unread: boolean;
   /** The agent in this conversation is blocked until the user approves or rejects something. */
   needsApproval: boolean;
+  searchSnippet?: string;
   highlighted: boolean;
   hoverOnlyMore: boolean;
   onOpen: () => void;
@@ -161,6 +164,7 @@ function SessionRow({
   session: s,
   unread,
   needsApproval,
+  searchSnippet,
   highlighted,
   hoverOnlyMore,
   onOpen,
@@ -322,6 +326,11 @@ function SessionRow({
                 <span>{formatListTime(s.updatedAt)}</span>
               </span>
             </span>
+            {searchSnippet && (
+              <span className="mt-[2px] block text-[13.5px] leading-[18px] text-[var(--ios-blue)] line-clamp-1">
+                {searchSnippet}
+              </span>
+            )}
             {secondary.length > 0 && (
               <span className="mt-[2px] flex items-center gap-1 min-w-0 text-[15px] leading-[20px] text-[var(--label-2)]">
                 <span className="truncate">
@@ -367,6 +376,7 @@ function SessionRow({
 export function SessionDrawer({
   open,
   mode = "drawer",
+  client = null,
   activeDeviceId = null,
   sessions,
   activeSessionId,
@@ -432,6 +442,53 @@ export function SessionDrawer({
     setQuery("");
   }, [activeDeviceId]);
 
+  const [remoteSearchState, setRemoteSearchState] = useState<{
+    query: string;
+    sessions: SessionSummary[];
+    snippets: Record<string, string>;
+  }>({ query: "", sessions: [], snippets: {} });
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed || trimmed.length < 2 || !client || !activeDeviceId || !deviceOnline) {
+      setRemoteSearchState((prev) =>
+        prev.query ? { query: "", sessions: [], snippets: {} } : prev
+      );
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void client
+        .call<{ sessions?: SessionSummary[]; snippets?: Record<string, string> }>(
+          activeDeviceId,
+          "session.search",
+          { query: trimmed },
+          8000
+        )
+        .then((res) => {
+          if (cancelled) return;
+          setRemoteSearchState({
+            query: trimmed.toLowerCase(),
+            sessions: Array.isArray(res.sessions) ? res.sessions : [],
+            snippets: res.snippets ?? {}
+          });
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setRemoteSearchState((prev) =>
+              prev.query === trimmed.toLowerCase()
+                ? prev
+                : { query: "", sessions: [], snippets: {} }
+            );
+          }
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, client, activeDeviceId, deviceOnline]);
+
   const createOptions = useMemo(() => {
     const map = new Map<
       string,
@@ -466,9 +523,30 @@ export function SessionDrawer({
     }
   }, [createOptions, defaultCwd]);
 
+  const activeSnippets = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return q && remoteSearchState.query === q ? remoteSearchState.snippets : {};
+  }, [query, remoteSearchState]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return sessions.filter((s) => {
+    const remoteMatchedIds =
+      q && remoteSearchState.query === q
+        ? new Set(remoteSearchState.sessions.map((s) => s.sessionId))
+        : null;
+
+    const combinedSessions: SessionSummary[] = [...sessions];
+    if (q && remoteSearchState.query === q && remoteSearchState.sessions.length > 0) {
+      const existingIds = new Set(sessions.map((s) => s.sessionId));
+      for (const rs of remoteSearchState.sessions) {
+        if (!existingIds.has(rs.sessionId)) {
+          existingIds.add(rs.sessionId);
+          combinedSessions.push(rs);
+        }
+      }
+    }
+
+    return combinedSessions.filter((s) => {
       if (tab === "archived") {
         if (!s.meta.archived) return false;
       } else {
@@ -484,10 +562,11 @@ export function SessionDrawer({
         s.title.toLowerCase().includes(q) ||
         (s.projectName ?? "").toLowerCase().includes(q) ||
         s.cwd.toLowerCase().includes(q) ||
-        s.sessionId.toLowerCase().includes(q)
+        s.sessionId.toLowerCase().includes(q) ||
+        Boolean(remoteMatchedIds?.has(s.sessionId))
       );
     });
-  }, [sessions, query, tab, showCliTemp, activeSessionId, effectiveReadingId]);
+  }, [sessions, query, tab, showCliTemp, activeSessionId, effectiveReadingId, remoteSearchState]);
 
   const unreadCount = useMemo(
     () =>
@@ -821,7 +900,7 @@ export function SessionDrawer({
           onChange={(e) => setQuery(e.target.value)}
           onFocus={() => setSearchFocused(true)}
           onBlur={() => setSearchFocused(false)}
-          placeholder="搜索"
+          placeholder="搜索标题、项目或对话内容"
           aria-label="搜索对话"
           className="flex-1 min-w-0 h-full bg-transparent outline-none border-0 text-[17px] leading-[22px] tracking-[-0.02em] text-[var(--label)] placeholder:text-[var(--label-2)] [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
         />
@@ -1029,6 +1108,7 @@ export function SessionDrawer({
                   session={s}
                   unread={unread}
                   needsApproval={Boolean(pendingApprovalSessionIds?.has(s.sessionId))}
+                  searchSnippet={activeSnippets[s.sessionId]}
                   highlighted={isSidebar && s.sessionId === activeSessionId}
                   hoverOnlyMore={isSidebar}
                   onOpen={() => openSession(s)}

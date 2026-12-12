@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { FilePreviewResult, WorkspaceEntry } from "@agy-link/protocol";
+import type {
+  FilePreviewResult,
+  WorkspaceEntry,
+  WorkspaceSearchEntry
+} from "@agy-link/protocol";
 
 const execFileAsync = promisify(execFile);
 
@@ -273,6 +277,133 @@ export class WorkspaceService {
     return entries.slice(0, 500);
   }
 
+  searchFiles(
+    rootDir: string,
+    rawQuery: string,
+    limit = 60
+  ): WorkspaceSearchEntry[] {
+    const safeRoot = assertSafePath(rootDir, this.getAllowedRoots());
+    const rootStat = fs.statSync(safeRoot);
+    if (!rootStat.isDirectory()) {
+      throw new Error("Not a directory");
+    }
+
+    const cappedLimit = Math.max(1, Math.min(limit, 120));
+    const query = rawQuery.trim().toLowerCase().replace(/\\/g, "/");
+    const queryParts = query.split("/").filter(Boolean);
+    const maxDepth = 8;
+    const maxCandidates = 4000;
+
+    const candidates: Array<{ entry: WorkspaceSearchEntry; score: number }> = [];
+    let visited = 0;
+
+    const scoreCandidate = (name: string, relPath: string, type: "dir" | "file"): number | null => {
+      if (!query) {
+        const depth = relPath.split("/").length;
+        return 100 - depth * 12 + (type === "file" ? 4 : 0);
+      }
+      const nameLow = name.toLowerCase();
+      const relLow = relPath.toLowerCase();
+      if (nameLow === query) return 1000 - relPath.length * 0.1;
+      if (nameLow.startsWith(query)) return 860 - relPath.length * 0.1;
+      if (relLow === query) return 840;
+      if (relLow.startsWith(query)) return 780 - relPath.length * 0.1;
+      if (nameLow.includes(query)) return 700 - nameLow.indexOf(query) * 2 - relPath.length * 0.1;
+      if (relLow.includes(query)) return 560 - relLow.indexOf(query) - relPath.length * 0.1;
+
+      if (queryParts.length > 1) {
+        let cursor = 0;
+        let allMatched = true;
+        for (const part of queryParts) {
+          const idx = relLow.indexOf(part, cursor);
+          if (idx < 0) {
+            allMatched = false;
+            break;
+          }
+          cursor = idx + part.length;
+        }
+        if (allMatched) {
+          return 440 - relPath.length * 0.1;
+        }
+      }
+      return null;
+    };
+
+    const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [
+      { dir: safeRoot, relPrefix: "", depth: 0 }
+    ];
+
+    while (queue.length > 0 && visited < maxCandidates) {
+      const current = queue.shift()!;
+      let dirents: fs.Dirent[];
+      try {
+        dirents = fs.readdirSync(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const d of dirents) {
+        if (visited >= maxCandidates) break;
+        if (d.name === ".DS_Store" || d.name === ".cache") continue;
+        if (d.isDirectory() && IGNORED_DIRS.has(d.name)) continue;
+
+        const fullPath = path.join(current.dir, d.name);
+        if (isSensitivePath(fullPath)) continue;
+
+        const relPath = current.relPrefix ? `${current.relPrefix}/${d.name}` : d.name;
+        try {
+          if (d.isDirectory()) {
+            visited++;
+            const sc = scoreCandidate(d.name, relPath, "dir");
+            if (sc !== null) {
+              candidates.push({
+                entry: {
+                  name: d.name,
+                  relativePath: relPath,
+                  path: fullPath,
+                  type: "dir"
+                },
+                score: sc - 5
+              });
+            }
+            if (current.depth + 1 < maxDepth) {
+              queue.push({
+                dir: fullPath,
+                relPrefix: relPath,
+                depth: current.depth + 1
+              });
+            }
+          } else if (d.isFile()) {
+            visited++;
+            const sc = scoreCandidate(d.name, relPath, "file");
+            if (sc !== null) {
+              const st = fs.statSync(fullPath);
+              candidates.push({
+                entry: {
+                  name: d.name,
+                  relativePath: relPath,
+                  path: fullPath,
+                  type: "file",
+                  size: st.size
+                },
+                score: sc
+              });
+            }
+          }
+        } catch {
+          // skip unreadable entry
+        }
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.entry.relativePath.localeCompare(b.entry.relativePath);
+    });
+
+    return candidates.slice(0, cappedLimit).map((c) => c.entry);
+  }
+
   readFile(filePath: string, maxBytes = 512 * 1024): {
     path: string;
     content: string;
@@ -311,6 +442,7 @@ export class WorkspaceService {
       extraAllowedRoots?: string[];
       maxTextBytes?: number;
       maxImageBytes?: number;
+      tail?: boolean;
     }
   ): FilePreviewResult {
     const normalized = normalizeLocalFilePath(rawPath);
@@ -356,16 +488,24 @@ export class WorkspaceService {
 
     const maxTextBytes = options?.maxTextBytes ?? 512 * 1024;
     const readLen = Math.min(st.size, maxTextBytes);
+    const readOffset =
+      options?.tail && st.size > maxTextBytes ? st.size - readLen : 0;
     const fd = fs.openSync(safeFile, "r");
     let content = "";
     try {
       const buf = Buffer.alloc(readLen);
-      fs.readSync(fd, buf, 0, readLen, 0);
+      fs.readSync(fd, buf, 0, readLen, readOffset);
       const checkSlice = buf.subarray(0, Math.min(4096, buf.length));
       if (checkSlice.includes(0)) {
         throw new Error(`暂不支持预览二进制文件 (${ext || "binary"})`);
       }
       content = buf.toString("utf8");
+      if (readOffset > 0) {
+        const firstNl = content.indexOf("\n");
+        if (firstNl >= 0 && firstNl < 512) {
+          content = content.slice(firstNl + 1);
+        }
+      }
     } finally {
       fs.closeSync(fd);
     }
@@ -430,9 +570,70 @@ export class WorkspaceService {
         ["diff", "--cached", "--no-color"],
         { cwd: safeDir, timeout: 10000, maxBuffer: 2 * 1024 * 1024 }
       );
+      let untrackedDiff = "";
+      try {
+        const { stdout: untrackedOut } = await execFileAsync(
+          "git",
+          ["ls-files", "-z", "--others", "--exclude-standard"],
+          { cwd: safeDir, timeout: 8000, maxBuffer: 512 * 1024 }
+        );
+        const untrackedPaths = untrackedOut
+          .split("\0")
+          .filter((s) => s.length > 0)
+          .slice(0, 25);
+        const allowedRoots = this.getAllowedRoots();
+        const chunks: string[] = [];
+        let budget = 80_000;
+        for (const rel of untrackedPaths) {
+          if (budget <= 0) break;
+          if (/[\r\n]/.test(rel)) continue;
+          const relPosix = rel.replace(/\\/g, "/");
+          const full = path.resolve(safeDir, rel);
+          if (!full.startsWith(safeDir + path.sep) || isSensitivePath(full)) continue;
+          try {
+            const lst = fs.lstatSync(full);
+            if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 64 * 1024) continue;
+            const verifiedFile = assertSafePath(full, allowedRoots);
+            if (lst.size === 0) {
+              const block = [
+                `diff --git a/${relPosix} b/${relPosix}`,
+                "new file mode 100644",
+                "--- /dev/null",
+                `+++ b/${relPosix}`
+              ].join("\n");
+              chunks.push(block);
+              budget -= block.length;
+              continue;
+            }
+            const buf = fs.readFileSync(verifiedFile);
+            if (buf.subarray(0, Math.min(4096, buf.length)).includes(0)) continue;
+            const rawText = buf.toString("utf8").replace(/\r\n/g, "\n");
+            const fileLines = rawText.endsWith("\n")
+              ? rawText.slice(0, -1).split("\n")
+              : rawText.split("\n");
+            const block = [
+              `diff --git a/${relPosix} b/${relPosix}`,
+              "new file mode 100644",
+              "--- /dev/null",
+              `+++ b/${relPosix}`,
+              `@@ -0,0 +1,${fileLines.length} @@`,
+              ...fileLines.map((ln) => `+${ln}`)
+            ].join("\n");
+            chunks.push(block);
+            budget -= block.length;
+          } catch {
+            // skip unreadable untracked file
+          }
+        }
+        untrackedDiff = chunks.join("\n");
+      } catch {
+        // ignore untracked scan failure
+      }
+
       const combined = [
         staged ? `# Staged Changes\n${staged}` : "",
-        unstaged ? `# Unstaged Changes\n${unstaged}` : ""
+        unstaged ? `# Unstaged Changes\n${unstaged}` : "",
+        untrackedDiff ? `# Untracked Files\n${untrackedDiff}` : ""
       ]
         .filter(Boolean)
         .join("\n\n");

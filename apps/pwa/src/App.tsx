@@ -13,7 +13,9 @@ import type {
   DeviceInfo,
   ExecPolicy,
   FilePreviewResult,
+  ModelOption,
   ModelUsageReport,
+  PromptFileAttachment,
   PromptImage,
   SessionConfigState,
   SessionMeta,
@@ -115,6 +117,11 @@ import {
   type DrawerSnap,
   type InspectorTab
 } from "./components/BottomInspectorDrawer";
+import {
+  formatArtifactApprovalMessage,
+  formatArtifactCommentMessage,
+  resolveSupportedThoughtLevelsForModel
+} from "./utils/artifact-utils";
 import type { TurnSummaryOption } from "./components/ReviewTabView";
 import {
   extractLiveTurnFileChanges,
@@ -157,7 +164,7 @@ function buildDraftSessionConfig(
         >)
     | null
     | undefined,
-  availableModels: Array<{ id: string; name: string }> = [],
+  availableModels: ModelOption[] = [],
   skills: SlashCommandItem[] = []
 ): SessionConfigState {
   const saved = loadDefaultModelPrefs(deviceId);
@@ -179,21 +186,33 @@ function buildDraftSessionConfig(
     model = "gemini-4-neon";
   }
 
+  const modelOpt = availableModels.find((m) => m.id === model);
+  const supported = resolveSupportedThoughtLevelsForModel(model, modelOpt);
+  const clampedThought: ThoughtLevel =
+    supported.length === 0
+      ? "high"
+      : supported.includes(preferredThought)
+        ? preferredThought
+        : supported.includes("high")
+          ? "high"
+          : supported[supported.length - 1]!;
+  const labelMap: Record<ThoughtLevel, string> = {
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "Extra"
+  };
+
   return {
     sessionId: "",
     model,
-    thoughtLevel: preferredThought,
-    execPolicy: preferredPolicy,
+    thoughtLevel: clampedThought,
+    execPolicy:
+      (model === "codex" || model.toLowerCase().startsWith("codex:")) && preferredPolicy === "ask"
+        ? "auto"
+        : preferredPolicy,
     availableModels,
-    availableThoughtLevels:
-      baseCfg?.availableThoughtLevels && baseCfg.availableThoughtLevels.length > 0
-        ? baseCfg.availableThoughtLevels
-        : [
-            { id: "low", name: "Low" },
-            { id: "medium", name: "Medium" },
-            { id: "high", name: "High" },
-            { id: "xhigh", name: "Extra" }
-          ],
+    availableThoughtLevels: supported.map((id) => ({ id, name: labelMap[id] ?? id })),
     availableCommands:
       baseCfg?.availableCommands && baseCfg.availableCommands.length > 0
         ? baseCfg.availableCommands
@@ -2069,7 +2088,12 @@ export function App() {
       case "tool_call":
       case "tool_call_update": {
         const tcId = String(rec.toolCallId ?? "tc");
-        const title = String(rec.title ?? rec.toolKind ?? "tool");
+        const explicitTitle =
+          typeof rec.title === "string" && rec.title.trim()
+            ? rec.title.trim()
+            : typeof rec.toolKind === "string" && rec.toolKind.trim()
+              ? rec.toolKind.trim()
+              : "";
         const status =
           (rec.status as "pending" | "running" | "completed" | "failed") ||
           (kind === "tool_call" ? "running" : "completed");
@@ -2082,7 +2106,7 @@ export function App() {
           if (idx >= 0) {
             existingTools[idx] = {
               ...existingTools[idx],
-              name: title || existingTools[idx].name,
+              name: explicitTitle || existingTools[idx].name,
               status,
               input: rec.rawInput ?? existingTools[idx].input,
               output: rec.rawOutput ?? rec.content ?? existingTools[idx].output
@@ -2090,7 +2114,7 @@ export function App() {
           } else {
             existingTools.push({
               id: tcId,
-              name: title,
+              name: explicitTitle || "tool",
               status,
               input: rec.rawInput,
               output: rec.rawOutput ?? rec.content
@@ -2116,12 +2140,80 @@ export function App() {
         }
         break;
       }
+      case "mode_update": {
+        const rawPolicy =
+          typeof rec.execPolicy === "string"
+            ? (rec.execPolicy as ExecPolicy)
+            : typeof rec.modeId === "string"
+              ? rec.modeId === "plan"
+                ? ("plan" as ExecPolicy)
+                : rec.modeId === "default" || rec.modeId === "ask" || rec.modeId === "accept-edits"
+                  ? ("ask" as ExecPolicy)
+                  : rec.modeId === "auto"
+                    ? ("auto" as ExecPolicy)
+                    : null
+              : null;
+        if (rawPolicy) {
+          setSessionConfig((prev) => {
+            if (!prev) return prev;
+            const next = { ...prev, execPolicy: rawPolicy };
+            sessionConfigRef.current = next;
+            return next;
+          });
+        }
+        break;
+      }
+      case "session_info": {
+        const newTitle = typeof rec.title === "string" ? rec.title.trim() : "";
+        if (newTitle && sid) {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.sessionId === sid && !s.meta.customTitle ? { ...s, title: newTitle } : s
+            )
+          );
+        }
+        break;
+      }
+      case "usage_update": {
+        const used = typeof rec.used === "number" ? rec.used : undefined;
+        const size = typeof rec.size === "number" ? rec.size : undefined;
+        if (used !== undefined || size !== undefined) {
+          setSessionConfig((prev) => {
+            if (!prev) return prev;
+            const next = { ...prev, contextUsage: { used, size } };
+            sessionConfigRef.current = next;
+            return next;
+          });
+        }
+        break;
+      }
       case "permission_auto_approved": {
         const title = String(rec.title ?? "操作");
         showToast(`全自动放行: ${title}`);
         break;
       }
       case "turn_done": {
+        const stopReason = typeof rec.stopReason === "string" ? rec.stopReason : "end_turn";
+        const isUncertain =
+          Boolean(rec.uncertain) ||
+          stopReason === "bridge_disconnected" ||
+          stopReason === "max_turn_time";
+        if (isUncertain && sid) {
+          const qKey = `${devId}::${sid}`;
+          const qItems = queuedPromptsRef.current[qKey] ?? [];
+          if (qItems.length > 0 && !queuePausedRef.current[qKey]) {
+            dirtyQueueKeysRef.current.add(qKey);
+            const nextPaused = { ...queuePausedRef.current, [qKey]: true };
+            queuePausedRef.current = nextPaused;
+            setQueuePausedByKey(nextPaused);
+            persistSessionQueue(qKey, qItems, true);
+          }
+          showToast(
+            stopReason === "bridge_disconnected"
+              ? "桌面连接中断，已暂停队列自动发送，请确认桌面端状态"
+              : "等待桌面轮询超时，已暂停队列自动发送"
+          );
+        }
         runningRef.current = false;
         setRunning(false);
         clearEmptyOptimisticPlaceholder(devId, sid);
@@ -2699,9 +2791,14 @@ export function App() {
     return res.config.sessionId;
   }
 
-  async function handleSendPrompt(text: string, images: PromptImage[]) {
+  async function handleSendPrompt(
+    text: string,
+    images: PromptImage[],
+    attachments?: PromptFileAttachment[]
+  ) {
     if (!client || !activeDevice) return;
-    if (!text.trim() && images.length === 0) return;
+    const validAttachments = attachments ?? [];
+    if (!text.trim() && images.length === 0 && validAttachments.length === 0) return;
 
     const devId = activeDevice.deviceId;
     let reqEpoch = contextEpochRef.current;
@@ -2824,13 +2921,19 @@ export function App() {
 
     const userMsgId = `user-${Date.now()}`;
     const optTurnId = `opt-turn-${Date.now()}`;
+    const attachmentTags = validAttachments.map((a) => `[已附文件: ${a.name}]`).join(" ");
+    const displayContent = attachmentTags
+      ? text.trim()
+        ? `${text}\n\n${attachmentTags}`
+        : attachmentTags
+      : text;
     lastPromptSentRef.current = { sessionId: sid, at: Date.now() };
     commitActiveMessages(devId, sid, (prev) => [
       ...prev,
       {
         id: userMsgId,
         role: "user",
-        content: text,
+        content: displayContent,
         images: images.length > 0 ? images : undefined,
         createdAt: new Date().toISOString()
       },
@@ -2861,6 +2964,7 @@ export function App() {
         sessionId: sid,
         text,
         images,
+        ...(validAttachments.length > 0 ? { attachments: validAttachments } : {}),
         cwd: sendTargetCwd
       });
     } catch (err) {
@@ -3051,10 +3155,29 @@ export function App() {
     const reqSeq = ++configUpdateSeqRef.current;
     const prevCfg = sessionConfigRef.current;
     if (prevCfg) {
+      const nextModel = patch.model ?? prevCfg.model;
+      const modelOpt = prevCfg.availableModels.find((m) => m.id === nextModel);
+      const supported = resolveSupportedThoughtLevelsForModel(nextModel, modelOpt, prevCfg);
+      const rawThought = patch.thoughtLevel ?? prevCfg.thoughtLevel;
+      const clampedThought: ThoughtLevel =
+        supported.length === 0
+          ? "high"
+          : supported.includes(rawThought)
+            ? rawThought
+            : supported.includes("high")
+              ? "high"
+              : supported[supported.length - 1]!;
+      const labelMap: Record<ThoughtLevel, string> = {
+        low: "Low",
+        medium: "Medium",
+        high: "High",
+        xhigh: "Extra"
+      };
       const optimisticCfg: SessionConfigState = {
         ...prevCfg,
-        ...(patch.model !== undefined ? { model: patch.model } : {}),
-        ...(patch.thoughtLevel !== undefined ? { thoughtLevel: patch.thoughtLevel } : {}),
+        model: nextModel,
+        thoughtLevel: clampedThought,
+        availableThoughtLevels: supported.map((id) => ({ id, name: labelMap[id] ?? id })),
         ...(patch.execPolicy !== undefined ? { execPolicy: patch.execPolicy } : {})
       };
       sessionConfigRef.current = optimisticCfg;
@@ -3401,14 +3524,19 @@ export function App() {
     return `${activeDevice.deviceId}::${activeSessionId ?? "__draft__"}`;
   }
 
-  function handleEnqueuePrompt(text: string, images: PromptImage[]) {
+  function handleEnqueuePrompt(
+    text: string,
+    images: PromptImage[],
+    attachments?: PromptFileAttachment[]
+  ) {
     const key = activeQueueKey();
     if (!key) return;
-    if (!text.trim() && images.length === 0) return;
+    if (!text.trim() && images.length === 0 && !(attachments && attachments.length > 0)) return;
     const item: QueuedPromptItem = {
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       text,
       images,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
       createdAt: new Date().toISOString()
     };
     dirtyQueueKeysRef.current.add(key);
@@ -3422,6 +3550,20 @@ export function App() {
       flushActiveSessionToCache();
     }
     showToast("已加入等待队列，可随时点击「推入」提前发送");
+  }
+
+  function handleUpdateQueuedPrompt(id: string, nextText: string) {
+    const key = activeQueueKey();
+    if (!key) return;
+    const list = queuedPromptsRef.current[key] ?? [];
+    if (!list.some((it) => it.id === id)) return;
+    dirtyQueueKeysRef.current.add(key);
+    const nextItems = list.map((it) => (it.id === id ? { ...it, text: nextText } : it));
+    const nextQueues = { ...queuedPromptsRef.current, [key]: nextItems };
+    queuedPromptsRef.current = nextQueues;
+    setQueuedPromptsByKey(nextQueues);
+    persistSessionQueue(key, nextItems, Boolean(queuePausedRef.current[key]));
+    showToast("已更新队列消息");
   }
 
   function handleRemoveQueuedPrompt(id: string) {
@@ -3489,7 +3631,7 @@ export function App() {
     persistSessionQueue(key, remaining, false);
 
     try {
-      await handleSendPrompt(target.text, target.images);
+      await handleSendPrompt(target.text, target.images, target.attachments);
       showToast("已推入当前对话");
     } catch (err) {
       // Restore back to front of queue if dispatch failed
@@ -4035,11 +4177,12 @@ export function App() {
     setActiveInspectorTabId(tabId);
     setInspectorSnap((s) => (s === "closed" ? "half" : s));
 
+    const isTaskLogPath = /\/\.system_generated\/tasks\/[^/]+$/i.test(normKey);
     try {
       const res = await client.call<FilePreviewResult>(
         devId,
         "file.preview",
-        { path: filePath, lineRange }
+        { path: filePath, lineRange, ...(isTaskLogPath ? { tail: true } : {}) }
       );
       if (
         contextEpochRef.current !== reqEpoch ||
@@ -4080,16 +4223,22 @@ export function App() {
     }
   }
 
-  async function handleRefreshFileTab(filePath: string, lineRange?: string) {
+  async function handleRefreshFileTab(
+    filePath: string,
+    lineRange?: string,
+    options?: { tail?: boolean }
+  ) {
     if (!client || !activeDevice || !activeOnline) return;
     const devId = activeDevice.deviceId;
     const normKey = normalizePathKey(filePath);
     const tabId = `file:${normKey}`;
     const reqEpoch = contextEpochRef.current;
+    const isTaskLogPath = /\/\.system_generated\/tasks\/[^/]+$/i.test(normKey);
     try {
       const res = await client.call<FilePreviewResult>(devId, "file.preview", {
         path: filePath,
-        lineRange
+        lineRange,
+        ...(options?.tail || isTaskLogPath ? { tail: true } : {})
       });
       if (
         contextEpochRef.current !== reqEpoch ||
@@ -4455,6 +4604,7 @@ export function App() {
           key={`sidebar-${activeDevice?.deviceId ?? "none"}`}
           open={true}
           mode="sidebar"
+          client={client}
           activeDeviceId={activeDevice?.deviceId ?? null}
           sessions={sessions}
           activeSessionId={activeSessionId}
@@ -4505,6 +4655,7 @@ export function App() {
             key={`page-${activeDevice.deviceId}`}
             open={true}
             mode="page"
+            client={client}
             activeDeviceId={activeDevice.deviceId}
             sessions={sessions}
             activeSessionId={activeSessionId}
@@ -4611,6 +4762,7 @@ export function App() {
             client={client}
             devices={devices}
             activeDevice={activeDevice}
+            desktopBridgeConnected={Boolean(deviceInfo?.desktopBridgeConnected)}
             presence={presence}
             relayConnected={relayConnected}
             activeSession={activeSession}
@@ -4673,6 +4825,7 @@ export function App() {
             queuePaused={currentQueuePaused}
             pushingQueueId={pushingQueueId}
             onEnqueuePrompt={handleEnqueuePrompt}
+            onUpdateQueuedPrompt={handleUpdateQueuedPrompt}
             onPushQueuedPrompt={handlePushQueuedPrompt}
             onRemoveQueuedPrompt={handleRemoveQueuedPrompt}
             onClearQueuedPrompts={handleClearQueuedPrompts}
@@ -4716,6 +4869,13 @@ export function App() {
           onOpenPickerTab={handleOpenPickerTab}
           onOpenFileTab={stableOpenFile}
           onRefreshFileTab={handleRefreshFileTab}
+          onSubmitArtifactFeedback={async (artifactPath, action) => {
+            const msg = action.approved
+              ? formatArtifactApprovalMessage(artifactPath, action.comment)
+              : formatArtifactCommentMessage(artifactPath, action.comment ?? "");
+            await handleSendPrompt(msg, []);
+            showToast(action.approved ? "已批准执行该方案" : "已发送文档修改意见");
+          }}
           onOpenWorkspaceReview={handleOpenWorkspaceReview}
           onOpenScreenTab={() => void handleQuickScreenshot()}
           onOpenSubsessionTab={handleOpenSubsessionTab}

@@ -107,6 +107,8 @@ export function parseUnifiedGitDiff(
   let currentHunk: TurnDiffHunk | null = null;
   let oldLn = 1;
   let newLn = 1;
+  let oldRemaining: number | null = null;
+  let newRemaining: number | null = null;
 
   const normalizeRepoFile = (rel: string): string => {
     const cleanRel = rel.replace(/^([ab])\//, "").trim();
@@ -118,6 +120,10 @@ export function parseUnifiedGitDiff(
   };
 
   for (const line of lines) {
+    if (line.startsWith("# ")) {
+      currentHunk = null;
+      continue;
+    }
     if (line.startsWith("diff --git ")) {
       const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
       const rel = m?.[2] ?? line.slice("diff --git ".length).trim();
@@ -152,9 +158,11 @@ export function parseUnifiedGitDiff(
     }
 
     if (line.startsWith("@@") && currentFile) {
-      const m = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
       oldLn = m ? Number.parseInt(m[1], 10) : 1;
-      newLn = m ? Number.parseInt(m[2], 10) : 1;
+      oldRemaining = m ? (m[2] !== undefined ? Number.parseInt(m[2], 10) : 1) : null;
+      newLn = m ? Number.parseInt(m[3], 10) : 1;
+      newRemaining = m ? (m[4] !== undefined ? Number.parseInt(m[4], 10) : 1) : null;
       currentHunk = {
         oldStart: oldLn,
         newStart: newLn,
@@ -176,6 +184,7 @@ export function parseUnifiedGitDiff(
         text: line.slice(1)
       });
       currentFile.added++;
+      if (newRemaining !== null) newRemaining--;
     } else if (line.startsWith("-")) {
       currentHunk.lines.push({
         type: "del",
@@ -183,13 +192,25 @@ export function parseUnifiedGitDiff(
         text: line.slice(1)
       });
       currentFile.removed++;
+      if (oldRemaining !== null) oldRemaining--;
     } else if (line.startsWith(" ") || line === "") {
+      if (
+        line === "" &&
+        oldRemaining !== null &&
+        newRemaining !== null &&
+        oldRemaining <= 0 &&
+        newRemaining <= 0
+      ) {
+        continue;
+      }
       currentHunk.lines.push({
         type: "context",
         oldLine: oldLn++,
         newLine: newLn++,
         text: line.startsWith(" ") ? line.slice(1) : ""
       });
+      if (oldRemaining !== null) oldRemaining--;
+      if (newRemaining !== null) newRemaining--;
     }
   }
 
@@ -307,6 +328,29 @@ export function extractLiveTurnFileChanges(
 
   for (const tc of toolCalls) {
     const toolName = tc.name.toLowerCase();
+    if (toolName === "file changes" || toolName === "file_change") {
+      if (tc.status === "failed") continue;
+      const parsedChanges = unwrapArg(tc.input ?? tc.output);
+      if (Array.isArray(parsedChanges)) {
+        for (const ch of parsedChanges) {
+          if (!ch || typeof ch !== "object") continue;
+          const rec = ch as Record<string, unknown>;
+          const p = typeof rec.path === "string" ? rec.path.trim() : "";
+          if (!p) continue;
+          const kind = typeof rec.kind === "string" ? rec.kind.toLowerCase() : "";
+          const entry = ensure(p, kind === "add" || kind === "create");
+          if (typeof rec.diff === "string" && rec.diff.trim()) {
+            const parsedDiff = parseUnifiedGitDiff(rec.diff);
+            if (parsedDiff[0]) {
+              entry.added += parsedDiff[0].added;
+              entry.removed += parsedDiff[0].removed;
+              entry.hunks.push(...parsedDiff[0].hunks);
+            }
+          }
+        }
+      }
+      continue;
+    }
     if (!EDIT_TOOL_SET.has(toolName)) continue;
     const outputStr = typeof tc.output === "string" ? tc.output : "";
     if (tc.status === "failed" || /^Encountered error/i.test(outputStr.trim())) {

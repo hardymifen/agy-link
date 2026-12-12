@@ -3,9 +3,11 @@ import type {
   AudioTranscribeResult,
   ConversationOverview,
   ExecPolicy,
+  ExecutionChannel,
   ModelOption,
   ModelUsageReport,
   PermissionRequestEvent,
+  PromptFileAttachment,
   PromptImage,
   SessionConfigState,
   SessionMeta,
@@ -14,7 +16,8 @@ import type {
   ThoughtLevel,
   TranscriptItem,
   TurnFileChange,
-  WorkspaceEntry
+  WorkspaceEntry,
+  WorkspaceSearchEntry
 } from "@agy-link/protocol";
 import {
   Archive,
@@ -34,6 +37,7 @@ import {
   Ellipsis,
   FileCode2,
   FileDiff,
+  FileText,
   FolderOpen,
   GitBranch,
   ImagePlus,
@@ -46,6 +50,7 @@ import {
   Mic,
   Monitor,
   PanelBottom,
+  Paperclip,
   Pencil,
   Pin,
   Play,
@@ -71,6 +76,7 @@ import {
   getFileBadge
 } from "../utils/diff-utils";
 import { parseBtwPrompt } from "../utils/btw-utils";
+import { resolveSupportedThoughtLevelsForModel } from "../utils/artifact-utils";
 import {
   formatModelDisplayName,
   pickCodexModelSlugFromGroupModels
@@ -118,18 +124,23 @@ import {
 import {
   ApprovalChip,
   ArtifactChips,
+  ArtifactReviewCards,
   SubagentCalloutCards,
   TurnFocusLine,
   TurnProcess,
   TurnStepsCard,
+  formatArtifactApprovalMessage,
+  formatArtifactCommentMessage,
   getAskQuestionCalls,
-  parseApprovalMessage
+  parseApprovalMessage,
+  parseArtifactFeedbackMessage
 } from "./TurnProcess";
 
 export interface QueuedPromptItem {
   id: string;
   text: string;
   images: PromptImage[];
+  attachments?: PromptFileAttachment[];
   createdAt: string;
 }
 
@@ -195,6 +206,7 @@ interface ChatViewProps {
   client: AgyLinkClient;
   devices: PairedDevice[];
   activeDevice: PairedDevice | null;
+  desktopBridgeConnected?: boolean;
   presence: Record<string, DevicePresence>;
   relayConnected: boolean;
   activeSession: SessionSummary | null;
@@ -232,12 +244,21 @@ interface ChatViewProps {
   onOpenPair: () => void;
   onNewSession: () => Promise<void> | void;
   onQuickScreenshot: () => void;
-  onSendPrompt: (text: string, images: PromptImage[]) => Promise<void>;
+  onSendPrompt: (
+    text: string,
+    images: PromptImage[],
+    attachments?: PromptFileAttachment[]
+  ) => Promise<void>;
   onAskSideQuestion?: (question: string, images: PromptImage[]) => Promise<void>;
   queuedMessages?: QueuedPromptItem[];
   queuePaused?: boolean;
   pushingQueueId?: string | null;
-  onEnqueuePrompt?: (text: string, images: PromptImage[]) => void;
+  onEnqueuePrompt?: (
+    text: string,
+    images: PromptImage[],
+    attachments?: PromptFileAttachment[]
+  ) => void;
+  onUpdateQueuedPrompt?: (id: string, text: string) => void;
   onPushQueuedPrompt?: (id: string) => Promise<void>;
   onRemoveQueuedPrompt?: (id: string) => void;
   onClearQueuedPrompts?: () => void;
@@ -340,23 +361,80 @@ function splitInlineThoughts(
   return { cleanContent, combinedThinking };
 }
 
+const MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024;
+
+async function readTextAttachmentFile(file: File): Promise<PromptFileAttachment> {
+  if (file.size > MAX_TEXT_ATTACHMENT_BYTES) {
+    throw new Error(`文件「${file.name}」超过 256KB 上限，请改用 @引用项目文件`);
+  }
+  const buf = await file.arrayBuffer();
+  const sample = new Uint8Array(buf, 0, Math.min(4096, buf.byteLength));
+  for (let i = 0; i < sample.length; i++) {
+    if (sample[i] === 0) {
+      throw new Error(`文件「${file.name}」包含二进制字节，仅支持附加文本或代码文件`);
+    }
+  }
+  const content = new TextDecoder("utf-8").decode(buf);
+  return {
+    name: file.name || "attachment.txt",
+    mimeType: file.type || "text/plain",
+    content,
+    size: file.size
+  };
+}
+
+export { resolveSupportedThoughtLevelsForModel };
+
 type MenuAnchor = { x: number; y: number; bottom?: number };
 
-const DEFAULT_MODELS = [
-  { id: "gemini-4-neon", name: "Gemini 4 Neon" },
-  { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
-  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
-  { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
-  { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
-  { id: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5" },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }
+const DEFAULT_MODELS: ModelOption[] = [
+  {
+    id: "gemini-4-neon",
+    name: "Gemini 4 Neon",
+    supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+  },
+  {
+    id: "gemini-4-carbon",
+    name: "Gemini 4 Carbon",
+    supportedThoughtLevels: ["low", "medium", "high"]
+  },
+  {
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
+    supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+  },
+  {
+    id: "gemini-pro-orchestrator-neon",
+    name: "Orchestrator (Neon)",
+    supportedThoughtLevels: []
+  },
+  {
+    id: "gemini-pro-orchestrator",
+    name: "Orchestrator (Carbon)",
+    supportedThoughtLevels: []
+  },
+  {
+    id: "gemini-pro-orchestrator-argon",
+    name: "Orchestrator (Argon)",
+    supportedThoughtLevels: []
+  },
+  {
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5",
+    supportedThoughtLevels: ["low", "medium", "high"]
+  },
+  {
+    id: "claude-sonnet-5-5",
+    name: "Claude Sonnet 5.5",
+    supportedThoughtLevels: ["low", "medium", "high"]
+  }
 ];
 
 export function ChatView({
   client,
   devices,
   activeDevice,
+  desktopBridgeConnected = false,
   presence,
   relayConnected,
   activeSession,
@@ -396,6 +474,7 @@ export function ChatView({
   queuePaused = false,
   pushingQueueId = null,
   onEnqueuePrompt,
+  onUpdateQueuedPrompt,
   onPushQueuedPrompt,
   onRemoveQueuedPrompt,
   onClearQueuedPrompts,
@@ -425,9 +504,12 @@ export function ChatView({
 }: ChatViewProps) {
   const [text, setText] = useState("");
   const [images, setImages] = useState<PromptImage[]>([]);
+  const [attachments, setAttachments] = useState<PromptFileAttachment[]>([]);
   const [slashOpen, setSlashOpen] = useState(false);
   const [mentionOpen, setMentionOpen] = useState(false);
-  const [mentionEntries, setMentionEntries] = useState<WorkspaceEntry[]>([]);
+  const [mentionEntries, setMentionEntries] = useState<WorkspaceSearchEntry[]>([]);
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState("");
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelMoreOpen, setModelMoreOpen] = useState(false);
@@ -468,6 +550,7 @@ export function ChatView({
   } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const docInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -498,7 +581,7 @@ export function ChatView({
       deviceOnline &&
       !sending &&
       !loadingSession &&
-      (text.trim().length > 0 || images.length > 0)
+      (text.trim().length > 0 || images.length > 0 || attachments.length > 0)
   );
 
   // Periodic tick every 30s so relative timestamps ("4m ago") stay current
@@ -626,6 +709,8 @@ export function ChatView({
     setSubmittingQuestionId(null);
     setLocalAnswers({});
     setCopiedMsgId(null);
+    setEditingQueueId(null);
+    setEditingQueueText("");
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [activeSession?.sessionId]);
@@ -695,16 +780,57 @@ export function ChatView({
   const liveActivityDetail =
     runningSubagents[0]?.role || runningTasks[0]?.title || runningTasks[0]?.taskId || "";
 
-  // Fetch workspace files when `@` mention palette opens
+  const mentionQuery = useMemo(() => {
+    const atMatch = text.match(/(?:^|\s)@([^\s@]*)$/);
+    return atMatch ? atMatch[1] : "";
+  }, [text]);
+
+  // Search workspace files recursively when `@` mention palette opens or query changes
   useEffect(() => {
     if (!mentionOpen || !activeDevice || !deviceOnline || !projectDir) return;
-    void client
-      .call<{ entries: WorkspaceEntry[] }>(activeDevice.deviceId, "workspace.tree", {
-        path: projectDir
-      })
-      .then((res) => setMentionEntries(res.entries))
-      .catch(() => setMentionEntries([]));
-  }, [mentionOpen, client, activeDevice?.deviceId, deviceOnline, projectDir]);
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void client
+        .call<{ entries: WorkspaceSearchEntry[] }>(
+          activeDevice.deviceId,
+          "workspace.searchFiles",
+          {
+            path: projectDir,
+            query: mentionQuery,
+            limit: 45
+          }
+        )
+        .then((res) => {
+          if (!cancelled) setMentionEntries(res.entries ?? []);
+        })
+        .catch(() => {
+          // Fallback to top-level workspace.tree if talking to an older daemon build
+          void client
+            .call<{ entries: WorkspaceEntry[] }>(activeDevice.deviceId, "workspace.tree", {
+              path: projectDir
+            })
+            .then((res) => {
+              if (cancelled) return;
+              const qLow = mentionQuery.toLowerCase();
+              setMentionEntries(
+                (res.entries ?? [])
+                  .filter((e) => !qLow || e.name.toLowerCase().includes(qLow))
+                  .map((e) => ({
+                    ...e,
+                    relativePath: e.name
+                  }))
+              );
+            })
+            .catch(() => {
+              if (!cancelled) setMentionEntries([]);
+            });
+        });
+    }, mentionQuery ? 110 : 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mentionOpen, mentionQuery, client, activeDevice?.deviceId, deviceOnline, projectDir]);
 
   function triggerLoadMoreHistory() {
     if (
@@ -806,11 +932,7 @@ export function ChatView({
     }
   }, [slashOpen, filteredCommands.length]);
 
-  const filteredMentions = useMemo(() => {
-    const atMatch = text.match(/@([^\s@]*)$/);
-    const q = atMatch ? atMatch[1].toLowerCase() : "";
-    return mentionEntries.filter((e) => !q || e.name.toLowerCase().includes(q));
-  }, [mentionEntries, text]);
+  const filteredMentions = mentionEntries;
 
   useEffect(() => {
     if (mentionOpen && mentionScrollRef.current) {
@@ -1144,7 +1266,7 @@ export function ChatView({
     }
   }
 
-  async function handleFiles(files: FileList | null) {
+  async function handleFiles(files: FileList | File[] | null) {
     if (!files || files.length === 0) return;
     try {
       const compressed: PromptImage[] = [];
@@ -1157,18 +1279,66 @@ export function ChatView({
     }
   }
 
+  async function handleDocFiles(files: FileList | File[] | null) {
+    if (!files || files.length === 0) return;
+    const imgBatch: File[] = [];
+    const docBatch: File[] = [];
+    for (const f of Array.from(files)) {
+      if (f.type.startsWith("image/")) imgBatch.push(f);
+      else docBatch.push(f);
+    }
+    if (imgBatch.length > 0) {
+      await handleFiles(imgBatch);
+    }
+    if (docBatch.length === 0) return;
+    try {
+      const parsed: PromptFileAttachment[] = [];
+      for (const f of docBatch.slice(0, 6)) {
+        parsed.push(await readTextAttachmentFile(f));
+      }
+      setAttachments((prev) => {
+        const map = new Map(prev.map((p) => [p.name, p]));
+        for (const item of parsed) map.set(item.name, item);
+        return Array.from(map.values()).slice(0, 6);
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "读取附加文件失败");
+    }
+  }
+
+  function handleComposerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const it = dt.items[i];
+        if (it && it.kind === "file") {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    } else if (dt.files && dt.files.length > 0) {
+      files.push(...Array.from(dt.files));
+    }
+    if (files.length === 0) return;
+    e.preventDefault();
+    void handleDocFiles(files);
+  }
+
   async function handleSend() {
     if (!canSendNow || sendingRef.current) return;
     const btw = parseBtwPrompt(text);
-    if (btw.isBtw && !btw.question && images.length === 0) {
+    if (btw.isBtw && !btw.question && images.length === 0 && attachments.length === 0) {
       onToast("请输入旁路问题内容，例如：/btw 这段逻辑有风险吗？");
       return;
     }
     // /btw bypasses waiting queue unconditionally so parallel side questions never wait behind main turn
     if (running && !hasPendingAskQuestion && !btw.isBtw && onEnqueuePrompt) {
-      onEnqueuePrompt(text, images);
+      onEnqueuePrompt(text, images, attachments.length > 0 ? attachments : undefined);
       setText("");
       setImages([]);
+      setAttachments([]);
       setSlashOpen(false);
       setMentionOpen(false);
       setAttachOpen(false);
@@ -1181,8 +1351,10 @@ export function ChatView({
     const originContextKey = activeContextKeyRef.current;
     const outText = text;
     const outImages = images;
+    const outAttachments = attachments;
     setText("");
     setImages([]);
+    setAttachments([]);
     setSlashOpen(false);
     setMentionOpen(false);
     setAttachOpen(false);
@@ -1191,15 +1363,26 @@ export function ChatView({
     isNearBottomRef.current = true;
     try {
       if (btw.isBtw && onAskSideQuestion) {
-        await onAskSideQuestion(btw.question, outImages);
+        const sideQ =
+          outAttachments.length > 0
+            ? `${btw.question}\n\n${outAttachments
+                .map((a) => `\`\`\`${a.name}\n${a.content.slice(0, 40_000)}\n\`\`\``)
+                .join("\n\n")}`
+            : btw.question;
+        await onAskSideQuestion(sideQ, outImages);
       } else {
-        await onSendPrompt(outText, outImages);
+        await onSendPrompt(
+          outText,
+          outImages,
+          outAttachments.length > 0 ? outAttachments : undefined
+        );
       }
     } catch (err) {
       // Restore unsent draft only if still on the exact same context and user hasn't typed a new draft
       if (activeContextKeyRef.current === originContextKey) {
         setText((cur) => (cur.trim().length > 0 ? cur : outText));
         setImages((cur) => (cur.length > 0 ? cur : outImages));
+        setAttachments((cur) => (cur.length > 0 ? cur : outAttachments));
       }
       onToast(err instanceof Error ? err.message : "发送失败");
     } finally {
@@ -1238,20 +1421,78 @@ export function ChatView({
   const shortModel = activeModelName
     .replace(/^Gemini\s+/i, "")
     .replace(/^Claude\s+/i, "");
+  const effectiveChannel: ExecutionChannel = isCodexActive
+    ? "codex"
+    : (sessionConfig?.executionChannel ??
+      (desktopBridgeConnected && (!activeSession || activeSession.source !== "acp")
+        ? "desktop"
+        : "acp"));
+  const supportsMobileApproval = effectiveChannel === "acp";
+  const effectivePolicy: ExecPolicy =
+    !supportsMobileApproval && sessionConfig?.execPolicy === "ask"
+      ? "auto"
+      : (sessionConfig?.execPolicy ?? "auto");
+  const execPolicyOptions: Array<{
+    value: ExecPolicy;
+    label: string;
+    disabled?: boolean;
+    title?: string;
+  }> = [
+    { value: "auto", label: "全自动" },
+    {
+      value: "ask",
+      label: "交互审批",
+      disabled: !supportsMobileApproval,
+      title: !supportsMobileApproval
+        ? effectiveChannel === "codex"
+          ? "Codex 非交互 CLI 不支持手机端逐条审批弹窗，仅支持全自动或只读规划 (-s read-only)"
+          : "桌面直连通道暂不支持转发工具权限弹窗至手机，可在全自动与只读规划间切换"
+        : undefined
+    },
+    { value: "plan", label: "只读规划" }
+  ];
+
+  const supportedThoughtLevels = useMemo(
+    () => resolveSupportedThoughtLevelsForModel(activeModelId, activeModelOpt, sessionConfig),
+    [activeModelId, activeModelOpt, sessionConfig]
+  );
+  const supportedThoughtOptions = useMemo(() => {
+    const labelMap: Record<ThoughtLevel, string> = {
+      low: "Low",
+      medium: "Med",
+      high: "High",
+      xhigh: "XHigh"
+    };
+    return supportedThoughtLevels.map((lvl) => ({
+      value: lvl,
+      label: labelMap[lvl] ?? lvl
+    }));
+  }, [supportedThoughtLevels]);
+  const effectiveThoughtValue: ThoughtLevel =
+    supportedThoughtLevels.length === 0
+      ? "high"
+      : supportedThoughtLevels.includes(sessionConfig?.thoughtLevel ?? "high")
+        ? (sessionConfig?.thoughtLevel ?? "high")
+        : supportedThoughtLevels.includes("high")
+          ? "high"
+          : supportedThoughtLevels[supportedThoughtLevels.length - 1]!;
+
   const policyLabel =
-    sessionConfig?.execPolicy === "ask"
+    effectivePolicy === "ask"
       ? "审批"
-      : sessionConfig?.execPolicy === "plan"
+      : effectivePolicy === "plan"
         ? "只读"
         : "全自动";
   const thoughtShortLabel =
-    sessionConfig?.thoughtLevel === "low"
-      ? "Low"
-      : sessionConfig?.thoughtLevel === "medium"
-        ? "Med"
-        : sessionConfig?.thoughtLevel === "xhigh"
-          ? "XHigh"
-          : "High";
+    supportedThoughtLevels.length === 0
+      ? null
+      : effectiveThoughtValue === "low"
+        ? "Low"
+        : effectiveThoughtValue === "medium"
+          ? "Med"
+          : effectiveThoughtValue === "xhigh"
+            ? "XHigh"
+            : "High";
 
 
   const sessionTitle =
@@ -1260,7 +1501,8 @@ export function ChatView({
     (draftProjectName ? `新对话 · ${draftProjectName}` : "新对话");
   const deviceOffline = !activeDevice || !deviceOnline;
   const canOpenConfig = Boolean(activeDevice && deviceOnline && !loadingSession);
-  const hasDraftContent = text.trim().length > 0 || images.length > 0;
+  const hasDraftContent =
+    text.trim().length > 0 || images.length > 0 || attachments.length > 0;
   const lowestQuota = getLowestQuotaFraction(modelUsage);
   const backDot: "running" | "unread" | null = hasOtherRunning
     ? "running"
@@ -1318,8 +1560,33 @@ export function ChatView({
       setLocalAnswers((prev) => ({ ...prev, [toolCallId]: message }));
     } catch (err) {
       onToast(err instanceof Error ? err.message : "提交回答失败");
+      throw err;
     } finally {
       setSubmittingQuestionId(null);
+    }
+  }
+
+  async function submitArtifactApprove(artifactPath: string) {
+    isNearBottomRef.current = true;
+    const msg = formatArtifactApprovalMessage(artifactPath);
+    try {
+      await onSendPrompt(msg, []);
+      onToast("已批准执行该方案");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "发送批准指令失败");
+      throw err;
+    }
+  }
+
+  async function submitArtifactComment(artifactPath: string, comment: string) {
+    isNearBottomRef.current = true;
+    const msg = formatArtifactCommentMessage(artifactPath, comment);
+    try {
+      await onSendPrompt(msg, []);
+      onToast("已发送文档修改意见");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "发送修改意见失败");
+      throw err;
     }
   }
 
@@ -1603,12 +1870,12 @@ export function ChatView({
         </div>
       )}
 
-      {/* Brain mirror banner */}
-      {activeSession && activeSession.source === "brain" && (
+      {/* Brain mirror banner (only shown when Desktop Sidecar is offline and ACP manual takeover is needed) */}
+      {activeSession && activeSession.source === "brain" && !desktopBridgeConnected && (
         <div className="ios-hairline-b px-4 py-2 bg-[var(--bg-system)] flex items-center justify-between gap-3 shrink-0">
           <span className="flex items-center gap-1.5 ios-subhead text-[var(--label-2)] min-w-0">
             <Laptop className="w-4 h-4 shrink-0 text-[var(--ios-blue)]" />
-            <span className="truncate">只读镜像桌面会话 · 发消息即自动接力</span>
+            <span className="truncate">桌面离线会话 · 发消息即通过 ACP 接力</span>
           </span>
           <IOSButton
             variant="filled"
@@ -1892,11 +2159,12 @@ export function ChatView({
               running && idx === messages.length - 1 && m.role === "assistant";
 
             if (m.role === "user") {
-              const approval = parseApprovalMessage(m.content);
-              const bubbleText = approval ? approval.extraText.trim() : cleanContent;
+              const feedbackMeta = parseArtifactFeedbackMessage(m.content);
+              const approval = feedbackMeta?.approved ? parseApprovalMessage(m.content) : null;
+              const bubbleText = feedbackMeta ? feedbackMeta.extraText.trim() : cleanContent;
               const parsedSkills = parsePromptSkills(bubbleText, commandMap);
               return (
-                <div key={m.id} className="flex flex-col items-end gap-1.5">
+                <div key={m.id} className="group flex flex-col items-end gap-1.5">
                   {m.images && m.images.length > 0 && (
                     <div className="flex flex-wrap justify-end gap-1.5 max-w-[80%]">
                       {m.images.map((img, i) => {
@@ -1925,6 +2193,20 @@ export function ChatView({
                       onOpenFile={onOpenFile}
                     />
                   )}
+                  {feedbackMeta && !feedbackMeta.approved && (
+                    <span className="inline-flex max-w-full items-center gap-1.5 min-h-[30px] pl-2.5 pr-3 py-1 rounded-full bg-[var(--fill-4)] text-[14px] leading-[19px]">
+                      <FileText className="w-4 h-4 shrink-0 text-[var(--ios-blue)]" strokeWidth={2} />
+                      <span className="shrink-0 text-[var(--label-2)]">文档批注 ·</span>
+                      <button
+                        type="button"
+                        disabled={!onOpenFile}
+                        onClick={() => onOpenFile?.(feedbackMeta.artifactPath)}
+                        className="ios-press min-w-0 truncate font-medium text-[var(--ios-blue)] text-left"
+                      >
+                        {feedbackMeta.artifactTitle}
+                      </button>
+                    </span>
+                  )}
                   {parsedSkills.invoked.length > 0 && (
                     <div className="flex flex-col items-end gap-1.5 w-full">
                       {parsedSkills.invoked.map((cmd) => (
@@ -1950,6 +2232,51 @@ export function ChatView({
                           <span key={si}>{seg.value}</span>
                         )
                       )}
+                    </div>
+                  )}
+                  {bubbleText && (
+                    <div className="flex items-center gap-1 -mt-0.5 text-[var(--label-3)]">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            if (!navigator.clipboard?.writeText) {
+                              throw new Error("Clipboard unavailable");
+                            }
+                            await navigator.clipboard.writeText(bubbleText);
+                            setCopiedMsgId(m.id);
+                            onToast("已复制提问内容");
+                            window.setTimeout(() => {
+                              setCopiedMsgId((cur) => (cur === m.id ? null : cur));
+                            }, 1200);
+                          } catch {
+                            onToast("复制失败，请长按气泡手动复制");
+                          }
+                        }}
+                        title="复制消息"
+                        aria-label="复制该条提问"
+                        className="ios-press h-6 px-1.5 rounded-full inline-flex items-center gap-1 text-[11.5px] active:text-[var(--label)]"
+                      >
+                        {copiedMsgId === m.id ? (
+                          <Check className="w-3.5 h-3.5 text-[var(--ios-green)]" strokeWidth={2.2} />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" strokeWidth={1.9} />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setText((prev) =>
+                            prev.trim() ? `${prev.trimEnd()}\n${bubbleText}` : bubbleText
+                          );
+                          textareaRef.current?.focus();
+                        }}
+                        title="放回输入框重新编辑"
+                        aria-label="重新编辑该条提问"
+                        className="ios-press h-6 px-1.5 rounded-full inline-flex items-center gap-1 text-[11.5px] active:text-[var(--label)]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" strokeWidth={1.9} />
+                      </button>
                     </div>
                   )}
                 </div>
@@ -2089,6 +2416,26 @@ export function ChatView({
                     <span>正在生成互动提问卡片…</span>
                   </div>
                 )}
+
+                <ArtifactReviewCards
+                  toolCalls={toolCalls}
+                  resolvedStates={(() => {
+                    const map = new Map<string, "approved" | "commented">();
+                    for (const later of messages.slice(idx + 1)) {
+                      if (later.role !== "user") continue;
+                      const fb = parseArtifactFeedbackMessage(later.content);
+                      if (!fb) continue;
+                      if (fb.approved || !map.has(fb.artifactPath)) {
+                        map.set(fb.artifactPath, fb.approved ? "approved" : "commented");
+                      }
+                    }
+                    return map;
+                  })()}
+                  disabled={deviceOffline || isActivelyGenerating}
+                  onOpenFile={onOpenFile}
+                  onApprove={submitArtifactApprove}
+                  onComment={submitArtifactComment}
+                />
 
                 <ArtifactChips toolCalls={toolCalls} onOpenFile={onOpenFile} />
 
@@ -2516,52 +2863,110 @@ export function ChatView({
                                 );
                               })()}
                             </div>
-                            {qItem.images.length > 0 && (
-                              <div className="ios-caption text-[var(--label-2)] mt-0.5">
-                                附带 {qItem.images.length} 张图片
+                                {qItem.images.length > 0 && (
+                                  <div className="ios-caption text-[var(--label-2)] mt-0.5">
+                                    附带 {qItem.images.length} 张图片
+                                  </div>
+                                )}
+                                {qItem.attachments && qItem.attachments.length > 0 && (
+                                  <div className="ios-caption text-[var(--label-2)] mt-0.5">
+                                    附带 {qItem.attachments.length} 个文件
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {onPushQueuedPrompt && (
+                                  <button
+                                    type="button"
+                                    disabled={!deviceOnline || isPushing}
+                                    onClick={() => void onPushQueuedPrompt(qItem.id)}
+                                    title="立即手动推入当前对话"
+                                    className="ios-press h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                                  >
+                                    {isPushing && <Loader2 className="w-3 h-3 animate-spin" />}
+                                    推入
+                                  </button>
+                                )}
+                                {(onUpdateQueuedPrompt || onRemoveQueuedPrompt) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (onUpdateQueuedPrompt) {
+                                        setEditingQueueId(qItem.id);
+                                        setEditingQueueText(qItem.text);
+                                      } else if (onRemoveQueuedPrompt) {
+                                        setText((prev) =>
+                                          prev.trim() ? `${prev.trimEnd()}\n${qItem.text}` : qItem.text
+                                        );
+                                        if (qItem.images.length > 0) {
+                                          setImages((prev) => [...prev, ...qItem.images].slice(0, 4));
+                                        }
+                                        onRemoveQueuedPrompt(qItem.id);
+                                        textareaRef.current?.focus();
+                                      }
+                                    }}
+                                    title="原位编辑此排队消息（不影响下方输入框草稿）"
+                                    className="ios-press h-7 px-2.5 rounded-full bg-[var(--fill-3)] text-[var(--label)] text-[13px] font-medium"
+                                  >
+                                    编辑
+                                  </button>
+                                )}
+                                {onRemoveQueuedPrompt && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (editingQueueId === qItem.id) {
+                                        setEditingQueueId(null);
+                                        setEditingQueueText("");
+                                      }
+                                      onRemoveQueuedPrompt(qItem.id);
+                                    }}
+                                    title="移出队列"
+                                    className="ios-press h-7 px-2.5 rounded-full bg-[rgba(255,59,48,0.12)] text-[var(--ios-red)] text-[13px] font-medium"
+                                  >
+                                    移除
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {editingQueueId === qItem.id && onUpdateQueuedPrompt && (
+                              <div className="px-3.5 pb-2.5 pt-1 space-y-2">
+                                <textarea
+                                  rows={2}
+                                  value={editingQueueText}
+                                  onChange={(e) => setEditingQueueText(e.target.value)}
+                                  className="w-full rounded-[10px] bg-[var(--fill-4)] px-3 py-1.5 text-[14.5px] leading-[20px] text-[var(--label)] resize-none focus:outline-none ring-[0.5px] ring-inset ring-[var(--separator)]"
+                                />
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingQueueId(null);
+                                      setEditingQueueText("");
+                                    }}
+                                    className="ios-press h-7 px-2.5 rounded-full bg-[var(--fill-3)] text-[var(--label-2)] text-[12.5px] font-medium"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !editingQueueText.trim() &&
+                                      qItem.images.length === 0 &&
+                                      !(qItem.attachments && qItem.attachments.length > 0)
+                                    }
+                                    onClick={() => {
+                                      onUpdateQueuedPrompt(qItem.id, editingQueueText);
+                                      setEditingQueueId(null);
+                                      setEditingQueueText("");
+                                    }}
+                                    className="ios-press h-7 px-3 rounded-full bg-[var(--ios-blue)] text-white text-[12.5px] font-semibold disabled:opacity-40"
+                                  >
+                                    保存修改
+                                  </button>
+                                </div>
                               </div>
                             )}
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            {onPushQueuedPrompt && (
-                              <button
-                                type="button"
-                                disabled={!deviceOnline || isPushing}
-                                onClick={() => void onPushQueuedPrompt(qItem.id)}
-                                title="立即手动推入当前对话"
-                                className="ios-press h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
-                              >
-                                {isPushing && <Loader2 className="w-3 h-3 animate-spin" />}
-                                推入
-                              </button>
-                            )}
-                            {onRemoveQueuedPrompt && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setText(qItem.text);
-                                  setImages(qItem.images);
-                                  onRemoveQueuedPrompt(qItem.id);
-                                  textareaRef.current?.focus();
-                                }}
-                                title="放回输入框编辑"
-                                className="ios-press h-7 px-2.5 rounded-full bg-[var(--fill-3)] text-[var(--label)] text-[13px] font-medium"
-                              >
-                                编辑
-                              </button>
-                            )}
-                            {onRemoveQueuedPrompt && (
-                              <button
-                                type="button"
-                                onClick={() => onRemoveQueuedPrompt(qItem.id)}
-                                title="移出队列"
-                                className="ios-press h-7 px-2.5 rounded-full bg-[rgba(255,59,48,0.12)] text-[var(--ios-red)] text-[13px] font-medium"
-                              >
-                                移除
-                              </button>
-                            )}
-                          </div>
-                        </div>
                       </div>
                     );
                   })}
@@ -2721,13 +3126,8 @@ export function ChatView({
                     ref={mentionScrollRef}
                     className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
                   >
-                    {filteredMentions.slice(0, 30).map((ent, i) => {
-                      const normRoot = projectDir.replace(/\\/g, "/").replace(/\/+$/, "");
-                      const normPath = ent.path.replace(/\\/g, "/");
-                      const refLabel =
-                        normRoot && normPath.startsWith(`${normRoot}/`)
-                          ? normPath.slice(normRoot.length + 1)
-                          : ent.name;
+                    {filteredMentions.slice(0, 45).map((ent, i) => {
+                      const refLabel = ent.relativePath || ent.name;
                       return (
                         <div key={ent.path}>
                           {i > 0 && <div className="ios-sep ml-12" />}
@@ -2735,10 +3135,20 @@ export function ChatView({
                             type="button"
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={() => {
+                              if (ent.type === "dir") {
+                                const dirRef = `${refLabel.replace(/\/+$/, "")}/`;
+                                setText((prev) =>
+                                  /(?:^|\s)@([^\s@]*)$/.test(prev)
+                                    ? prev.replace(/((?:^|\s))@([^\s@]*)$/, `$1@${dirRef}`)
+                                    : `${prev ? `${prev.trimEnd()} ` : ""}@${dirRef}`
+                                );
+                                textareaRef.current?.focus();
+                                return;
+                              }
                               setText((prev) =>
-                                /@([^\s@]*)$/.test(prev)
-                                  ? prev.replace(/@([^\s@]*)$/, `@${refLabel} `)
-                                  : `${prev}@${refLabel} `
+                                /(?:^|\s)@([^\s@]*)$/.test(prev)
+                                  ? prev.replace(/((?:^|\s))@([^\s@]*)$/, `$1@${refLabel} `)
+                                  : `${prev ? `${prev.trimEnd()} ` : ""}@${refLabel} `
                               );
                               setMentionOpen(false);
                               textareaRef.current?.focus();
@@ -2782,21 +3192,29 @@ export function ChatView({
                   style={{ transformOrigin: "bottom left", boxShadow: "var(--pop-shadow)" }}
                   className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[18px] ios-menu-glass p-3 ring-[0.5px] ring-inset ring-[var(--separator)]"
                 >
-                  <div className="grid grid-cols-4 gap-2">
+                  <div className="grid grid-cols-5 gap-1.5">
                     {(
                       [
                         {
                           key: "image",
                           label: "拍照/图片",
-                          icon: <ImagePlus className="w-6 h-6" strokeWidth={1.9} />,
+                          icon: <ImagePlus className="w-[22px] h-[22px]" strokeWidth={1.9} />,
                           bg: "var(--ios-blue)",
                           disabled: false,
                           run: () => fileInputRef.current?.click()
                         },
                         {
+                          key: "doc",
+                          label: "附加文件",
+                          icon: <Paperclip className="w-[22px] h-[22px]" strokeWidth={1.9} />,
+                          bg: "var(--ios-green)",
+                          disabled: false,
+                          run: () => docInputRef.current?.click()
+                        },
+                        {
                           key: "mention",
                           label: "引用文件",
-                          icon: <AtSign className="w-6 h-6" strokeWidth={1.9} />,
+                          icon: <AtSign className="w-[22px] h-[22px]" strokeWidth={1.9} />,
                           bg: "var(--ios-indigo)",
                           disabled: false,
                           run: () => {
@@ -2807,7 +3225,7 @@ export function ChatView({
                         {
                           key: "slash",
                           label: "快捷指令",
-                          icon: <Slash className="w-6 h-6" strokeWidth={1.9} />,
+                          icon: <Slash className="w-[22px] h-[22px]" strokeWidth={1.9} />,
                           bg: "var(--ios-orange)",
                           disabled: false,
                           run: () => {
@@ -2818,7 +3236,7 @@ export function ChatView({
                         {
                           key: "voice",
                           label: voiceState === "recording" ? "完成录音" : "语音输入",
-                          icon: <Mic className="w-6 h-6" strokeWidth={1.9} />,
+                          icon: <Mic className="w-[22px] h-[22px]" strokeWidth={1.9} />,
                           bg: "var(--ios-red)",
                           disabled: voiceState === "transcribing",
                           run: () => void toggleVoice()
@@ -2843,7 +3261,7 @@ export function ChatView({
                         className="ios-press flex flex-col items-center gap-1.5 py-1 disabled:opacity-40"
                       >
                         <span
-                          className="w-14 h-14 rounded-[14px] flex items-center justify-center text-white"
+                          className="w-12 h-12 rounded-[14px] flex items-center justify-center text-white"
                           style={{ background: tile.bg }}
                         >
                           {tile.icon}
@@ -2965,7 +3383,7 @@ export function ChatView({
                           更多设置
                         </span>
                         <span className="text-[12px] text-[var(--label-2)] truncate">
-                          {policyLabel} · {thoughtShortLabel}
+                          {thoughtShortLabel ? `${policyLabel} · ${thoughtShortLabel}` : policyLabel}
                         </span>
                         <ChevronDown
                           className={`w-3.5 h-3.5 text-[var(--label-3)] shrink-0 transition-transform duration-150 ${
@@ -2997,35 +3415,39 @@ export function ChatView({
                             执行模式
                           </div>
                           <SegmentedControl<ExecPolicy>
-                            options={[
-                              { value: "auto", label: "全自动" },
-                              { value: "ask", label: "交互审批" },
-                              { value: "plan", label: "只读规划" }
-                            ]}
-                            value={sessionConfig?.execPolicy ?? "auto"}
+                            options={execPolicyOptions}
+                            value={effectivePolicy}
                             onChange={(p) => {
-                              if (p === (sessionConfig?.execPolicy ?? "auto")) return;
+                              if (p === effectivePolicy) return;
                               void onUpdateConfig({ execPolicy: p });
                             }}
                           />
+                          {!supportsMobileApproval && (
+                            <div className="text-[11px] leading-[15px] text-[var(--label-2)] mt-1">
+                              {effectiveChannel === "codex"
+                                ? "Codex 非交互 CLI 仅支持「全自动」与「只读规划 (-s read-only)」"
+                                : "桌面直连模式暂不支持手机端工具审批弹窗"}
+                            </div>
+                          )}
                         </div>
                         <div>
                           <div className="text-[11.5px] font-medium text-[var(--label-2)] mb-1">
                             思考深度
                           </div>
-                          <SegmentedControl<ThoughtLevel>
-                            options={[
-                              { value: "low", label: "Low" },
-                              { value: "medium", label: "Med" },
-                              { value: "high", label: "High" },
-                              { value: "xhigh", label: "XHigh" }
-                            ]}
-                            value={sessionConfig?.thoughtLevel ?? "high"}
-                            onChange={(lvl) => {
-                              if (lvl === (sessionConfig?.thoughtLevel ?? "high")) return;
-                              void onUpdateConfig({ thoughtLevel: lvl });
-                            }}
-                          />
+                          {supportedThoughtOptions.length > 0 ? (
+                            <SegmentedControl<ThoughtLevel>
+                              options={supportedThoughtOptions}
+                              value={effectiveThoughtValue}
+                              onChange={(lvl) => {
+                                if (lvl === effectiveThoughtValue) return;
+                                void onUpdateConfig({ thoughtLevel: lvl });
+                              }}
+                            />
+                          ) : (
+                            <div className="rounded-[9px] bg-[var(--fill-3)] px-3 py-1.5 text-[12px] text-[var(--label-2)]">
+                              自动编排深度（Orchestrator 无需手动设档）
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -3057,7 +3479,7 @@ export function ChatView({
                     >
                       <Sparkles className="w-3.5 h-3.5 text-[var(--ios-blue)] shrink-0" strokeWidth={2.1} />
                       <span className="truncate">{subtitleModel}</span>
-                      {sessionConfig?.execPolicy && sessionConfig.execPolicy !== "auto" && (
+                      {effectivePolicy !== "auto" && (
                         <span className="text-[var(--label-2)] shrink-0">· {policyLabel}</span>
                       )}
                       <ChevronDown
@@ -3100,6 +3522,30 @@ export function ChatView({
                 </div>
               )}
 
+              {attachments.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pb-1.5 pt-0.5 pl-11">
+                  {attachments.map((att) => (
+                    <span
+                      key={att.name}
+                      className="inline-flex items-center gap-1.5 h-7 pl-2.5 pr-1.5 rounded-full bg-[var(--fill-3)] text-[12.5px] font-medium text-[var(--label)] max-w-[220px]"
+                    >
+                      <FileText className="w-3.5 h-3.5 shrink-0 text-[var(--ios-blue)]" strokeWidth={2} />
+                      <span className="truncate">{att.name}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAttachments((prev) => prev.filter((x) => x.name !== att.name))
+                        }
+                        aria-label={`移除文件 ${att.name}`}
+                        className="w-4 h-4 rounded-full bg-[var(--fill-2)] text-[var(--label-2)] flex items-center justify-center shrink-0"
+                      >
+                        <X className="w-2.5 h-2.5" strokeWidth={2.6} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
               <input
                 ref={fileInputRef}
                 type="file"
@@ -3108,6 +3554,17 @@ export function ChatView({
                 className="hidden"
                 onChange={(e) => {
                   void handleFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <input
+                ref={docInputRef}
+                type="file"
+                accept=".txt,.md,.markdown,.json,.jsonl,.yaml,.yml,.toml,.xml,.csv,.tsv,.log,.sql,.sh,.zsh,.py,.ts,.tsx,.js,.jsx,.mjs,.cjs,.css,.scss,.html,.go,.rs,.java,.kt,.swift,.c,.h,.cpp,.hpp,.diff,.patch"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  void handleDocFiles(e.target.files);
                   e.target.value = "";
                 }}
               />
@@ -3162,6 +3619,7 @@ export function ChatView({
                       setSlashOpen(/(?:^|\s)\/[^\s/]*$/.test(v));
                       setMentionOpen(/(?:^|\s)@[^\s@]*$/.test(v));
                     }}
+                    onPaste={handleComposerPaste}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                         e.preventDefault();
@@ -3281,43 +3739,46 @@ export function ChatView({
             <div className="px-8 pb-1.5 ios-section-header">执行模式</div>
             <div className="mx-4">
               <SegmentedControl<ExecPolicy>
-                options={[
-                  { value: "auto", label: "全自动" },
-                  { value: "ask", label: "交互审批" },
-                  { value: "plan", label: "只读规划" }
-                ]}
-                value={sessionConfig?.execPolicy ?? "auto"}
+                options={execPolicyOptions}
+                value={effectivePolicy}
                 onChange={(p) => {
-                  if (p === (sessionConfig?.execPolicy ?? "auto")) return;
+                  if (p === effectivePolicy) return;
                   void onUpdateConfig({ execPolicy: p });
                 }}
               />
             </div>
             <div className="px-8 pt-1.5 ios-footnote text-[var(--label-2)]">
-              {(sessionConfig?.execPolicy ?? "auto") === "ask"
-                ? "交互审批：AI 执行写操作前会在手机上弹出面板，由你允许或拒绝。"
-                : (sessionConfig?.execPolicy ?? "auto") === "plan"
+              {!supportsMobileApproval
+                ? effectivePolicy === "plan"
                   ? "只读规划：AI 只做分析和规划，不会修改任何文件。"
-                  : "全自动：免审批流畅执行，AI 可直接读写文件和运行命令。"}
+                  : effectiveChannel === "codex"
+                    ? "全自动：当前为本机 Codex CLI 非交互通道（不支持手机逐条审批弹窗；如需零写保护请切至「只读规划」）。"
+                    : "全自动：当前为桌面端直连通道（工具权限由桌面端接管，如需只读检索请切至「只读规划」）。"
+                : effectivePolicy === "ask"
+                  ? "交互审批：AI 执行写操作前会在手机上弹出面板，由你允许或拒绝。"
+                  : effectivePolicy === "plan"
+                    ? "只读规划：AI 只做分析和规划，不会修改任何文件。"
+                    : "全自动：免审批流畅执行，AI 可直接读写文件和运行命令。"}
             </div>
           </div>
 
           <div>
             <div className="px-8 pb-1.5 ios-section-header">思考深度</div>
             <div className="mx-4">
-              <SegmentedControl<ThoughtLevel>
-                options={[
-                  { value: "low", label: "Low" },
-                  { value: "medium", label: "Med" },
-                  { value: "high", label: "High" },
-                  { value: "xhigh", label: "XHigh" }
-                ]}
-                value={sessionConfig?.thoughtLevel ?? "high"}
-                onChange={(lvl) => {
-                  if (lvl === (sessionConfig?.thoughtLevel ?? "high")) return;
-                  void onUpdateConfig({ thoughtLevel: lvl });
-                }}
-              />
+              {supportedThoughtOptions.length > 0 ? (
+                <SegmentedControl<ThoughtLevel>
+                  options={supportedThoughtOptions}
+                  value={effectiveThoughtValue}
+                  onChange={(lvl) => {
+                    if (lvl === effectiveThoughtValue) return;
+                    void onUpdateConfig({ thoughtLevel: lvl });
+                  }}
+                />
+              ) : (
+                <div className="rounded-[10px] bg-[var(--bg-grouped-2)] px-4 py-2.5 ios-footnote text-[var(--label-2)]">
+                  自动编排深度（Orchestrator 编排模型无需手动设档）
+                </div>
+              )}
             </div>
           </div>
 

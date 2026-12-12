@@ -171,7 +171,13 @@ export function SegmentedControl<T extends string>({
   className = "",
   size = "md"
 }: {
-  options: Array<{ value: T; label: ReactNode; badge?: number }>;
+  options: Array<{
+    value: T;
+    label: ReactNode;
+    badge?: number;
+    disabled?: boolean;
+    title?: string;
+  }>;
   value: T;
   onChange: (v: T) => void;
   className?: string;
@@ -208,11 +214,17 @@ export function SegmentedControl<T extends string>({
             type="button"
             role="tab"
             aria-selected={active}
-            onClick={() => onChange(o.value)}
+            aria-disabled={o.disabled || undefined}
+            disabled={o.disabled}
+            title={o.title}
+            onClick={() => {
+              if (!o.disabled) onChange(o.value);
+            }}
             className={cx(
               "relative z-10 flex items-center justify-center gap-1 rounded-[7px] whitespace-nowrap",
               size === "sm" ? "h-7 text-[13px]" : "h-8 text-[13px]",
-              active ? "font-semibold text-[var(--label)]" : "font-medium text-[var(--label)]"
+              active ? "font-semibold text-[var(--label)]" : "font-medium text-[var(--label)]",
+              o.disabled && "opacity-40 cursor-not-allowed"
             )}
           >
             <span className="truncate">{o.label}</span>

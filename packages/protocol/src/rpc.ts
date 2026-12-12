@@ -14,6 +14,14 @@ export const PromptImageSchema = z.object({
 });
 export type PromptImage = z.infer<typeof PromptImageSchema>;
 
+export const PromptFileAttachmentSchema = z.object({
+  name: z.string().min(1),
+  mimeType: z.string().optional(),
+  content: z.string(),
+  size: z.number().int().nonnegative().optional()
+});
+export type PromptFileAttachment = z.infer<typeof PromptFileAttachmentSchema>;
+
 export const RpcRequestPayloadSchema = z.object({
   kind: z.literal("rpc.req"),
   reqId: z.string().min(1),
@@ -70,6 +78,7 @@ export interface DeviceInfo {
 export interface ModelOption {
   id: string;
   name: string;
+  supportedThoughtLevels?: ThoughtLevel[];
 }
 
 export interface SlashCommandItem {
@@ -184,14 +193,21 @@ export interface TranscriptItem {
   };
 }
 
+export type ExecutionChannel = "desktop" | "acp" | "codex";
+
 export interface SessionConfigState {
   sessionId: string;
   model: string;
   thoughtLevel: ThoughtLevel;
   execPolicy: ExecPolicy;
+  executionChannel?: ExecutionChannel;
   availableModels: ModelOption[];
   availableThoughtLevels: Array<{ id: ThoughtLevel; name: string }>;
   availableCommands: SlashCommandItem[];
+  contextUsage?: {
+    used?: number;
+    size?: number;
+  };
 }
 
 export interface PermissionRequestEvent {
@@ -237,6 +253,14 @@ export interface NotifierConfig {
 
 export interface WorkspaceEntry {
   name: string;
+  path: string;
+  type: "dir" | "file";
+  size?: number;
+}
+
+export interface WorkspaceSearchEntry {
+  name: string;
+  relativePath: string;
   path: string;
   type: "dir" | "file";
   size?: number;

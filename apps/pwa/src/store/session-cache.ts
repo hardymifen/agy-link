@@ -1,6 +1,7 @@
 import type {
   DeviceInfo,
   ModelUsageReport,
+  PromptFileAttachment,
   PromptImage,
   SessionConfigState,
   SessionSummary,
@@ -34,6 +35,7 @@ export interface CachedQueuedPrompt {
   id: string;
   text: string;
   images: PromptImage[];
+  attachments?: PromptFileAttachment[];
   createdAt: string;
 }
 

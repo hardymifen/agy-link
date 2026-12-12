@@ -11,11 +11,31 @@ import {
   CircleCheck,
   FileText,
   Loader2,
+  MessageSquarePlus,
   Minus,
   X
 } from "lucide-react";
-import { ThinkingDots, cx } from "./ios";
+import { IOSButton, ThinkingDots, cx } from "./ios";
 import { parseAskQuestionInput, type AskQuestionItem } from "./QuestionCard";
+import {
+  extractActionableArtifacts,
+  formatArtifactApprovalMessage,
+  formatArtifactCommentMessage,
+  parseApprovalMessage,
+  parseArtifactFeedbackMessage,
+  toFileUri,
+  type ActionableArtifactItem
+} from "../utils/artifact-utils";
+
+export {
+  extractActionableArtifacts,
+  formatArtifactApprovalMessage,
+  formatArtifactCommentMessage,
+  parseApprovalMessage,
+  parseArtifactFeedbackMessage,
+  toFileUri,
+  type ActionableArtifactItem
+};
 
 /* ============================================================
  * TurnProcess & friends — desktop-like process visualisation
@@ -352,23 +372,6 @@ export function getAskQuestionCalls(
 
 /* ---------------- Approval message ---------------- */
 
-export function parseApprovalMessage(
-  content: string
-): { artifactPath: string; artifactTitle: string; extraText: string } | null {
-  if (!content) return null;
-  const text = content.replace(/\r/g, "");
-  const m = text.match(/^\s*Comments on artifact URI:\s*(\S+)\s*\n/i);
-  if (!m) return null;
-  const approvalRe = /The user has approved this document\.?/i;
-  if (!approvalRe.test(text)) return null;
-  const artifactPath = normalizeFilePath(m[1]);
-  const extraText = text
-    .slice(m[0].length)
-    .replace(approvalRe, "")
-    .trim();
-  return { artifactPath, artifactTitle: titleFromFilename(artifactPath), extraText };
-}
-
 export function ApprovalChip({
   artifactPath,
   artifactTitle,
@@ -402,6 +405,193 @@ export function ApprovalChip({
 
 /* ---------------- Artifact chips ---------------- */
 
+export function ArtifactReviewCards({
+  toolCalls,
+  resolvedStates,
+  disabled,
+  onOpenFile,
+  onApprove,
+  onComment
+}: {
+  toolCalls: ToolCalls;
+  resolvedStates?: ReadonlyMap<string, "approved" | "commented">;
+  disabled?: boolean;
+  onOpenFile?: (filePath: string) => void;
+  onApprove: (artifactPath: string) => Promise<void>;
+  onComment: (artifactPath: string, comment: string) => Promise<void>;
+}): JSX.Element | null {
+  const items = useMemo(() => extractActionableArtifacts(toolCalls), [toolCalls]);
+  const [commentOpenByPath, setCommentOpenByPath] = useState<Record<string, boolean>>({});
+  const [commentDraftByPath, setCommentDraftByPath] = useState<Record<string, string>>({});
+  const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [localDoneByPath, setLocalDoneByPath] = useState<Record<string, "approved" | "commented">>({});
+
+  if (items.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-2 my-1.5">
+      {items.map((item) => {
+        const doneState =
+          localDoneByPath[item.path] ?? resolvedStates?.get(item.path) ?? null;
+        const alreadyResolved = doneState !== null;
+        const commentOpen = Boolean(commentOpenByPath[item.path]);
+        const commentText = commentDraftByPath[item.path] ?? "";
+        const isBusy = busyPath === item.path;
+
+        if (alreadyResolved) {
+          return (
+            <div
+              key={item.path}
+              className="rounded-[14px] bg-[var(--fill-4)] px-3.5 py-2.5 flex items-center justify-between gap-2"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <CircleCheck className="w-4 h-4 shrink-0 text-[var(--ios-green)]" strokeWidth={2.2} />
+                <span className="ios-subhead text-[var(--label-2)] shrink-0">
+                  {doneState === "commented" ? "已提交批注 ·" : "已批准执行 ·"}
+                </span>
+                <span className="ios-subhead font-medium text-[var(--label)] truncate">
+                  {item.title}
+                </span>
+              </span>
+              {onOpenFile && (
+                <button
+                  type="button"
+                  onClick={() => onOpenFile(item.path)}
+                  className="ios-press ios-footnote font-medium text-[var(--ios-blue)] shrink-0"
+                >
+                  查看文档
+                </button>
+              )}
+            </div>
+          );
+        }
+
+        return (
+          <div
+            key={item.path}
+            data-artifact-review={item.path}
+            className="rounded-[14px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--separator)] shadow-[0_1px_3px_rgba(0,0,0,0.06)] p-3.5 space-y-2.5"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12px] font-semibold text-[var(--ios-blue)] mb-0.5">
+                  等待你审阅方案 / 产物
+                </div>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <FileText className="w-4 h-4 shrink-0 text-[var(--ios-blue)]" strokeWidth={2} />
+                  <span className="ios-headline text-[var(--label)] truncate">{item.title}</span>
+                </div>
+                {item.summary && (
+                  <div className="ios-footnote text-[var(--label-2)] mt-1 line-clamp-2">
+                    {item.summary}
+                  </div>
+                )}
+              </div>
+              {onOpenFile && (
+                <IOSButton
+                  variant="tinted"
+                  size="sm"
+                  onClick={() => onOpenFile(item.path)}
+                  className="shrink-0"
+                >
+                  打开审阅
+                </IOSButton>
+              )}
+            </div>
+
+            {commentOpen && (
+              <div className="space-y-2 pt-0.5">
+                <textarea
+                  rows={2}
+                  value={commentText}
+                  onChange={(e) =>
+                    setCommentDraftByPath((prev) => ({ ...prev, [item.path]: e.target.value }))
+                  }
+                  placeholder="输入修改意见，AI 将按批注修订此文档…"
+                  className="w-full rounded-[10px] bg-[var(--fill-4)] px-3 py-2 text-[14.5px] leading-[20px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none focus:outline-none ring-[0.5px] ring-inset ring-[var(--separator)]"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <IOSButton
+                    variant="gray"
+                    size="sm"
+                    disabled={isBusy}
+                    onClick={() =>
+                      setCommentOpenByPath((prev) => ({ ...prev, [item.path]: false }))
+                    }
+                  >
+                    取消
+                  </IOSButton>
+                  <IOSButton
+                    variant="filled"
+                    size="sm"
+                    disabled={disabled || isBusy || !commentText.trim()}
+                    onClick={async () => {
+                      if (!commentText.trim() || isBusy) return;
+                      setBusyPath(item.path);
+                      try {
+                        await onComment(item.path, commentText.trim());
+                        setLocalDoneByPath((prev) => ({ ...prev, [item.path]: "commented" }));
+                        setCommentOpenByPath((prev) => ({ ...prev, [item.path]: false }));
+                      } catch {
+                        // Error toast surfaced by caller; keep draft intact
+                      } finally {
+                        setBusyPath(null);
+                      }
+                    }}
+                  >
+                    {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    发送意见
+                  </IOSButton>
+                </div>
+              </div>
+            )}
+
+            {!commentOpen && (
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <IOSButton
+                  variant="gray"
+                  size="sm"
+                  disabled={disabled || isBusy}
+                  onClick={() =>
+                    setCommentOpenByPath((prev) => ({ ...prev, [item.path]: true }))
+                  }
+                >
+                  <MessageSquarePlus className="w-4 h-4" strokeWidth={2} />
+                  修改意见
+                </IOSButton>
+                <IOSButton
+                  variant="filled"
+                  size="sm"
+                  disabled={disabled || isBusy}
+                  onClick={async () => {
+                    if (isBusy) return;
+                    setBusyPath(item.path);
+                    try {
+                      await onApprove(item.path);
+                      setLocalDoneByPath((prev) => ({ ...prev, [item.path]: "approved" }));
+                    } catch {
+                      // Error toast surfaced by caller; keep button active for retry
+                    } finally {
+                      setBusyPath(null);
+                    }
+                  }}
+                >
+                  {isBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-4 h-4" strokeWidth={2.4} />
+                  )}
+                  批准执行 (Proceed)
+                </IOSButton>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ArtifactChips({
   toolCalls,
   onOpenFile
@@ -413,7 +603,8 @@ export function ArtifactChips({
     const seen = new Set<string>();
     const list: Array<{ path: string; title: string }> = [];
     for (const tc of toolCalls) {
-      if (!WRITE_TOOLS.has(toolNameLower(tc.name))) continue;
+      const lower = toolNameLower(tc.name);
+      if (!WRITE_TOOLS.has(lower) && !EDIT_TOOLS.has(lower)) continue;
       if (tc.status === "failed") continue;
       const args = getArgs(tc.input);
       const rawPath = argStr(args, "Path", "TargetFile", "AbsolutePath", "path", "file_path");

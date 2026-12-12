@@ -298,7 +298,7 @@ function toCodexToolCall(item: Record<string, unknown>): {
       id,
       name: "File changes",
       status: statusRaw === "failed" ? "failed" : statusRaw === "in_progress" ? "running" : "completed",
-      rawInput: stringifyUnknown(item.changes),
+      rawInput: item.changes ?? stringifyUnknown(item.changes),
       rawOutput: stringifyUnknown(item.changes)
     };
   }
@@ -356,7 +356,9 @@ export class CodexBridge {
       entry.proc.kill("SIGTERM");
       const forceTimer = setTimeout(() => {
         try {
-          if (!entry.proc.killed) entry.proc.kill("SIGKILL");
+          if (entry.proc.exitCode === null && entry.proc.signalCode === null) {
+            entry.proc.kill("SIGKILL");
+          }
         } catch {
           // ignore
         }
@@ -456,7 +458,7 @@ export class CodexBridge {
     }
 
     const fullPrompt =
-      !input.threadId && input.priorContext
+      input.priorContext
         ? `${input.priorContext}${input.prompt || "(Image message)"}`
         : input.prompt || "(Image message)";
 
@@ -469,6 +471,7 @@ export class CodexBridge {
     };
 
     const effectiveCwd = fs.existsSync(input.cwd) ? input.cwd : os.homedir();
+    let runEntry: { proc: ChildProcessWithoutNullStreams; cancelled: boolean } | null = null;
 
     try {
       const proc = spawn(status.bin, args, {
@@ -477,8 +480,9 @@ export class CodexBridge {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true
       });
-      const runEntry = { proc, cancelled: false };
-      this.runningProcs.set(input.sessionId, runEntry);
+      const currentEntry = { proc, cancelled: false };
+      runEntry = currentEntry;
+      this.runningProcs.set(input.sessionId, currentEntry);
 
       emit("turn_start", { ts: Date.now(), via: "codex" });
 
@@ -618,13 +622,16 @@ export class CodexBridge {
         });
       });
 
-      const wasCancelled = runEntry.cancelled;
-      if (this.runningProcs.get(input.sessionId) === runEntry) {
+      const wasCancelled = currentEntry.cancelled;
+      const isCurrentRun = this.runningProcs.get(input.sessionId) === currentEntry;
+      if (isCurrentRun) {
         this.runningProcs.delete(input.sessionId);
       }
 
       if (wasCancelled) {
-        emit("turn_done", { stopReason: "cancelled", via: "codex" });
+        if (isCurrentRun) {
+          emit("turn_done", { stopReason: "cancelled", via: "codex" });
+        }
         return {
           threadId: discoveredThreadId,
           assistantText,
@@ -646,7 +653,9 @@ export class CodexBridge {
         );
       }
 
-      emit("turn_done", { stopReason: "end_turn", via: "codex", usage });
+      if (isCurrentRun) {
+        emit("turn_done", { stopReason: "end_turn", via: "codex", usage });
+      }
       return {
         threadId: discoveredThreadId,
         assistantText,
@@ -657,7 +666,9 @@ export class CodexBridge {
         cancelled: false
       };
     } catch (err) {
-      this.runningProcs.delete(input.sessionId);
+      if (runEntry && this.runningProcs.get(input.sessionId) === runEntry) {
+        this.runningProcs.delete(input.sessionId);
+      }
       throw err;
     } finally {
       try {

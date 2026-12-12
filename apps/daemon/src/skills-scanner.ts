@@ -17,6 +17,26 @@ function parseFrontmatter(content: string): { name?: string; description?: strin
   };
 }
 
+function isDirEntry(parentDir: string, ent: fs.Dirent): boolean {
+  if (ent.isDirectory()) return true;
+  if (!ent.isSymbolicLink()) return false;
+  try {
+    return fs.statSync(path.join(parentDir, ent.name)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isFileEntry(parentDir: string, ent: fs.Dirent): boolean {
+  if (ent.isFile()) return true;
+  if (!ent.isSymbolicLink()) return false;
+  try {
+    return fs.statSync(path.join(parentDir, ent.name)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function scanSkillDir(
   dir: string,
   source: "skill" | "plugin",
@@ -30,7 +50,7 @@ function scanSkillDir(
     return;
   }
   for (const ent of entries) {
-    if (!ent.isDirectory()) continue;
+    if (!isDirEntry(dir, ent)) continue;
     const skillMd = path.join(dir, ent.name, "SKILL.md");
     if (!fs.existsSync(skillMd)) continue;
     try {
@@ -121,7 +141,7 @@ function scanMarkdownCommandsDir(
     return;
   }
   for (const ent of entries) {
-    if (!ent.isFile() || !ent.name.endsWith(".md")) continue;
+    if (!isFileEntry(dir, ent) || !ent.name.endsWith(".md")) continue;
     const baseName = ent.name.slice(0, -3).trim();
     if (!baseName) continue;
     try {
@@ -142,7 +162,8 @@ function scanMarkdownCommandsDir(
 }
 
 export function scanInstalledSkills(
-  geminiDir = path.join(os.homedir(), ".gemini")
+  geminiDir = path.join(os.homedir(), ".gemini"),
+  cwd?: string
 ): SlashCommandItem[] {
   const map = new Map<string, SlashCommandItem>();
 
@@ -150,8 +171,21 @@ export function scanInstalledSkills(
     map.set(cmd.name, cmd);
   }
 
+  // Project-scoped skills & workflows take precedence over global skills when names collide
+  const cleanCwd = typeof cwd === "string" ? cwd.trim() : "";
+  if (cleanCwd && fs.existsSync(cleanCwd)) {
+    scanSkillDir(path.join(cleanCwd, ".gemini", "skills"), "skill", map);
+    scanSkillDir(path.join(cleanCwd, ".agent", "skills"), "skill", map);
+    scanSkillDir(path.join(cleanCwd, ".agents", "skills"), "skill", map);
+    scanMarkdownCommandsDir(path.join(cleanCwd, ".gemini", "commands"), "skill", map);
+    scanMarkdownCommandsDir(path.join(cleanCwd, ".gemini", "workflows"), "skill", map);
+    scanMarkdownCommandsDir(path.join(cleanCwd, ".agent", "workflows"), "skill", map);
+  }
+
   scanSkillDir(path.join(geminiDir, "config", "skills"), "skill", map);
+  scanSkillDir(path.join(geminiDir, "skills"), "skill", map);
   scanSkillDir(path.join(geminiDir, "antigravity", "builtin", "skills"), "skill", map);
+  scanSkillDir(path.join(geminiDir, "antigravity", "builtin", "contrib", "skills"), "skill", map);
   scanMarkdownCommandsDir(path.join(geminiDir, "antigravity", "global_workflows"), "skill", map);
   scanMarkdownCommandsDir(path.join(geminiDir, "config", "commands"), "skill", map);
 
@@ -159,7 +193,7 @@ export function scanInstalledSkills(
   if (fs.existsSync(pluginsDir)) {
     try {
       for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-        if (ent.isDirectory()) {
+        if (isDirEntry(pluginsDir, ent)) {
           scanSkillDir(path.join(pluginsDir, ent.name, "skills"), "plugin", map);
           scanMarkdownCommandsDir(path.join(pluginsDir, ent.name, "commands"), "plugin", map);
         }
