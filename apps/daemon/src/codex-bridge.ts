@@ -159,6 +159,45 @@ function stringifyUnknown(val: unknown, maxLen = 1500): string | undefined {
   return text.length > maxLen ? `${text.slice(0, maxLen)}\n...` : text;
 }
 
+const MAX_CODEX_DISK_IMAGE_BASE64_CHARS = 6 * 1024 * 1024;
+const MAX_CODEX_WIRE_IMAGE_BASE64_CHARS = Math.floor(2.5 * 1024 * 1024);
+
+export function trimTranscriptImagesToBudget(
+  items: TranscriptItem[],
+  maxBase64Chars = MAX_CODEX_WIRE_IMAGE_BASE64_CHARS
+): TranscriptItem[] {
+  let usedChars = 0;
+  const out = new Array<TranscriptItem>(items.length);
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (!item.images || item.images.length === 0) {
+      out[i] = item;
+      continue;
+    }
+    const keptImages: PromptImage[] = [];
+    for (let j = item.images.length - 1; j >= 0; j--) {
+      const img = item.images[j];
+      const len = typeof img?.dataBase64 === "string" ? img.dataBase64.length : 0;
+      if (len > 0 && usedChars + len <= maxBase64Chars) {
+        usedChars += len;
+        keptImages.unshift(img);
+      }
+    }
+    if (keptImages.length === item.images.length) {
+      out[i] = item;
+    } else if (keptImages.length > 0) {
+      out[i] = { ...item, images: keptImages };
+    } else {
+      const { images: _dropped, ...rest } = item;
+      out[i] = {
+        ...rest,
+        content: rest.content?.trim() ? rest.content : "[历史图片已省略]"
+      };
+    }
+  }
+  return out;
+}
+
 export class CodexTranscriptStore {
   private readonly dir: string;
 
@@ -170,7 +209,7 @@ export class CodexTranscriptStore {
     return path.join(this.dir, `${safeFileId(sessionId)}.json`);
   }
 
-  readItems(sessionId: string): TranscriptItem[] {
+  private readRawItems(sessionId: string): TranscriptItem[] {
     if (!sessionId) return [];
     const fp = this.filePath(sessionId);
     if (!fs.existsSync(fp)) return [];
@@ -182,10 +221,17 @@ export class CodexTranscriptStore {
     }
   }
 
+  readItems(sessionId: string): TranscriptItem[] {
+    return trimTranscriptImagesToBudget(
+      this.readRawItems(sessionId),
+      MAX_CODEX_WIRE_IMAGE_BASE64_CHARS
+    );
+  }
+
   appendItems(sessionId: string, items: TranscriptItem[]): void {
     if (!sessionId || items.length === 0) return;
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const existing = this.readItems(sessionId);
+    const existing = this.readRawItems(sessionId);
     const seen = new Set(existing.map((i) => i.id));
     const merged = [...existing];
     for (const it of items) {
@@ -194,7 +240,11 @@ export class CodexTranscriptStore {
         merged.push(it);
       }
     }
-    fs.writeFileSync(this.filePath(sessionId), JSON.stringify(merged.slice(-300)), {
+    const bounded = trimTranscriptImagesToBudget(
+      merged.slice(-300),
+      MAX_CODEX_DISK_IMAGE_BASE64_CHARS
+    );
+    fs.writeFileSync(this.filePath(sessionId), JSON.stringify(bounded), {
       encoding: "utf8",
       mode: 0o600
     });
@@ -501,6 +551,9 @@ export class CodexBridge {
 
       const rl = readline.createInterface({ input: proc.stdout });
       rl.on("line", (line) => {
+        if (currentEntry.cancelled || this.runningProcs.get(input.sessionId) !== currentEntry) {
+          return;
+        }
         const trimmed = line.trim();
         if (!trimmed || !trimmed.startsWith("{")) return;
         let ev: Record<string, unknown>;
@@ -546,10 +599,6 @@ export class CodexBridge {
             cachedReadTokens: cached,
             totalTokens: (inp ?? 0) + (out ?? 0) || undefined
           };
-          emit("usage_update", {
-            used: usage.totalTokens,
-            usage
-          });
           return;
         }
 

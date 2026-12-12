@@ -148,10 +148,13 @@ export function ReviewTabView({
     };
   }, [menuOpen, jumpOpen, turnMenuOpen]);
 
+  const fileCardKey = (f: TurnFileChange) =>
+    f.section ? `${f.section}::${f.path}` : f.path;
+
   // Auto-prefetch head lines (lines 1..3) for expanded files whose first hunk starts after line 6
   useEffect(() => {
     for (const f of files) {
-      if (collapsed[f.path] || f.isNew) continue;
+      if (collapsed[fileCardKey(f)] || f.isNew || f.isDeleted || f.binaryOrOversized) continue;
       const firstHunk = f.hunks[0];
       if (!firstHunk || firstHunk.newStart <= 6) continue;
       const cacheKey = `${reviewKey}::${f.path}`;
@@ -565,7 +568,7 @@ export function ReviewTabView({
               onClick={() => {
                 const next: Record<string, boolean> = {};
                 files.forEach((f) => {
-                  next[f.path] = true;
+                  next[fileCardKey(f)] = true;
                 });
                 setCollapsed(next);
                 setMenuOpen(false);
@@ -590,17 +593,26 @@ export function ReviewTabView({
             </div>
             {files.map((f, i) => {
               const badge = getFileBadge(f.name);
+              const cardKey = fileCardKey(f);
+              const sectionLabel =
+                f.section === "staged"
+                  ? "暂存"
+                  : f.section === "unstaged"
+                    ? "未暂存"
+                    : f.section === "untracked"
+                      ? "新文件"
+                      : "";
               return (
-                <div key={f.path}>
+                <div key={cardKey}>
                   {i > 0 && <div className="ios-sep ml-[52px]" />}
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => {
-                      setCollapsed((prev) => ({ ...prev, [f.path]: false }));
+                      setCollapsed((prev) => ({ ...prev, [cardKey]: false }));
                       setJumpOpen(false);
                       requestAnimationFrame(() => {
-                        cardRefs.current[f.path]?.scrollIntoView({
+                        cardRefs.current[cardKey]?.scrollIntoView({
                           behavior: "smooth",
                           block: "start"
                         });
@@ -618,6 +630,11 @@ export function ReviewTabView({
                         {badge.label}
                       </span>
                       <span className="ios-subhead text-[var(--label)] truncate">{f.name}</span>
+                      {sectionLabel && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--fill-3)] text-[var(--label-2)] shrink-0">
+                          {sectionLabel}
+                        </span>
+                      )}
                     </span>
                     <DiffStat added={f.added} removed={f.removed} className="ios-footnote" />
                   </button>
@@ -672,17 +689,26 @@ export function ReviewTabView({
         <div>
           {files.map((f) => {
             const badge = getFileBadge(f.name);
-            const isCollapsed = Boolean(collapsed[f.path]);
+            const cardKey = fileCardKey(f);
+            const isCollapsed = Boolean(collapsed[cardKey]);
             const dirLabel = compactDirPath(f.path, 26);
             const lang = inferLanguageFromPath(f.path);
             const cacheKey = `${reviewKey}::${f.path}`;
             const cachedHead = fileLines[cacheKey];
+            const sectionLabel =
+              f.section === "staged"
+                ? "暂存"
+                : f.section === "unstaged"
+                  ? "未暂存"
+                  : f.section === "untracked"
+                    ? "未跟踪"
+                    : "";
 
             return (
               <div
-                key={f.path}
+                key={cardKey}
                 ref={(el) => {
-                  cardRefs.current[f.path] = el;
+                  cardRefs.current[cardKey] = el;
                 }}
                 className="bg-[var(--bg-grouped-2)]"
               >
@@ -698,19 +724,44 @@ export function ReviewTabView({
                   </span>
                   <button
                     type="button"
-                    onClick={() =>
+                    disabled={Boolean(f.isDeleted)}
+                    onClick={() => {
+                      if (f.isDeleted) return;
                       onOpenFileTab(
                         f.path,
                         f.hunks[0] ? `L${f.hunks[0].newStart}` : undefined
-                      )
-                    }
-                    className="flex-1 min-w-0 text-left py-1.5 active:opacity-60"
+                      );
+                    }}
+                    className="flex-1 min-w-0 text-left py-1.5 active:opacity-60 disabled:opacity-100"
                   >
-                    <span className="block text-[15px] leading-5 font-semibold text-[var(--label)] truncate">
-                      {f.name}
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={cx(
+                          "text-[15px] leading-5 font-semibold text-[var(--label)] truncate",
+                          f.isDeleted && "line-through text-[var(--label-2)]"
+                        )}
+                      >
+                        {f.name}
+                      </span>
+                      {sectionLabel && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--fill-3)] text-[var(--label-2)] shrink-0">
+                          {sectionLabel}
+                        </span>
+                      )}
+                      {f.isDeleted && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[rgba(255,59,48,0.12)] text-[var(--ios-red)] shrink-0">
+                          已删除
+                        </span>
+                      )}
+                      {!f.isDeleted && f.isNew && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[rgba(52,199,89,0.14)] text-[var(--ios-green)] shrink-0">
+                          新增
+                        </span>
+                      )}
                     </span>
-                    {dirLabel && (
+                    {(dirLabel || f.oldPath) && (
                       <span className="block ios-caption font-mono text-[var(--label-2)] truncate">
+                        {f.oldPath ? `${compactDirPath(f.oldPath, 16) ? `${compactDirPath(f.oldPath, 16)}/` : ""}${f.oldPath.split("/").pop()} → ` : ""}
                         {dirLabel}
                       </span>
                     )}
@@ -719,7 +770,7 @@ export function ReviewTabView({
                   <button
                     type="button"
                     onClick={() =>
-                      setCollapsed((prev) => ({ ...prev, [f.path]: !isCollapsed }))
+                      setCollapsed((prev) => ({ ...prev, [cardKey]: !isCollapsed }))
                     }
                     aria-expanded={!isCollapsed}
                     aria-label={isCollapsed ? `展开 ${f.name}` : `折叠 ${f.name}`}
@@ -739,10 +790,21 @@ export function ReviewTabView({
                 {/* Hunks body */}
                 {!isCollapsed && (
                   <div className="overflow-x-auto py-1.5 bg-[var(--code-bg)] ios-hairline-b">
+                    {f.hunks.length === 0 && (
+                      <div className="px-4 py-2.5 ios-footnote text-[var(--label-2)]">
+                        {f.binaryOrOversized
+                          ? "二进制或超大文件（未展开行级对比，可点击上方文件名预览）"
+                          : f.oldPath
+                            ? "文件已重命名或移动（内容无改动）"
+                            : f.isDeleted
+                              ? "文件已删除"
+                              : "空文件或权限模式变更"}
+                      </div>
+                    )}
                     {f.hunks.map((hunk, hIdx) => {
                       const prevEnd =
                         hIdx === 0 ? 0 : getHunkNewEnd(f.hunks[hIdx - 1]);
-                      const gapKey = `${f.path}::gap::${hIdx}`;
+                      const gapKey = `${cardKey}::gap::${hIdx}`;
 
                       // First hunk with top gap > 6 and cached lines available -> show Lines 1..3 + folded 4..gapEnd
                       const showHeadPreview =

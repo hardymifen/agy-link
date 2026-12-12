@@ -118,8 +118,10 @@ import {
   type InspectorTab
 } from "./components/BottomInspectorDrawer";
 import {
+  computeLatestArtifactResolutionMap,
   formatArtifactApprovalMessage,
   formatArtifactCommentMessage,
+  parseApprovalMessage,
   resolveSupportedThoughtLevelsForModel
 } from "./utils/artifact-utils";
 import type { TurnSummaryOption } from "./components/ReviewTabView";
@@ -677,6 +679,28 @@ export function App() {
     [sessions, activeSessionId]
   );
 
+  const activeProjectDir = useMemo(
+    () =>
+      activeSession?.projectPath ||
+      activeSession?.cwd ||
+      draftTarget?.cwd ||
+      deviceInfo?.defaultCwd ||
+      "",
+    [
+      activeSession?.projectPath,
+      activeSession?.cwd,
+      draftTarget?.cwd,
+      deviceInfo?.defaultCwd
+    ]
+  );
+  const activeProjectDirRef = useRef(activeProjectDir);
+  activeProjectDirRef.current = activeProjectDir;
+
+  const latestArtifactStates = useMemo(
+    () => computeLatestArtifactResolutionMap(messages, activeProjectDir),
+    [messages, activeProjectDir]
+  );
+
   // Keep phone screen awake while a live turn is actively running in the foreground
   useScreenWakeLock(Boolean(running || activeSession?.running));
 
@@ -796,7 +820,18 @@ export function App() {
           cur &&
           cur.length === items.length &&
           items.some((it, i) => it.images.length > (cur[i]?.images.length ?? 0));
-        if (!cur || cur.length === 0 || hasMoreImages) {
+        const hasMoreAttachments =
+          cur &&
+          cur.length === items.length &&
+          items.some((it, i) => {
+            const nextAtts = it.attachments ?? [];
+            const curAtts = cur[i]?.attachments ?? [];
+            if (nextAtts.length > curAtts.length) return true;
+            return nextAtts.some(
+              (a, ai) => a.content.length > (curAtts[ai]?.content.length ?? 0)
+            );
+          });
+        if (!cur || cur.length === 0 || hasMoreImages || hasMoreAttachments) {
           nextQueues[k] = items;
           if (paused[k]) nextPaused[k] = true;
           else delete nextPaused[k];
@@ -1549,9 +1584,14 @@ export function App() {
 
     try {
       const slSeq = ++sessionListReqSeqRef.current;
+      const skillCwd = activeProjectDirRef.current;
       const [infoRes, skRes, slRes] = await Promise.allSettled([
         client.call<DeviceInfo>(devId, "device.info"),
-        client.call<{ skills: SlashCommandItem[] }>(devId, "skills.list"),
+        client.call<{ skills: SlashCommandItem[] }>(
+          devId,
+          "skills.list",
+          skillCwd ? { cwd: skillCwd } : {}
+        ),
         client.call<{ sessions: SessionSummary[] }>(devId, "session.list")
       ]);
       if (
@@ -1588,7 +1628,16 @@ export function App() {
         cachePatch.skills = skRes.value.skills;
       }
       if (slRes.status === "fulfilled" && sessionListReqSeqRef.current === slSeq) {
-        setSessions(slRes.value.sessions);
+        setSessions((prev) => {
+          const curSid = activeSessionRef.current;
+          if (!curSid || slRes.value.sessions.some((s) => s.sessionId === curSid)) {
+            return slRes.value.sessions;
+          }
+          const preserved = prev.find((s) => s.sessionId === curSid);
+          return preserved && !preserved.meta.deleted && !preserved.meta.isSideQuestion
+            ? [...slRes.value.sessions, preserved]
+            : slRes.value.sessions;
+        });
         cachePatch.sessions = slRes.value.sessions;
       } else if (slRes.status === "rejected") {
         const reason = slRes.reason;
@@ -1697,7 +1746,16 @@ export function App() {
           activeDeviceIdRef.current === devId &&
           sessionListReqSeqRef.current === slSeq
         ) {
-          setSessions(r.sessions);
+          setSessions((prev) => {
+            const curSid = activeSessionRef.current;
+            if (!curSid || r.sessions.some((s) => s.sessionId === curSid)) {
+              return r.sessions;
+            }
+            const preserved = prev.find((s) => s.sessionId === curSid);
+            return preserved && !preserved.meta.deleted && !preserved.meta.isSideQuestion
+              ? [...r.sessions, preserved]
+              : r.sessions;
+          });
           saveCachedDevice(devId, { sessions: r.sessions });
 
           const curSid = activeSessionRef.current;
@@ -2393,6 +2451,26 @@ export function App() {
     }
   }
 
+  // Refresh project-scoped skills when switching to a different project directory
+  useEffect(() => {
+    const devId = activeDevice?.deviceId;
+    if (!client || !devId || !activeOnline || !activeProjectDir) return;
+    let cancelled = false;
+    void client
+      .call<{ skills: SlashCommandItem[] }>(devId, "skills.list", {
+        cwd: activeProjectDir
+      })
+      .then((res) => {
+        if (!cancelled && activeDeviceIdRef.current === devId && Array.isArray(res.skills)) {
+          setSkills(res.skills);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client, activeDevice?.deviceId, activeOnline, activeProjectDir]);
+
   async function handleSelectSession(s: SessionSummary) {
     if (!client || !activeDevice) return;
     const devId = activeDevice.deviceId;
@@ -2439,19 +2517,20 @@ export function App() {
       oldestLineIdx: cached?.oldestLineIdx
     });
     saveCachedDevice(devId, { lastSessionId: s.sessionId });
-    if (s.unread || s.meta.markedAsUnread) {
-      setSessions((prev) =>
-        prev.map((item) =>
-          item.sessionId === s.sessionId
-            ? {
-                ...item,
-                unread: false,
-                meta: { ...item.meta, markedAsUnread: false }
-              }
-            : item
-        )
-      );
-    }
+    setSessions((prev) => {
+      const cleanItem: SessionSummary =
+        s.unread || s.meta.markedAsUnread
+          ? {
+              ...s,
+              unread: false,
+              meta: { ...s.meta, markedAsUnread: false }
+            }
+          : s;
+      const exists = prev.some((item) => item.sessionId === s.sessionId);
+      return exists
+        ? prev.map((item) => (item.sessionId === s.sessionId ? cleanItem : item))
+        : [...prev, cleanItem];
+    });
 
     // L2 IndexedDB cache lookup (scoped to deviceId::sessionId) if L1 missed
     if (!cached) {
@@ -2917,6 +2996,24 @@ export function App() {
       activeSessionRef.current !== sid
     ) {
       return;
+    }
+
+    // Approving a Plan/Artifact ("Proceed") automatically exits read-only "plan" mode
+    const isSideNow = Boolean(
+      currentSummary?.meta.isSideQuestion ||
+        (sideQuestionTitle && sideQuestionTitle.sessionId === sid)
+    );
+    if (
+      !isSideNow &&
+      sessionConfigRef.current?.execPolicy === "plan" &&
+      parseApprovalMessage(text) !== null
+    ) {
+      const nextCfg: SessionConfigState = {
+        ...sessionConfigRef.current,
+        execPolicy: "auto"
+      };
+      sessionConfigRef.current = nextCfg;
+      setSessionConfig(nextCfg);
     }
 
     const userMsgId = `user-${Date.now()}`;
@@ -3835,7 +3932,7 @@ export function App() {
     const files =
       targetMsg.fileChanges && targetMsg.fileChanges.length > 0
         ? targetMsg.fileChanges
-        : extractLiveTurnFileChanges(targetMsg.toolCalls);
+        : extractLiveTurnFileChanges(targetMsg.toolCalls, activeProjectDirRef.current);
     const label = targetMsg.promptPreview || activeSession?.title || "本轮代码变更";
     handleOpenTurnReview(messageId, label, files);
   }
@@ -3895,13 +3992,15 @@ export function App() {
 
   async function handleAskSideQuestion(
     question: string,
-    images: PromptImage[]
+    images: PromptImage[],
+    attachments?: PromptFileAttachment[]
   ): Promise<void> {
     if (!client || !activeDevice) {
       throw new Error("设备未连接，请先连接或选择一台设备");
     }
     const cleanQ = question.trim();
-    if (!cleanQ && images.length === 0) return;
+    const validAttachments = attachments ?? [];
+    if (!cleanQ && images.length === 0 && validAttachments.length === 0) return;
     const devId = activeDevice.deviceId;
     const parentSid = activeSessionRef.current;
     const reqEpoch = contextEpochRef.current;
@@ -3920,6 +4019,7 @@ export function App() {
       ...(parentSid ? { parentSessionId: parentSid } : {}),
       question: cleanQ,
       ...(images.length > 0 ? { images } : {}),
+      ...(validAttachments.length > 0 ? { attachments: validAttachments } : {}),
       cwd,
       ...(projectId ? { projectId } : {}),
       ...(model ? { model } : {})
@@ -4178,11 +4278,17 @@ export function App() {
     setInspectorSnap((s) => (s === "closed" ? "half" : s));
 
     const isTaskLogPath = /\/\.system_generated\/tasks\/[^/]+$/i.test(normKey);
+    const previewCwd = activeProjectDirRef.current;
     try {
       const res = await client.call<FilePreviewResult>(
         devId,
         "file.preview",
-        { path: filePath, lineRange, ...(isTaskLogPath ? { tail: true } : {}) }
+        {
+          path: filePath,
+          lineRange,
+          ...(previewCwd ? { cwd: previewCwd } : {}),
+          ...(isTaskLogPath ? { tail: true } : {})
+        }
       );
       if (
         contextEpochRef.current !== reqEpoch ||
@@ -4224,6 +4330,7 @@ export function App() {
   }
 
   async function handleRefreshFileTab(
+    targetTabId: string,
     filePath: string,
     lineRange?: string,
     options?: { tail?: boolean }
@@ -4231,13 +4338,14 @@ export function App() {
     if (!client || !activeDevice || !activeOnline) return;
     const devId = activeDevice.deviceId;
     const normKey = normalizePathKey(filePath);
-    const tabId = `file:${normKey}`;
     const reqEpoch = contextEpochRef.current;
     const isTaskLogPath = /\/\.system_generated\/tasks\/[^/]+$/i.test(normKey);
+    const previewCwd = activeProjectDirRef.current;
     try {
       const res = await client.call<FilePreviewResult>(devId, "file.preview", {
         path: filePath,
         lineRange,
+        ...(previewCwd ? { cwd: previewCwd } : {}),
         ...(options?.tail || isTaskLogPath ? { tail: true } : {})
       });
       if (
@@ -4248,7 +4356,7 @@ export function App() {
       }
       setInspectorTabs((prev) =>
         prev.map((t) =>
-          t.id === tabId && t.kind === "file"
+          (t.id === targetTabId || (t.kind === "file" && t.path === filePath)) && t.kind === "file"
             ? {
                 ...t,
                 title: res.name || t.title,
@@ -4270,11 +4378,12 @@ export function App() {
     filePath: string
   ): Promise<{ lines: string[]; truncated: boolean } | null> {
     if (!client || !activeDevice || !activeOnline) return null;
+    const previewCwd = activeProjectDirRef.current;
     try {
       const res = await client.call<FilePreviewResult>(
         activeDevice.deviceId,
         "file.preview",
-        { path: filePath }
+        { path: filePath, ...(previewCwd ? { cwd: previewCwd } : {}) }
       );
       if (res.isBase64) return null;
       return {
@@ -4293,7 +4402,7 @@ export function App() {
       const fc =
         m.fileChanges && m.fileChanges.length > 0
           ? m.fileChanges
-          : extractLiveTurnFileChanges(m.toolCalls);
+          : extractLiveTurnFileChanges(m.toolCalls, activeProjectDir);
       if (fc.length === 0) continue;
       const stats = fc.reduce(
         (acc, item) => ({ added: acc.added + item.added, removed: acc.removed + item.removed }),
@@ -4319,7 +4428,7 @@ export function App() {
       const liveFiles =
         liveMsg.fileChanges && liveMsg.fileChanges.length > 0
           ? liveMsg.fileChanges
-          : extractLiveTurnFileChanges(liveMsg.toolCalls);
+          : extractLiveTurnFileChanges(liveMsg.toolCalls, activeProjectDir);
       if (liveFiles.length === 0) return t;
       return {
         ...t,
@@ -4571,12 +4680,7 @@ export function App() {
     );
   }
 
-  const currentProjectDir =
-    activeSession?.projectPath ||
-    activeSession?.cwd ||
-    draftTarget?.cwd ||
-    deviceInfo?.defaultCwd ||
-    "";
+  const currentProjectDir = activeProjectDir;
   const effectiveMobileView: "list" | "chat" = activeDevice ? mobileView : "chat";
 
   return (
@@ -4870,12 +4974,26 @@ export function App() {
           onOpenFileTab={stableOpenFile}
           onRefreshFileTab={handleRefreshFileTab}
           onSubmitArtifactFeedback={async (artifactPath, action) => {
+            if (running || Boolean(activeSession?.running)) {
+              showToast("当前会话正在执行中，请等待本轮结束后再提交审阅");
+              throw new Error("会话正在执行中");
+            }
             const msg = action.approved
-              ? formatArtifactApprovalMessage(artifactPath, action.comment)
-              : formatArtifactCommentMessage(artifactPath, action.comment ?? "");
-            await handleSendPrompt(msg, []);
-            showToast(action.approved ? "已批准执行该方案" : "已发送文档修改意见");
+              ? formatArtifactApprovalMessage(artifactPath, action.comment, currentProjectDir)
+              : formatArtifactCommentMessage(artifactPath, action.comment ?? "", currentProjectDir);
+            try {
+              await handleSendPrompt(msg, []);
+              showToast(action.approved ? "已批准执行该方案" : "已发送文档修改意见");
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : "提交文档审阅反馈失败");
+              throw err;
+            }
           }}
+          isSideQuestionSession={Boolean(
+            activeSession?.meta.isSideQuestion ||
+              (sideQuestionTitle && sideQuestionTitle.sessionId === activeSessionId)
+          )}
+          resolvedArtifactStates={latestArtifactStates}
           onOpenWorkspaceReview={handleOpenWorkspaceReview}
           onOpenScreenTab={() => void handleQuickScreenshot()}
           onOpenSubsessionTab={handleOpenSubsessionTab}

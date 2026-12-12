@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type JSX } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Loader2 } from "lucide-react";
 import { IOSButton, cx } from "./ios";
+import { hasValidParsedAnswer, parseAnswerText } from "../utils/question-utils";
+
+export { hasValidParsedAnswer, parseAnswerText };
 
 /* ============================================================
  * QuestionCard — iOS-styled answer card for the agent's
@@ -80,52 +83,6 @@ export function parseAskQuestionInput(input: unknown): AskQuestionItem[] {
     out.push({ question, options, isMultiSelect });
   }
   return out;
-}
-
-/**
- * "Duration: 33s\nCreated At: ...\nA1: foo\nA2: bar; baz" → ["foo", "bar; baz"].
- * Multi-line answers are kept (continuation lines are appended).
- */
-export function parseAnswerText(answerText: string | null | undefined): string[] {
-  if (!answerText) return [];
-  const answers: string[] = [];
-  let current = -1;
-  for (const rawLine of answerText.replace(/\r/g, "").split("\n")) {
-    const line = rawLine.trimEnd();
-    if (/^\s*(Duration|Created At)\s*:/i.test(line)) {
-      current = -1;
-      continue;
-    }
-    const m = line.match(/^\s*A(\d+)\s*[:：]\s?(.*)$/);
-    if (m) {
-      const idx = Math.max(0, Number.parseInt(m[1], 10) - 1);
-      while (answers.length < idx) answers.push("");
-      answers[idx] = m[2].trim();
-      current = idx;
-      continue;
-    }
-    if (current >= 0 && line.trim()) {
-      answers[current] = answers[current] ? `${answers[current]}\n${line.trim()}` : line.trim();
-    }
-  }
-  return answers;
-}
-
-/**
- * Validates that an answer string actually parsed into at least one non-empty
- * structured A1..An answer matching the question set.
- */
-export function hasValidParsedAnswer(
-  answerText: string | null | undefined,
-  questionCount?: number
-): boolean {
-  const parsed = parseAnswerText(answerText);
-  const nonEmpty = parsed.filter((a) => Boolean(a && a.trim()));
-  if (nonEmpty.length === 0) return false;
-  if (typeof questionCount === "number" && questionCount > 0) {
-    return parsed.length <= questionCount;
-  }
-  return true;
 }
 
 export interface ConversationalQuestionResult {
@@ -441,8 +398,8 @@ export function QuestionCard({
   const effectiveAnswer = answerText ?? localAnswer;
   const parsedAnswers = useMemo(() => parseAnswerText(effectiveAnswer), [effectiveAnswer]);
   const hasStructuredAnswer = useMemo(
-    () => parsedAnswers.some((a) => Boolean(a && a.trim())),
-    [parsedAnswers]
+    () => hasValidParsedAnswer(effectiveAnswer, questions.length),
+    [effectiveAnswer, questions.length]
   );
 
   const total = questions.length;
@@ -482,6 +439,10 @@ export function QuestionCard({
 
   const toggleOther = () => {
     if (!q || locked) return;
+    if (advanceTimer.current) {
+      window.clearTimeout(advanceTimer.current);
+      advanceTimer.current = null;
+    }
     update(safeIndex, (s) => {
       const open = !s.otherOpen;
       return {

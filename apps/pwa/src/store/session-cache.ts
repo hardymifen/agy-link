@@ -68,7 +68,7 @@ let memQueuesSeeded = false;
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
-function sanitizeQueuedItems(raw: unknown): CachedQueuedPrompt[] {
+export function sanitizeQueuedItems(raw: unknown): CachedQueuedPrompt[] {
   if (!Array.isArray(raw)) return [];
   const out: CachedQueuedPrompt[] = [];
   for (const item of raw) {
@@ -77,9 +77,45 @@ function sanitizeQueuedItems(raw: unknown): CachedQueuedPrompt[] {
     const id = typeof rec.id === "string" ? rec.id : "";
     const text = typeof rec.text === "string" ? rec.text : "";
     const createdAt = typeof rec.createdAt === "string" ? rec.createdAt : new Date().toISOString();
-    const images = Array.isArray(rec.images) ? (rec.images as PromptImage[]) : [];
-    if (!id || (!text.trim() && images.length === 0)) continue;
-    out.push({ id, text, images, createdAt });
+    const images: PromptImage[] = Array.isArray(rec.images)
+      ? rec.images.filter(
+          (img): img is PromptImage =>
+            Boolean(
+              img &&
+                typeof img === "object" &&
+                typeof (img as PromptImage).mimeType === "string" &&
+                typeof (img as PromptImage).dataBase64 === "string" &&
+                (img as PromptImage).dataBase64.length > 0
+            )
+        )
+      : [];
+    const attachments: PromptFileAttachment[] = Array.isArray(rec.attachments)
+      ? rec.attachments
+          .filter(
+            (a): a is Record<string, unknown> =>
+              Boolean(
+                a &&
+                  typeof a === "object" &&
+                  typeof (a as Record<string, unknown>).name === "string" &&
+                  String((a as Record<string, unknown>).name).trim() &&
+                  typeof (a as Record<string, unknown>).content === "string"
+              )
+          )
+          .map((a) => ({
+            name: String(a.name).trim(),
+            ...(typeof a.mimeType === "string" ? { mimeType: a.mimeType } : {}),
+            content: String(a.content),
+            ...(typeof a.size === "number" && a.size >= 0 ? { size: a.size } : {})
+          }))
+      : [];
+    if (!id || (!text.trim() && images.length === 0 && attachments.length === 0)) continue;
+    out.push({
+      id,
+      text,
+      images,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      createdAt
+    });
   }
   return out;
 }
@@ -140,7 +176,18 @@ function writeQueuesLocalMirror(
   const writeStripped = () => {
     const stripped: Record<string, CachedQueuedPrompt[]> = {};
     for (const [k, items] of Object.entries(nonEmptyQueues)) {
-      stripped[k] = items.map((it) => ({ ...it, images: [] }));
+      stripped[k] = items.map((it) => ({
+        ...it,
+        images: [],
+        ...(it.attachments && it.attachments.length > 0
+          ? {
+              attachments: it.attachments.map((a) => ({
+                ...a,
+                content: ""
+              }))
+            }
+          : {})
+      }));
     }
     localStorage.setItem(
       LS_QUEUES_KEY,

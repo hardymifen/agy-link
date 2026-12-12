@@ -76,7 +76,13 @@ import {
   getFileBadge
 } from "../utils/diff-utils";
 import { parseBtwPrompt } from "../utils/btw-utils";
-import { resolveSupportedThoughtLevelsForModel } from "../utils/artifact-utils";
+import {
+  computeTurnArtifactResolutionMap,
+  extractActionableArtifacts,
+  extractActiveComposerToken,
+  replaceActiveComposerToken,
+  resolveSupportedThoughtLevelsForModel
+} from "../utils/artifact-utils";
 import {
   formatModelDisplayName,
   pickCodexModelSlugFromGroupModels
@@ -249,7 +255,11 @@ interface ChatViewProps {
     images: PromptImage[],
     attachments?: PromptFileAttachment[]
   ) => Promise<void>;
-  onAskSideQuestion?: (question: string, images: PromptImage[]) => Promise<void>;
+  onAskSideQuestion?: (
+    question: string,
+    images: PromptImage[],
+    attachments?: PromptFileAttachment[]
+  ) => Promise<void>;
   queuedMessages?: QueuedPromptItem[];
   queuePaused?: boolean;
   pushingQueueId?: string | null;
@@ -503,6 +513,7 @@ export function ChatView({
   onToast
 }: ChatViewProps) {
   const [text, setText] = useState("");
+  const [caretPos, setCaretPos] = useState(0);
   const [images, setImages] = useState<PromptImage[]>([]);
   const [attachments, setAttachments] = useState<PromptFileAttachment[]>([]);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -566,12 +577,52 @@ export function ChatView({
   const mentionScrollRef = useRef<HTMLDivElement>(null);
   const blurTimerRef = useRef<number | null>(null);
   const sendingRef = useRef(false);
-  const activeContextKeyRef = useRef("");
-  activeContextKeyRef.current = `${activeDevice?.deviceId ?? "none"}::${
-    activeSession?.sessionId ??
-    sessionConfig?.sessionId ??
-    (customTitle ? `side:${customTitle}` : `draft:${draftProjectName ?? ""}`)
+  // Note: buildDraftSessionConfig sets sessionConfig.sessionId = "" (empty string), so use `||`
+  // rather than `??` so distinct project drafts never collapse to the same empty session key.
+  const activeContextKey = `${activeDevice?.deviceId ?? "none"}::${
+    activeSession?.sessionId ||
+    sessionConfig?.sessionId ||
+    (customTitle ? `side:${customTitle}` : `draft:${projectDir || draftProjectName || ""}`)
   }`;
+  const activeContextKeyRef = useRef("");
+  activeContextKeyRef.current = activeContextKey;
+  const prevContextKeyRef = useRef(activeContextKey);
+  const draftsByContextRef = useRef<
+    Map<
+      string,
+      {
+        text: string;
+        images: PromptImage[];
+        attachments: PromptFileAttachment[];
+      }
+    >
+  >(new Map());
+  const latestDraftRef = useRef({ text, images, attachments });
+  latestDraftRef.current = { text, images, attachments };
+
+  // Isolate unsent composer drafts per conversation / device context so switching never leaks text or files
+  useEffect(() => {
+    const prevKey = prevContextKeyRef.current;
+    if (prevKey === activeContextKey) return;
+    prevContextKeyRef.current = activeContextKey;
+    const curDraft = latestDraftRef.current;
+    if (curDraft.text || curDraft.images.length > 0 || curDraft.attachments.length > 0) {
+      draftsByContextRef.current.set(prevKey, curDraft);
+      while (draftsByContextRef.current.size > 30) {
+        const oldest = draftsByContextRef.current.keys().next().value;
+        if (oldest === undefined) break;
+        draftsByContextRef.current.delete(oldest);
+      }
+    } else {
+      draftsByContextRef.current.delete(prevKey);
+    }
+    const nextDraft = draftsByContextRef.current.get(activeContextKey);
+    const nextText = nextDraft?.text ?? "";
+    setText(nextText);
+    setCaretPos(nextText.length);
+    setImages(nextDraft?.images ?? []);
+    setAttachments(nextDraft?.attachments ?? []);
+  }, [activeContextKey]);
 
   const deviceOnline = activeDevice
     ? Boolean(presence[activeDevice.deviceId]?.online) && !linkRevoked
@@ -780,10 +831,15 @@ export function ChatView({
   const liveActivityDetail =
     runningSubagents[0]?.role || runningTasks[0]?.title || runningTasks[0]?.taskId || "";
 
-  const mentionQuery = useMemo(() => {
-    const atMatch = text.match(/(?:^|\s)@([^\s@]*)$/);
-    return atMatch ? atMatch[1] : "";
-  }, [text]);
+  const activeToken = useMemo(
+    () => extractActiveComposerToken(text, caretPos),
+    [text, caretPos]
+  );
+
+  const mentionQuery = useMemo(
+    () => (activeToken?.kind === "mention" ? activeToken.query : ""),
+    [activeToken]
+  );
 
   // Search workspace files recursively when `@` mention palette opens or query changes
   useEffect(() => {
@@ -901,8 +957,7 @@ export function ChatView({
   }, [sessionConfig?.availableCommands, skills]);
 
   const filteredCommands = useMemo(() => {
-    const m = text.match(/(?:^|\s)\/([^\s/]*)$/);
-    const q = m ? m[1].toLowerCase() : "";
+    const q = activeToken?.kind === "slash" ? activeToken.query.toLowerCase() : "";
     if (!q) return allCommands;
     const qCompact = q.replace(/[-_\s]/g, "");
     return allCommands.filter((c) => {
@@ -914,7 +969,7 @@ export function ChatView({
         c.description.toLowerCase().includes(q)
       );
     });
-  }, [allCommands, text]);
+  }, [allCommands, activeToken]);
 
   const commandMap = useMemo(
     () => new Map(allCommands.map((c) => [c.name.toLowerCase(), c])),
@@ -1297,9 +1352,27 @@ export function ChatView({
         parsed.push(await readTextAttachmentFile(f));
       }
       setAttachments((prev) => {
-        const map = new Map(prev.map((p) => [p.name, p]));
-        for (const item of parsed) map.set(item.name, item);
-        return Array.from(map.values()).slice(0, 6);
+        const out = [...prev];
+        for (const item of parsed) {
+          if (out.length >= 6) break;
+          // Deduplicate if the exact same filename + content is already attached
+          if (out.some((p) => p.name === item.name && p.content === item.content)) {
+            continue;
+          }
+          let candidateName = item.name;
+          if (out.some((p) => p.name === candidateName)) {
+            const dotIdx = item.name.lastIndexOf(".");
+            const stem = dotIdx > 0 ? item.name.slice(0, dotIdx) : item.name;
+            const ext = dotIdx > 0 ? item.name.slice(dotIdx) : "";
+            let suffix = 2;
+            while (out.some((p) => p.name === `${stem} (${suffix})${ext}`)) {
+              suffix++;
+            }
+            candidateName = `${stem} (${suffix})${ext}`;
+          }
+          out.push(candidateName === item.name ? item : { ...item, name: candidateName });
+        }
+        return out.slice(0, 6);
       });
     } catch (err) {
       onToast(err instanceof Error ? err.message : "读取附加文件失败");
@@ -1336,7 +1409,9 @@ export function ChatView({
     // /btw bypasses waiting queue unconditionally so parallel side questions never wait behind main turn
     if (running && !hasPendingAskQuestion && !btw.isBtw && onEnqueuePrompt) {
       onEnqueuePrompt(text, images, attachments.length > 0 ? attachments : undefined);
+      draftsByContextRef.current.delete(activeContextKeyRef.current);
       setText("");
+      setCaretPos(0);
       setImages([]);
       setAttachments([]);
       setSlashOpen(false);
@@ -1352,7 +1427,9 @@ export function ChatView({
     const outText = text;
     const outImages = images;
     const outAttachments = attachments;
+    draftsByContextRef.current.delete(originContextKey);
     setText("");
+    setCaretPos(0);
     setImages([]);
     setAttachments([]);
     setSlashOpen(false);
@@ -1363,13 +1440,11 @@ export function ChatView({
     isNearBottomRef.current = true;
     try {
       if (btw.isBtw && onAskSideQuestion) {
-        const sideQ =
-          outAttachments.length > 0
-            ? `${btw.question}\n\n${outAttachments
-                .map((a) => `\`\`\`${a.name}\n${a.content.slice(0, 40_000)}\n\`\`\``)
-                .join("\n\n")}`
-            : btw.question;
-        await onAskSideQuestion(sideQ, outImages);
+        await onAskSideQuestion(
+          btw.question,
+          outImages,
+          outAttachments.length > 0 ? outAttachments : undefined
+        );
       } else {
         await onSendPrompt(
           outText,
@@ -1380,9 +1455,19 @@ export function ChatView({
     } catch (err) {
       // Restore unsent draft only if still on the exact same context and user hasn't typed a new draft
       if (activeContextKeyRef.current === originContextKey) {
-        setText((cur) => (cur.trim().length > 0 ? cur : outText));
+        setText((cur) => {
+          const next = cur.trim().length > 0 ? cur : outText;
+          setCaretPos(next.length);
+          return next;
+        });
         setImages((cur) => (cur.length > 0 ? cur : outImages));
         setAttachments((cur) => (cur.length > 0 ? cur : outAttachments));
+      } else {
+        draftsByContextRef.current.set(originContextKey, {
+          text: outText,
+          images: outImages,
+          attachments: outAttachments
+        });
       }
       onToast(err instanceof Error ? err.message : "发送失败");
     } finally {
@@ -1567,8 +1652,12 @@ export function ChatView({
   }
 
   async function submitArtifactApprove(artifactPath: string) {
+    if (running) {
+      onToast("当前会话正在执行中，请等待本轮结束或先打断后再批准");
+      return;
+    }
     isNearBottomRef.current = true;
-    const msg = formatArtifactApprovalMessage(artifactPath);
+    const msg = formatArtifactApprovalMessage(artifactPath, undefined, projectDir);
     try {
       await onSendPrompt(msg, []);
       onToast("已批准执行该方案");
@@ -1579,8 +1668,12 @@ export function ChatView({
   }
 
   async function submitArtifactComment(artifactPath: string, comment: string) {
+    if (running) {
+      onToast("当前会话正在执行中，请等待本轮结束后再发送修改意见");
+      return;
+    }
     isNearBottomRef.current = true;
-    const msg = formatArtifactCommentMessage(artifactPath, comment);
+    const msg = formatArtifactCommentMessage(artifactPath, comment, projectDir);
     try {
       await onSendPrompt(msg, []);
       onToast("已发送文档修改意见");
@@ -2298,7 +2391,7 @@ export function ChatView({
             const turnChanges =
               m.fileChanges && m.fileChanges.length > 0
                 ? m.fileChanges
-                : extractLiveTurnFileChanges(m.toolCalls);
+                : extractLiveTurnFileChanges(m.toolCalls, projectDir);
             const turnStats = turnChanges.reduce(
               (acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }),
               { added: 0, removed: 0 }
@@ -2417,27 +2510,35 @@ export function ChatView({
                   </div>
                 )}
 
-                <ArtifactReviewCards
-                  toolCalls={toolCalls}
-                  resolvedStates={(() => {
-                    const map = new Map<string, "approved" | "commented">();
-                    for (const later of messages.slice(idx + 1)) {
-                      if (later.role !== "user") continue;
-                      const fb = parseArtifactFeedbackMessage(later.content);
-                      if (!fb) continue;
-                      if (fb.approved || !map.has(fb.artifactPath)) {
-                        map.set(fb.artifactPath, fb.approved ? "approved" : "commented");
-                      }
-                    }
-                    return map;
-                  })()}
-                  disabled={deviceOffline || isActivelyGenerating}
-                  onOpenFile={onOpenFile}
-                  onApprove={submitArtifactApprove}
-                  onComment={submitArtifactComment}
-                />
+                {(() => {
+                  const actionablePaths = new Set(
+                    extractActionableArtifacts(toolCalls, projectDir).map((a) => a.path)
+                  );
+                  return (
+                    <>
+                      <ArtifactReviewCards
+                        toolCalls={toolCalls}
+                        baseCwd={projectDir}
+                        resolvedStates={computeTurnArtifactResolutionMap(
+                          messages,
+                          idx,
+                          projectDir
+                        )}
+                        disabled={deviceOffline || running}
+                        onOpenFile={onOpenFile}
+                        onApprove={submitArtifactApprove}
+                        onComment={submitArtifactComment}
+                      />
 
-                <ArtifactChips toolCalls={toolCalls} onOpenFile={onOpenFile} />
+                      <ArtifactChips
+                        toolCalls={toolCalls}
+                        baseCwd={projectDir}
+                        excludePaths={actionablePaths}
+                        onOpenFile={onOpenFile}
+                      />
+                    </>
+                  );
+                })()}
 
                 <TurnStepsCard toolCalls={toolCalls} isStreaming={isActivelyGenerating} />
 
@@ -2845,7 +2946,15 @@ export function ChatView({
                             <div className="ios-subhead text-[var(--label)] line-clamp-2 break-words leading-[20px]">
                               {(() => {
                                 const qRaw = qItem.text.trim();
-                                if (!qRaw) return "（仅图片消息）";
+                                if (!qRaw) {
+                                  const hasImg = qItem.images.length > 0;
+                                  const hasAtt = Boolean(
+                                    qItem.attachments && qItem.attachments.length > 0
+                                  );
+                                  if (hasImg && hasAtt) return "（图片与文件消息）";
+                                  if (hasAtt) return "（仅文件消息）";
+                                  return "（仅图片消息）";
+                                }
                                 const pq = parsePromptSkills(qRaw, commandMap);
                                 if (pq.invoked.length === 0) return qRaw;
                                 return (
@@ -2900,6 +3009,11 @@ export function ChatView({
                                         );
                                         if (qItem.images.length > 0) {
                                           setImages((prev) => [...prev, ...qItem.images].slice(0, 4));
+                                        }
+                                        if (qItem.attachments && qItem.attachments.length > 0) {
+                                          setAttachments((prev) =>
+                                            [...prev, ...qItem.attachments!].slice(0, 6)
+                                          );
                                         }
                                         onRemoveQueuedPrompt(qItem.id);
                                         textareaRef.current?.focus();
@@ -3056,13 +3170,24 @@ export function ChatView({
                             type="button"
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={() => {
-                              setText((prev) =>
-                                /(?:^|\s)\/([^\s/]*)$/.test(prev)
-                                  ? prev.replace(/((?:^|\s))\/([^\s/]*)$/, `$1/${cmd.name} `)
-                                  : `${prev ? `${prev.trimEnd()} ` : ""}/${cmd.name} `
+                              const currentPos =
+                                textareaRef.current?.selectionStart ?? caretPos;
+                              const rep = replaceActiveComposerToken(
+                                text,
+                                currentPos,
+                                "slash",
+                                cmd.name
                               );
+                              setText(rep.text);
+                              setCaretPos(rep.caret);
                               setSlashOpen(false);
-                              textareaRef.current?.focus();
+                              requestAnimationFrame(() => {
+                                const ta = textareaRef.current;
+                                if (ta) {
+                                  ta.focus();
+                                  ta.setSelectionRange(rep.caret, rep.caret);
+                                }
+                              });
                             }}
                             className="w-full min-h-[48px] px-3 py-2 text-left active:bg-[var(--fill-2)] flex items-center gap-2.5"
                           >
@@ -3135,23 +3260,43 @@ export function ChatView({
                             type="button"
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={() => {
+                              const currentPos =
+                                textareaRef.current?.selectionStart ?? caretPos;
                               if (ent.type === "dir") {
-                                const dirRef = `${refLabel.replace(/\/+$/, "")}/`;
-                                setText((prev) =>
-                                  /(?:^|\s)@([^\s@]*)$/.test(prev)
-                                    ? prev.replace(/((?:^|\s))@([^\s@]*)$/, `$1@${dirRef}`)
-                                    : `${prev ? `${prev.trimEnd()} ` : ""}@${dirRef}`
+                                const rep = replaceActiveComposerToken(
+                                  text,
+                                  currentPos,
+                                  "mention",
+                                  refLabel,
+                                  { isDirectory: true }
                                 );
-                                textareaRef.current?.focus();
+                                setText(rep.text);
+                                setCaretPos(rep.caret);
+                                requestAnimationFrame(() => {
+                                  const ta = textareaRef.current;
+                                  if (ta) {
+                                    ta.focus();
+                                    ta.setSelectionRange(rep.caret, rep.caret);
+                                  }
+                                });
                                 return;
                               }
-                              setText((prev) =>
-                                /(?:^|\s)@([^\s@]*)$/.test(prev)
-                                  ? prev.replace(/((?:^|\s))@([^\s@]*)$/, `$1@${refLabel} `)
-                                  : `${prev ? `${prev.trimEnd()} ` : ""}@${refLabel} `
+                              const rep = replaceActiveComposerToken(
+                                text,
+                                currentPos,
+                                "mention",
+                                refLabel
                               );
+                              setText(rep.text);
+                              setCaretPos(rep.caret);
                               setMentionOpen(false);
-                              textareaRef.current?.focus();
+                              requestAnimationFrame(() => {
+                                const ta = textareaRef.current;
+                                if (ta) {
+                                  ta.focus();
+                                  ta.setSelectionRange(rep.caret, rep.caret);
+                                }
+                              });
                             }}
                             className="w-full min-h-[44px] px-4 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center gap-3"
                           >
@@ -3490,6 +3635,31 @@ export function ChatView({
                       />
                     </button>
                   )}
+                  {sessionConfig?.contextUsage &&
+                    typeof sessionConfig.contextUsage.used === "number" &&
+                    sessionConfig.contextUsage.used > 0 && (
+                      <span
+                        title={
+                          typeof sessionConfig.contextUsage.size === "number" &&
+                          sessionConfig.contextUsage.size > 0
+                            ? `当前上下文窗口：${formatCompactTokens(sessionConfig.contextUsage.used)} / ${formatCompactTokens(sessionConfig.contextUsage.size)}`
+                            : `当前上下文用量：${formatCompactTokens(sessionConfig.contextUsage.used)}`
+                        }
+                        className="h-[26px] px-2 rounded-full bg-[var(--fill-4)] text-[11.5px] tabular-nums text-[var(--label-2)] inline-flex items-center shrink-0"
+                      >
+                        {typeof sessionConfig.contextUsage.size === "number" &&
+                        sessionConfig.contextUsage.size > 0
+                          ? `上下文 ${Math.min(
+                              100,
+                              Math.round(
+                                (sessionConfig.contextUsage.used /
+                                  sessionConfig.contextUsage.size) *
+                                  100
+                              )
+                            )}%`
+                          : `上下文 ${formatCompactTokens(sessionConfig.contextUsage.used)}`}
+                      </span>
+                    )}
                 </div>
               )}
               <ComposerSkillChips
@@ -3615,9 +3785,16 @@ export function ChatView({
                     }}
                     onChange={(e) => {
                       const v = e.target.value;
+                      const pos = e.target.selectionStart ?? v.length;
                       setText(v);
-                      setSlashOpen(/(?:^|\s)\/[^\s/]*$/.test(v));
-                      setMentionOpen(/(?:^|\s)@[^\s@]*$/.test(v));
+                      setCaretPos(pos);
+                      const tok = extractActiveComposerToken(v, pos);
+                      setSlashOpen(tok?.kind === "slash");
+                      setMentionOpen(tok?.kind === "mention");
+                    }}
+                    onSelect={(e) => {
+                      const pos = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
+                      setCaretPos(pos);
                     }}
                     onPaste={handleComposerPaste}
                     onKeyDown={(e) => {
@@ -3750,15 +3927,17 @@ export function ChatView({
             <div className="px-8 pt-1.5 ios-footnote text-[var(--label-2)]">
               {!supportsMobileApproval
                 ? effectivePolicy === "plan"
-                  ? "只读规划：AI 只做分析和规划，不会修改任何文件。"
+                  ? effectiveChannel === "codex"
+                    ? "只读规划：本机 Codex CLI 运行于只读沙箱 (-s read-only)，只做分析与规划，不修改任何文件。"
+                    : "只读规划：向桌面会话注入只读规划指令约束（仅检索分析与产出方案；批准方案后将自动切回全自动执行）。"
                   : effectiveChannel === "codex"
                     ? "全自动：当前为本机 Codex CLI 非交互通道（不支持手机逐条审批弹窗；如需零写保护请切至「只读规划」）。"
                     : "全自动：当前为桌面端直连通道（工具权限由桌面端接管，如需只读检索请切至「只读规划」）。"
                 : effectivePolicy === "ask"
                   ? "交互审批：AI 执行写操作前会在手机上弹出面板，由你允许或拒绝。"
                   : effectivePolicy === "plan"
-                    ? "只读规划：AI 只做分析和规划，不会修改任何文件。"
-                    : "全自动：免审批流畅执行，AI 可直接读写文件和运行命令。"}
+                    ? "只读规划：ACP 引擎运行于只读规划模式，AI 只做分析和规划，不会修改任何文件。"
+                    : "全自动：免审批流畅执行，高危越权操作仍会升级至手机核准。"}
             </div>
           </div>
 

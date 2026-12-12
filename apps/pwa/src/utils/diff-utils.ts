@@ -95,6 +95,107 @@ export function formatAgo(iso?: string): string {
   });
 }
 
+export function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch !== "\\") {
+      for (const b of encoder.encode(ch)) bytes.push(b);
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) {
+      bytes.push(92);
+      break;
+    }
+    if (next >= "0" && next <= "7") {
+      let oct = next;
+      let step = 1;
+      while (
+        step < 3 &&
+        inner[i + 1 + step] !== undefined &&
+        inner[i + 1 + step]! >= "0" &&
+        inner[i + 1 + step]! <= "7"
+      ) {
+        oct += inner[i + 1 + step]!;
+        step++;
+      }
+      bytes.push(Number.parseInt(oct, 8) & 0xff);
+      i += step;
+      continue;
+    }
+    i++;
+    switch (next) {
+      case "a":
+        bytes.push(7);
+        break;
+      case "b":
+        bytes.push(8);
+        break;
+      case "t":
+        bytes.push(9);
+        break;
+      case "n":
+        bytes.push(10);
+        break;
+      case "v":
+        bytes.push(11);
+        break;
+      case "f":
+        bytes.push(12);
+        break;
+      case "r":
+        bytes.push(13);
+        break;
+      case '"':
+        bytes.push(34);
+        break;
+      case "\\":
+        bytes.push(92);
+        break;
+      default:
+        for (const b of encoder.encode(next)) bytes.push(b);
+        break;
+    }
+  }
+  return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+}
+
+function parseDiffGitHeaderPaths(rest: string): { oldRaw: string; newRaw: string } {
+  const s = rest.trim();
+  if (s.startsWith('"')) {
+    let i = 1;
+    while (i < s.length) {
+      if (s[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (s[i] === '"') break;
+      i++;
+    }
+    if (i < s.length) {
+      const oldRaw = unquoteGitPath(s.slice(0, i + 1));
+      const newRaw = unquoteGitPath(s.slice(i + 1).trim());
+      return { oldRaw, newRaw: newRaw || oldRaw };
+    }
+  }
+  const m = s.match(/^a\/(.+?) b\/(.+)$/);
+  if (m) {
+    return {
+      oldRaw: `a/${unquoteGitPath(m[1]!)}`,
+      newRaw: `b/${unquoteGitPath(m[2]!)}`
+    };
+  }
+  const unq = unquoteGitPath(s);
+  return { oldRaw: unq, newRaw: unq };
+}
+
 export function parseUnifiedGitDiff(
   diffText: string,
   repoRoot?: string
@@ -103,15 +204,18 @@ export function parseUnifiedGitDiff(
   const lines = diffText.split(/\r?\n/);
   const files: TurnFileChange[] = [];
 
+  let currentSection: TurnFileChange["section"] | undefined;
   let currentFile: TurnFileChange | null = null;
   let currentHunk: TurnDiffHunk | null = null;
+  let prevMinusPath: string | null = null;
   let oldLn = 1;
   let newLn = 1;
   let oldRemaining: number | null = null;
   let newRemaining: number | null = null;
 
-  const normalizeRepoFile = (rel: string): string => {
-    const cleanRel = rel.replace(/^([ab])\//, "").trim();
+  const normalizeRepoFile = (rel: string, stripDiffSidePrefix = true): string => {
+    const unquoted = unquoteGitPath(rel);
+    const cleanRel = (stripDiffSidePrefix ? unquoted.replace(/^([ab])\//, "") : unquoted).trim();
     if (!repoRoot || cleanRel.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cleanRel)) {
       return cleanRel;
     }
@@ -121,59 +225,113 @@ export function parseUnifiedGitDiff(
 
   for (const line of lines) {
     if (line.startsWith("# ")) {
+      const hdr = line.slice(2).trim().toLowerCase();
+      if (hdr.startsWith("staged")) currentSection = "staged";
+      else if (hdr.startsWith("unstaged")) currentSection = "unstaged";
+      else if (hdr.startsWith("untracked")) currentSection = "untracked";
       currentHunk = null;
       continue;
     }
     if (line.startsWith("diff --git ")) {
-      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
-      const rel = m?.[2] ?? line.slice("diff --git ".length).trim();
-      const fullPath = normalizeRepoFile(rel);
+      const { oldRaw, newRaw } = parseDiffGitHeaderPaths(line.slice("diff --git ".length));
+      const oldFull = normalizeRepoFile(oldRaw);
+      const fullPath = normalizeRepoFile(newRaw || oldRaw);
       currentFile = {
         path: fullPath,
+        ...(oldFull && oldFull !== fullPath ? { oldPath: oldFull } : {}),
         name: getBaseName(fullPath),
         relativeDir: compactDirPath(fullPath, 36),
         added: 0,
         removed: 0,
+        ...(currentSection === "untracked" ? { isNew: true } : {}),
+        ...(currentSection ? { section: currentSection } : {}),
         hunks: []
       };
       files.push(currentFile);
       currentHunk = null;
-      continue;
-    }
-
-    if (line.startsWith("new file mode ") && currentFile) {
-      currentFile.isNew = true;
-      continue;
-    }
-
-    if (line.startsWith("+++ ") && currentFile) {
-      const p = line.slice(4).trim();
-      if (p !== "/dev/null") {
-        const fullPath = normalizeRepoFile(p);
-        currentFile.path = fullPath;
-        currentFile.name = getBaseName(fullPath);
-        currentFile.relativeDir = compactDirPath(fullPath, 36);
-      }
+      prevMinusPath = null;
+      oldRemaining = null;
+      newRemaining = null;
       continue;
     }
 
     if (line.startsWith("@@") && currentFile) {
       const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-      oldLn = m ? Number.parseInt(m[1], 10) : 1;
-      oldRemaining = m ? (m[2] !== undefined ? Number.parseInt(m[2], 10) : 1) : null;
-      newLn = m ? Number.parseInt(m[3], 10) : 1;
-      newRemaining = m ? (m[4] !== undefined ? Number.parseInt(m[4], 10) : 1) : null;
-      currentHunk = {
-        oldStart: oldLn,
-        newStart: newLn,
-        lines: []
-      };
-      currentFile.hunks.push(currentHunk);
+      if (m) {
+        oldLn = Number.parseInt(m[1]!, 10);
+        oldRemaining = m[2] !== undefined ? Number.parseInt(m[2], 10) : 1;
+        newLn = Number.parseInt(m[3]!, 10);
+        newRemaining = m[4] !== undefined ? Number.parseInt(m[4], 10) : 1;
+        currentHunk = {
+          oldStart: oldLn,
+          newStart: newLn,
+          lines: []
+        };
+        currentFile.hunks.push(currentHunk);
+        continue;
+      }
+    }
+
+    // Only parse file-level headers BEFORE entering a hunk so hunk lines starting with
+    // `--- ` (deleted `-- ...`) or `+++ ` (added `++ ...`) never corrupt file paths or drop lines.
+    if (currentFile && !currentHunk) {
+      if (line.startsWith("new file mode ")) {
+        currentFile.isNew = true;
+        continue;
+      }
+      if (line.startsWith("deleted file mode ")) {
+        currentFile.isDeleted = true;
+        continue;
+      }
+      if (line.startsWith("rename from ")) {
+        currentFile.oldPath = normalizeRepoFile(line.slice("rename from ".length), false);
+        continue;
+      }
+      if (line.startsWith("rename to ")) {
+        const fullPath = normalizeRepoFile(line.slice("rename to ".length), false);
+        currentFile.path = fullPath;
+        currentFile.name = getBaseName(fullPath);
+        currentFile.relativeDir = compactDirPath(fullPath, 36);
+        continue;
+      }
+      if (line.startsWith("Binary files ") || line === "GIT binary patch") {
+        currentFile.binaryOrOversized = true;
+        continue;
+      }
+      if (line.startsWith("--- ")) {
+        const p = unquoteGitPath(line.slice(4).trim().split("\t")[0] ?? "");
+        if (p === "/dev/null") {
+          currentFile.isNew = true;
+        } else if (p) {
+          prevMinusPath = normalizeRepoFile(p);
+        }
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        const p = unquoteGitPath(line.slice(4).trim().split("\t")[0] ?? "");
+        if (p === "/dev/null") {
+          currentFile.isDeleted = true;
+          if (prevMinusPath) {
+            currentFile.path = prevMinusPath;
+            currentFile.name = getBaseName(prevMinusPath);
+            currentFile.relativeDir = compactDirPath(prevMinusPath, 36);
+          }
+        } else if (p) {
+          const fullPath = normalizeRepoFile(p);
+          if (prevMinusPath && prevMinusPath !== fullPath && !currentFile.oldPath) {
+            currentFile.oldPath = prevMinusPath;
+          }
+          currentFile.path = fullPath;
+          currentFile.name = getBaseName(fullPath);
+          currentFile.relativeDir = compactDirPath(fullPath, 36);
+        }
+        continue;
+      }
       continue;
     }
 
     if (!currentFile || !currentHunk) continue;
-    if (line.startsWith("--- ") || line.startsWith("index ") || line.startsWith("\\ No newline")) {
+    if (line.startsWith("\\ No newline")) {
       continue;
     }
 
@@ -302,21 +460,37 @@ const EDIT_TOOL_SET = new Set([
 ]);
 
 export function extractLiveTurnFileChanges(
-  toolCalls?: TranscriptItem["toolCalls"]
+  toolCalls?: TranscriptItem["toolCalls"],
+  repoRoot?: string
 ): TurnFileChange[] {
   if (!toolCalls || toolCalls.length === 0) return [];
   const byPath = new Map<string, TurnFileChange>();
+  const resolvePath = (p: string): string => {
+    const clean = p.trim();
+    if (
+      !repoRoot ||
+      !clean ||
+      clean.startsWith("/") ||
+      clean.startsWith("~") ||
+      clean.startsWith("file://") ||
+      /^[A-Za-z]:[\\/]/.test(clean)
+    ) {
+      return clean;
+    }
+    return `${repoRoot.replace(/[\\/]+$/, "")}/${clean.replace(/^\.?\//, "")}`;
+  };
 
   const ensure = (filePath: string, isNew?: boolean): TurnFileChange => {
-    const existing = byPath.get(filePath);
+    const resolved = resolvePath(filePath);
+    const existing = byPath.get(resolved);
     if (existing) {
       if (isNew) existing.isNew = true;
       return existing;
     }
     const created: TurnFileChange = {
-      path: filePath,
-      name: getBaseName(filePath),
-      relativeDir: compactDirPath(filePath, 32),
+      path: resolved,
+      name: getBaseName(resolved),
+      relativeDir: compactDirPath(resolved, 32),
       added: 0,
       removed: 0,
       isNew,
@@ -339,8 +513,11 @@ export function extractLiveTurnFileChanges(
           if (!p) continue;
           const kind = typeof rec.kind === "string" ? rec.kind.toLowerCase() : "";
           const entry = ensure(p, kind === "add" || kind === "create");
+          if (kind === "delete" || kind === "remove") {
+            entry.isDeleted = true;
+          }
           if (typeof rec.diff === "string" && rec.diff.trim()) {
-            const parsedDiff = parseUnifiedGitDiff(rec.diff);
+            const parsedDiff = parseUnifiedGitDiff(rec.diff, repoRoot);
             if (parsedDiff[0]) {
               entry.added += parsedDiff[0].added;
               entry.removed += parsedDiff[0].removed;

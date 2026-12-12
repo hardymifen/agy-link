@@ -450,7 +450,8 @@ export function SessionDrawer({
 
   useEffect(() => {
     const trimmed = query.trim();
-    if (!trimmed || trimmed.length < 2 || !client || !activeDeviceId || !deviceOnline) {
+    const canRemoteSearch = trimmed.length >= 2 || /[^\x00-\x7f]/.test(trimmed);
+    if (!trimmed || !canRemoteSearch || !client || !activeDeviceId || !deviceOnline) {
       setRemoteSearchState((prev) =>
         prev.query ? { query: "", sessions: [], snippets: {} } : prev
       );
@@ -528,23 +529,27 @@ export function SessionDrawer({
     return q && remoteSearchState.query === q ? remoteSearchState.snippets : {};
   }, [query, remoteSearchState]);
 
+  const combinedSessions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const out: SessionSummary[] = [...sessions];
+    if (q && remoteSearchState.query === q && remoteSearchState.sessions.length > 0) {
+      const existingIds = new Set(sessions.map((s) => s.sessionId));
+      for (const rs of remoteSearchState.sessions) {
+        if (!existingIds.has(rs.sessionId)) {
+          existingIds.add(rs.sessionId);
+          out.push(rs);
+        }
+      }
+    }
+    return out;
+  }, [sessions, query, remoteSearchState]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const remoteMatchedIds =
       q && remoteSearchState.query === q
         ? new Set(remoteSearchState.sessions.map((s) => s.sessionId))
         : null;
-
-    const combinedSessions: SessionSummary[] = [...sessions];
-    if (q && remoteSearchState.query === q && remoteSearchState.sessions.length > 0) {
-      const existingIds = new Set(sessions.map((s) => s.sessionId));
-      for (const rs of remoteSearchState.sessions) {
-        if (!existingIds.has(rs.sessionId)) {
-          existingIds.add(rs.sessionId);
-          combinedSessions.push(rs);
-        }
-      }
-    }
 
     return combinedSessions.filter((s) => {
       if (tab === "archived") {
@@ -566,7 +571,15 @@ export function SessionDrawer({
         Boolean(remoteMatchedIds?.has(s.sessionId))
       );
     });
-  }, [sessions, query, tab, showCliTemp, activeSessionId, effectiveReadingId, remoteSearchState]);
+  }, [
+    combinedSessions,
+    query,
+    tab,
+    showCliTemp,
+    activeSessionId,
+    effectiveReadingId,
+    remoteSearchState
+  ]);
 
   const unreadCount = useMemo(
     () =>
@@ -741,10 +754,14 @@ export function SessionDrawer({
     }
   };
 
-  const menuSession = menu ? sessions.find((x) => x.sessionId === menu.sessionId) ?? null : null;
-  const renameSession = renamingId ? sessions.find((x) => x.sessionId === renamingId) ?? null : null;
+  const menuSession = menu
+    ? combinedSessions.find((x) => x.sessionId === menu.sessionId) ?? null
+    : null;
+  const renameSession = renamingId
+    ? combinedSessions.find((x) => x.sessionId === renamingId) ?? null
+    : null;
   const deleteSession = confirmDeleteId
-    ? sessions.find((x) => x.sessionId === confirmDeleteId) ?? null
+    ? combinedSessions.find((x) => x.sessionId === confirmDeleteId) ?? null
     : null;
 
   const menuItems: GlassMenuItem[] = (() => {

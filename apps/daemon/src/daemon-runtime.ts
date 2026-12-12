@@ -299,6 +299,12 @@ export function formatRelayContextBlock(
   return sections.join("\n\n");
 }
 
+export function isArtifactProceedPrompt(rawText: string): boolean {
+  return /^\s*Comments on artifact URI:\s*file:\/\/[^\r\n]+(?:\r?\n[\s\S]*?)?\r?\nThe user has approved this document\.?\s*$/i.test(
+    rawText.trim()
+  );
+}
+
 export function formatPromptWithAttachments(
   rawText: string,
   attachments?: PromptFileAttachment[]
@@ -311,14 +317,22 @@ export function formatPromptWithAttachments(
   }
   const blocks: string[] = [];
   const tags: string[] = [];
+  const maxCharsPerFile = 256 * 1024;
   for (const att of valid.slice(0, 8)) {
     const safeName = att.name.replace(/["\r\n<>]/g, "_").trim() || "file.txt";
     const clipped =
-      att.content.length > 120_000
-        ? `${att.content.slice(0, 120_000)}\n... [truncated]`
+      att.content.length > maxCharsPerFile
+        ? `${att.content.slice(0, maxCharsPerFile)}\n... [truncated]`
         : att.content;
+    let boundaryId = crypto.randomBytes(4).toString("hex");
+    while (
+      clipped.includes(`</AGY_LINK_ATTACHED_FILE_${boundaryId}>`) ||
+      rawText.includes(`</AGY_LINK_ATTACHED_FILE_${boundaryId}>`)
+    ) {
+      boundaryId = crypto.randomBytes(4).toString("hex");
+    }
     blocks.push(
-      `<AGY_LINK_ATTACHED_FILE name="${safeName}">\n${clipped}\n</AGY_LINK_ATTACHED_FILE>`
+      `<AGY_LINK_ATTACHED_FILE id="${boundaryId}" name="${safeName}">\n${clipped}\n</AGY_LINK_ATTACHED_FILE_${boundaryId}>`
     );
     tags.push(`[已附文件: ${safeName}]`);
   }
@@ -334,17 +348,21 @@ export function formatPromptWithAttachments(
 export function buildUniversalChannelPrompt(
   rawText: string,
   mode: "grill-me" | "qa-followup" | "general",
-  options?: { readOnlyPlan?: boolean }
+  options?: { readOnlyPlan?: boolean; interveningContext?: string }
 ): string {
   if (!rawText.trim()) return rawText;
   const planRule = options?.readOnlyPlan
     ? `[当前会话处于「只读规划 (Plan)」模式：本轮仅允许执行只读检索、代码分析与方案规划，严禁调用 write_file、edit_file、replace_file_content 等写文件工具，严禁通过 run_command 修改任何工作区文件、Git 状态或系统配置；如需产出实施方案请直接在回复中给出，等待用户切换为自动模式或批准后再落地修改。]\n`
+    : "";
+  const contextRule = options?.interveningContext
+    ? `[用户在上一阶段曾切换至本地 Codex 进行穿插对话，以下是期间的上下文摘录，供衔接参考：\n${options.interveningContext}\n]\n`
     : "";
   if (mode === "grill-me") {
     return (
       `${rawText}\n\n` +
       `<AGY_LINK_CHANNEL>\n` +
       planRule +
+      contextRule +
       `用户当前正在手机端 PWA 进行 /grill-me 交互式访谈。请不要调用会阻塞桌面端界面的 ask_question 工具（否则手机端无法直接点选）。\n` +
       `改为直接在你的文本回复末尾附带如下 JSON 代码块并正常结束本轮对话，等待用户点击选择：\n` +
       "```agy-qa\n" +
@@ -359,6 +377,7 @@ export function buildUniversalChannelPrompt(
       `${rawText}\n\n` +
       `<AGY_LINK_CHANNEL>\n` +
       planRule +
+      contextRule +
       `继续手机端 PWA 交互式访谈：不要调用阻塞桌面的 ask_question 工具。若还需继续追问，请继续在回复末尾附带 \`\`\`agy-qa JSON 代码块（含 questions 数组）并结束本轮等待作答；若已全部对齐，请直接给出最终结论且不再输出 agy-qa 块。\n` +
       `</AGY_LINK_CHANNEL>`
     );
@@ -367,6 +386,7 @@ export function buildUniversalChannelPrompt(
     `${rawText}\n\n` +
     `<AGY_LINK_CHANNEL>\n` +
     planRule +
+    contextRule +
     `当前消息来自手机端 PWA：如需向用户提出选择题或澄清问题，请勿调用会阻塞桌面端弹窗的 ask_question 工具，改为在回复末尾输出 \`\`\`agy-qa JSON 代码块（格式：{"questions":[{"question":"待确认问题","isMultiSelect":false,"options":["选项1 (Recommended)","选项2"]}]}）并正常结束本轮等待手机点选；无需提问时正常回复即可。\n` +
     `</AGY_LINK_CHANNEL>`
   );
@@ -2399,31 +2419,69 @@ export class DaemonRuntime {
         );
         const seenIds = new Set(matched.map((s) => s.sessionId));
 
-        // Backfill older FTS hits beyond the 200-item session.list window
+        // Backfill older FTS hits beyond the 200-item session.list window (including disk-only / Codex-only transcripts)
         const { summaries: sqlIndex, childIds } = this.brainWatcher.getSqliteSnapshot();
         for (const [sid] of ftsHits.entries()) {
           if (seenIds.has(sid) || childIds.has(sid)) continue;
-          const sqlMeta = sqlIndex.get(sid);
-          if (!sqlMeta || sqlMeta.isChild || sqlMeta.isEmptyPlaceholder) continue;
           const meta = this.metaStore.get(sid);
           if (meta.deleted || meta.isSideQuestion || meta.supersededBySessionId) continue;
+          const sqlMeta = sqlIndex.get(sid);
+          if (sqlMeta) {
+            if (sqlMeta.isChild || sqlMeta.isEmptyPlaceholder) continue;
+            seenIds.add(sid);
+            matched.push({
+              sessionId: sid,
+              cwd: sqlMeta.projectPath || meta.projectPath || this.config.defaultCwd,
+              title: meta.customTitle || sqlMeta.title,
+              updatedAt: sqlMeta.updatedAt,
+              source: "brain",
+              running: Boolean(sqlMeta.running),
+              appDataDir: sqlMeta.appDataDir || "antigravity",
+              projectId: sqlMeta.projectId,
+              projectName: sqlMeta.projectName ?? meta.projectName ?? "未分类项目",
+              projectPath: sqlMeta.projectPath || meta.projectPath,
+              isCliTemp: sqlMeta.isCliTemp,
+              meta: {
+                ...meta,
+                archived: meta.archived ?? sqlMeta.archived
+              }
+            });
+            continue;
+          }
+
+          const tPath = this.brainWatcher.getTranscriptPath(sid);
+          const hasDiskTranscript = fs.existsSync(tPath);
+          if (!hasDiskTranscript && !meta.codexUpdatedAt) continue;
+          let updatedAt = meta.codexUpdatedAt || new Date().toISOString();
+          let diskTitle = "";
+          if (hasDiskTranscript) {
+            try {
+              updatedAt = fs.statSync(tPath).mtime.toISOString();
+              const page = this.brainWatcher.readTranscript(sid, 4);
+              const firstUser = page.items.find((it) => it.role === "user" && it.content.trim());
+              if (firstUser) {
+                diskTitle = firstUser.content.trim().replace(/\s+/g, " ").slice(0, 48);
+              }
+            } catch {
+              // ignore unreadable transcript
+            }
+          }
+          const resolvedCwd = meta.projectPath || this.config.defaultCwd;
+          const proj = this.brainWatcher.getProjectForPath(resolvedCwd);
           seenIds.add(sid);
           matched.push({
             sessionId: sid,
-            cwd: sqlMeta.projectPath || this.config.defaultCwd,
-            title: meta.customTitle || sqlMeta.title,
-            updatedAt: sqlMeta.updatedAt,
+            cwd: resolvedCwd,
+            title: meta.customTitle || diskTitle || snippets[sid]?.slice(0, 36) || sid.slice(0, 8),
+            updatedAt,
             source: "brain",
-            running: Boolean(sqlMeta.running),
-            appDataDir: sqlMeta.appDataDir || "antigravity",
-            projectId: sqlMeta.projectId,
-            projectName: sqlMeta.projectName ?? "未分类项目",
-            projectPath: sqlMeta.projectPath,
-            isCliTemp: sqlMeta.isCliTemp,
-            meta: {
-              ...meta,
-              archived: meta.archived ?? sqlMeta.archived
-            }
+            running: this.isSessionRunningNow(sid),
+            appDataDir: this.resolveSessionAppDataDir(sid),
+            projectId: proj?.projectId,
+            projectName:
+              meta.projectName ?? proj?.projectName ?? (path.basename(resolvedCwd) || "未分类项目"),
+            projectPath: meta.projectPath,
+            meta
           });
         }
 
@@ -2727,6 +2785,28 @@ export class DaemonRuntime {
         );
         const cwd = typeof params.cwd === "string" ? params.cwd : this.config.defaultCwd;
 
+        // Approving a Plan/Artifact ("Proceed") automatically exits read-only "plan" mode
+        const currentMeta = this.metaStore.get(sessionId);
+        if (
+          !currentMeta.isSideQuestion &&
+          (currentMeta.execPolicy ?? this.config.defaultExecPolicy) === "plan" &&
+          isArtifactProceedPrompt(rawText)
+        ) {
+          this.metaStore.update(sessionId, { execPolicy: "auto" });
+          for (const b of this.acpBridges.values()) {
+            if (b.hasSessionLoaded(sessionId)) {
+              await b
+                .setConfig(sessionId, { execPolicy: "auto" }, { strictMode: false })
+                .catch(() => undefined);
+            }
+          }
+          void this.broadcastEvent("session.event", {
+            sessionId,
+            kind: "config_update",
+            config: this.buildDesktopSessionConfig(sessionId)
+          });
+        }
+
         const sel = this.resolveSessionModelSelection(sessionId);
         const alreadyStartedLocally =
           this.liveTurns.has(sessionId) ||
@@ -2980,7 +3060,8 @@ export class DaemonRuntime {
           typeof params.parentSessionId === "string" ? params.parentSessionId.trim() : "";
         const question = typeof params.question === "string" ? params.question.trim() : "";
         const images = (params.images ?? []) as PromptImage[];
-        if (!question && images.length === 0) {
+        const attachments = (params.attachments ?? []) as PromptFileAttachment[];
+        if (!question && images.length === 0 && attachments.length === 0) {
           throw new Error("请在 /btw 后输入问题内容");
         }
         const rawCwd =
@@ -3053,13 +3134,22 @@ export class DaemonRuntime {
           }
         }
 
-        const displayQuestion = question || "（附带图片提问）";
-        const shortTitle = `旁路：${displayQuestion.replace(/\s+/g, " ").slice(0, 26)}`;
+        const {
+          promptText: questionWithAttachments,
+          displayText: displayWithAttachments
+        } = formatPromptWithAttachments(question, attachments);
+        const displayQuestion =
+          displayWithAttachments.trim() ||
+          (images.length > 0 ? "（附带图片提问）" : "（附带文件提问）");
+        const titleSeed =
+          question ||
+          (attachments[0]?.name ? `[已附文件: ${attachments[0].name}]` : displayQuestion);
+        const shortTitle = `旁路：${titleSeed.replace(/\s+/g, " ").slice(0, 26)}`;
         const wrappedPrompt =
           `[旁路分支提问 / Side Question]\n` +
           `请针对末尾的「旁路问题」仅做只读检索、分析与简明作答，切勿修改任何代码文件、配置或外部状态。\n` +
           contextSnippet +
-          `旁路问题：${displayQuestion}`;
+          `旁路问题：${questionWithAttachments.trim() || displayQuestion}`;
 
         const nowMs = Date.now();
         if (isCodexModel(baseModel)) {
@@ -3657,7 +3747,10 @@ export class DaemonRuntime {
           ? mergedDisk
           : this.mergeLiveTurnIntoTranscript(sessionId, mergedDisk, runningNow);
         const snapshotRev = ++this.brainEmitSeq;
-        const artifacts = this.brainWatcher.listArtifacts(sessionId);
+        const artifacts = this.brainWatcher.listArtifacts(
+          sessionId,
+          this.resolveBrainDirForSession(sessionId)
+        );
         const config = this.buildDesktopSessionConfig(sessionId);
         return {
           items,
@@ -3690,7 +3783,12 @@ export class DaemonRuntime {
 
       case "brain.artifacts.list": {
         const sessionId = String(params.sessionId ?? "");
-        return { artifacts: this.brainWatcher.listArtifacts(sessionId) };
+        return {
+          artifacts: this.brainWatcher.listArtifacts(
+            sessionId,
+            this.resolveBrainDirForSession(sessionId)
+          )
+        };
       }
 
       case "brain.artifacts.read": {
@@ -3854,7 +3952,24 @@ export class DaemonRuntime {
       }
 
       case "file.preview": {
-        const target = String(params.path ?? "");
+        let target = String(params.path ?? "");
+        const baseCwd =
+          typeof params.cwd === "string" && params.cwd.trim()
+            ? decodeCwd(params.cwd.trim())
+            : "";
+        if (
+          baseCwd &&
+          target &&
+          !target.startsWith("file://") &&
+          !target.startsWith("~") &&
+          !path.isAbsolute(target) &&
+          !/^[a-zA-Z]:[\\/]/.test(target)
+        ) {
+          const hashIdx = target.indexOf("#");
+          const rawRel = hashIdx >= 0 ? target.slice(0, hashIdx) : target;
+          const rawFrag = hashIdx >= 0 ? target.slice(hashIdx) : "";
+          target = `${path.resolve(baseCwd, rawRel)}${rawFrag}`;
+        }
         const lineRange =
           typeof params.lineRange === "string" ? params.lineRange : undefined;
         const tail = Boolean(params.tail);
@@ -3864,6 +3979,7 @@ export class DaemonRuntime {
           extraAllowedRoots: [
             os.homedir(),
             path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+            path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
             this.brainWatcher.getBrainDir()
           ]
         });
@@ -4541,8 +4657,28 @@ export class DaemonRuntime {
     entry.timer.unref();
   }
 
+  private resolveBrainDirForSession(sessionId: string): string {
+    const primary = this.brainWatcher.getBrainDir();
+    if (!sessionId) return primary;
+    const primaryConv = path.join(primary, path.basename(sessionId));
+    if (fs.existsSync(primaryConv)) return primary;
+    if (this.resolveSessionAppDataDir(sessionId) === "antigravity-cli") {
+      const cliBrain = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
+      if (fs.existsSync(path.join(cliBrain, path.basename(sessionId)))) {
+        return cliBrain;
+      }
+    }
+    return primary;
+  }
+
   private prepareInteractivePrompt(sessionId: string, rawText: string): string {
     if (!rawText.trim()) return rawText;
+    const sel = this.resolveSessionModelSelection(sessionId);
+    // Codex CLI consumes the clean prompt + its own thread/priorContext directly without Agy channel XML
+    if (isCodexModel(sel.model)) {
+      return rawText;
+    }
+
     const invokesGrillMe =
       /(^|[\s\u3000])\/grill-me(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(rawText);
     const invokesOtherSlash =
@@ -4572,22 +4708,68 @@ export class DaemonRuntime {
       !meta.isSideQuestion &&
       (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan";
 
+    let interveningContext: string | undefined;
+    if (meta.codexUpdatedAt) {
+      try {
+        const codexItems = this.codexTranscripts.readItems(sessionId);
+        if (codexItems.length > 0) {
+          let lastBrainMs = 0;
+          for (const it of this.brainWatcher.readTranscript(sessionId, 8).items) {
+            const ms = it.createdAt ? Date.parse(it.createdAt) : Number.NaN;
+            if (Number.isFinite(ms) && ms > lastBrainMs) lastBrainMs = ms;
+          }
+          const newerCodex = codexItems.filter((it) => {
+            if (it.role !== "user" && it.role !== "assistant") return false;
+            const ms = it.createdAt ? Date.parse(it.createdAt) : Number.NaN;
+            return Number.isFinite(ms) ? ms > lastBrainMs + 200 : lastBrainMs === 0;
+          });
+          if (newerCodex.length > 0) {
+            const lines = newerCodex
+              .slice(-8)
+              .map((m) => {
+                const text = (m.content || "").trim();
+                if (!text) return "";
+                return `${m.role === "user" ? "User" : "Codex"}: ${text.slice(0, 800)}`;
+              })
+              .filter(Boolean);
+            if (lines.length > 0) {
+              interveningContext = lines.join("\n\n").slice(-4500);
+            }
+          }
+        }
+      } catch {
+        // ignore codex context bridge errors
+      }
+    }
+
     if (invokesGrillMe) {
       this.grillMeSessions.add(sessionId);
-      return buildUniversalChannelPrompt(rawText, "grill-me", { readOnlyPlan });
+      return buildUniversalChannelPrompt(rawText, "grill-me", {
+        readOnlyPlan,
+        interveningContext
+      });
     }
 
     if (invokesOtherSlash && !isAnswerReply) {
       this.grillMeSessions.delete(sessionId);
-      return buildUniversalChannelPrompt(rawText, "general", { readOnlyPlan });
+      return buildUniversalChannelPrompt(rawText, "general", {
+        readOnlyPlan,
+        interveningContext
+      });
     }
 
     if (isAnswerReply || lastHadQaBlock || this.grillMeSessions.has(sessionId)) {
       this.grillMeSessions.add(sessionId);
-      return buildUniversalChannelPrompt(rawText, "qa-followup", { readOnlyPlan });
+      return buildUniversalChannelPrompt(rawText, "qa-followup", {
+        readOnlyPlan,
+        interveningContext
+      });
     }
 
-    return buildUniversalChannelPrompt(rawText, "general", { readOnlyPlan });
+    return buildUniversalChannelPrompt(rawText, "general", {
+      readOnlyPlan,
+      interveningContext
+    });
   }
 
   private async sendPromptViaCodex(
@@ -4666,15 +4848,25 @@ export class DaemonRuntime {
       }
       this.codexTranscripts.appendItems(sessionId, itemsToPersist);
 
+      const latestMeta = this.metaStore.get(sessionId);
+      const modelSwitchedDuringRun = Boolean(
+        latestMeta.lastModel &&
+          !isCodexModel(latestMeta.lastModel) &&
+          (latestMeta.lastModelUpdatedAt ?? 0) >= userTs
+      );
       this.metaStore.recordTurnStats(sessionId, {
         tokens: result.usage?.totalTokens,
         durationMs: endTs - userTs,
-        model: CODEX_MODEL_ID
+        model: modelSwitchedDuringRun ? undefined : CODEX_MODEL_ID
       });
       this.metaStore.update(sessionId, {
         codexUpdatedAt: assistantCreatedAt,
-        lastModel: CODEX_MODEL_ID,
-        lastModelUpdatedAt: endTs,
+        ...(modelSwitchedDuringRun
+          ? {}
+          : {
+              lastModel: CODEX_MODEL_ID,
+              lastModelUpdatedAt: endTs
+            }),
         ...(result.threadId ? { codexThreadId: result.threadId } : {})
       });
       void this.broadcastEvent("sessions.changed", { ts: Date.now() });
@@ -4708,10 +4900,20 @@ export class DaemonRuntime {
           createdAt: errCreatedAt
         }
       ]);
+      const latestErrMeta = this.metaStore.get(sessionId);
+      const modelSwitchedBeforeErr = Boolean(
+        latestErrMeta.lastModel &&
+          !isCodexModel(latestErrMeta.lastModel) &&
+          (latestErrMeta.lastModelUpdatedAt ?? 0) >= userTs
+      );
       this.metaStore.update(sessionId, {
         codexUpdatedAt: errCreatedAt,
-        lastModel: CODEX_MODEL_ID,
-        lastModelUpdatedAt: errEndTs
+        ...(modelSwitchedBeforeErr
+          ? {}
+          : {
+              lastModel: CODEX_MODEL_ID,
+              lastModelUpdatedAt: errEndTs
+            })
       });
       void this.broadcastEvent("session.event", {
         sessionId,

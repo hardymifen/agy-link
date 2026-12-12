@@ -407,6 +407,7 @@ export function ApprovalChip({
 
 export function ArtifactReviewCards({
   toolCalls,
+  baseCwd,
   resolvedStates,
   disabled,
   onOpenFile,
@@ -414,13 +415,17 @@ export function ArtifactReviewCards({
   onComment
 }: {
   toolCalls: ToolCalls;
+  baseCwd?: string;
   resolvedStates?: ReadonlyMap<string, "approved" | "commented">;
   disabled?: boolean;
   onOpenFile?: (filePath: string) => void;
   onApprove: (artifactPath: string) => Promise<void>;
   onComment: (artifactPath: string, comment: string) => Promise<void>;
 }): JSX.Element | null {
-  const items = useMemo(() => extractActionableArtifacts(toolCalls), [toolCalls]);
+  const items = useMemo(
+    () => extractActionableArtifacts(toolCalls, baseCwd),
+    [toolCalls, baseCwd]
+  );
   const [commentOpenByPath, setCommentOpenByPath] = useState<Record<string, boolean>>({});
   const [commentDraftByPath, setCommentDraftByPath] = useState<Record<string, string>>({});
   const [busyPath, setBusyPath] = useState<string | null>(null);
@@ -594,9 +599,13 @@ export function ArtifactReviewCards({
 
 export function ArtifactChips({
   toolCalls,
+  baseCwd,
+  excludePaths,
   onOpenFile
 }: {
   toolCalls: ToolCalls;
+  baseCwd?: string;
+  excludePaths?: ReadonlySet<string>;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
 }): JSX.Element | null {
   const artifacts = useMemo(() => {
@@ -609,7 +618,16 @@ export function ArtifactChips({
       const args = getArgs(tc.input);
       const rawPath = argStr(args, "Path", "TargetFile", "AbsolutePath", "path", "file_path");
       if (!rawPath) continue;
-      const path = normalizeFilePath(rawPath);
+      const normRaw = normalizeFilePath(rawPath);
+      const path =
+        baseCwd &&
+        normRaw &&
+        !normRaw.startsWith("/") &&
+        !normRaw.startsWith("~") &&
+        !/^[A-Za-z]:[\\/]/.test(normRaw)
+          ? `${normalizeFilePath(baseCwd).replace(/\\/g, "/").replace(/\/+$/, "")}/${normRaw.replace(/^\.?\//, "")}`
+          : normRaw;
+      if (excludePaths?.has(path)) continue;
       const hasMeta = args.ArtifactMetadata !== undefined && args.ArtifactMetadata !== null;
       const isBrainMd = path.replace(/\\/g, "/").includes("/brain/") && /\.md$/i.test(path);
       if (!hasMeta && !isBrainMd) continue;
@@ -618,7 +636,7 @@ export function ArtifactChips({
       list.push({ path, title: titleFromFilename(path) });
     }
     return list;
-  }, [toolCalls]);
+  }, [toolCalls, baseCwd, excludePaths]);
 
   if (artifacts.length === 0) return null;
 

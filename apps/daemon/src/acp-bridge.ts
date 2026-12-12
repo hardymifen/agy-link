@@ -74,6 +74,7 @@ export class AcpBridge {
   private sessionConfigs = new Map<string, SessionConfigState>();
   private sessionCwds = new Map<string, string>();
   private sessionModeOptions = new Map<string, string[]>();
+  private sessionBackendModes = new Map<string, string>();
   private runningSessions = new Set<string>();
   private acpCommands = new Map<string, SlashCommandItem[]>();
 
@@ -294,7 +295,19 @@ export class AcpBridge {
       return;
     }
 
-    if (policy === "auto") {
+    const backendMode = (this.sessionBackendModes.get(sessionId) ?? "").trim().toLowerCase();
+    const isEscalatedRequest = Boolean(
+      params.escalated === true ||
+        params.isEscalation === true ||
+        params.escalation ||
+        params.escalationReason ||
+        toolCall.escalated === true ||
+        toolCall.isEscalation === true ||
+        toolCall.escalation ||
+        toolCall.escalationReason
+    );
+
+    if (policy === "auto" && backendMode !== "auto" && !isEscalatedRequest) {
       const preferred =
         options.find((o) => o.optionId.includes("allow_once")) ??
         options.find((o) => o.kind === "allow_once" || o.kind === "allow") ??
@@ -514,6 +527,11 @@ export class AcpBridge {
         break;
       }
       case "current_mode_update": {
+        const rawModeId =
+          typeof update.currentModeId === "string" ? update.currentModeId.trim() : "";
+        if (rawModeId) {
+          this.sessionBackendModes.set(sessionId, rawModeId);
+        }
         const mapped = mapAcpModeToExecPolicy(update.currentModeId);
         const existing = this.sessionConfigs.get(sessionId);
         if (mapped) {
@@ -648,6 +666,11 @@ export class AcpBridge {
             this.sessionModeOptions.set(state.sessionId, vals);
           }
         }
+        const rawModeVal =
+          typeof opt.currentValue === "string" ? opt.currentValue.trim() : "";
+        if (rawModeVal) {
+          this.sessionBackendModes.set(state.sessionId, rawModeVal);
+        }
         const mapped = mapAcpModeToExecPolicy(opt.currentValue);
         if (mapped) {
           state.execPolicy = mapped;
@@ -659,13 +682,32 @@ export class AcpBridge {
 
   private resolveAcpModeValue(sessionId: string, policy: ExecPolicy): string {
     const known = this.sessionModeOptions.get(sessionId) ?? [];
+    const activeBackendMode = (this.sessionBackendModes.get(sessionId) ?? "").toLowerCase();
     if (policy === "plan") {
-      return known.find((v) => mapAcpModeToExecPolicy(v) === "plan") ?? "plan";
+      return (
+        known.find((v) => v.toLowerCase() === "plan") ??
+        known.find((v) => mapAcpModeToExecPolicy(v) === "plan") ??
+        "plan"
+      );
     }
     if (policy === "ask") {
-      return known.find((v) => mapAcpModeToExecPolicy(v) === "ask") ?? "default";
+      if (
+        (activeBackendMode === "accept-edits" || activeBackendMode === "acceptedits") &&
+        known.some((v) => v.toLowerCase() === activeBackendMode)
+      ) {
+        return known.find((v) => v.toLowerCase() === activeBackendMode)!;
+      }
+      return (
+        known.find((v) => v.toLowerCase() === "default" || v.toLowerCase() === "ask") ??
+        known.find((v) => mapAcpModeToExecPolicy(v) === "ask") ??
+        "default"
+      );
     }
-    return known.find((v) => mapAcpModeToExecPolicy(v) === "auto") ?? "auto";
+    return (
+      known.find((v) => v.toLowerCase() === "auto") ??
+      known.find((v) => mapAcpModeToExecPolicy(v) === "auto") ??
+      "auto"
+    );
   }
 
   async listSessions(): Promise<AcpSessionInfo[]> {
@@ -755,6 +797,7 @@ export class AcpBridge {
           configId: "mode",
           value: acpMode
         });
+        this.sessionBackendModes.set(sessionId, acpMode);
         appliedPolicy = effectivePolicy;
       } catch (err) {
         if (strict) {
@@ -897,6 +940,7 @@ export class AcpBridge {
 
   async closeSession(sessionId: string): Promise<void> {
     this.sessionConfigs.delete(sessionId);
+    this.sessionBackendModes.delete(sessionId);
     if (!this.proc || !this.initialized) return;
     await this.rpc("session/close", { sessionId }, 5000).catch(() => undefined);
   }

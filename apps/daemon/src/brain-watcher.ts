@@ -195,36 +195,48 @@ function extractTextContent(raw: unknown): string {
 }
 
 export function cleanUserInput(raw: string): string {
+  // Replace collision-free file attachments FIRST (before stripping <AGY_LINK_CHANNEL> or extracting
+  // <USER_REQUEST>) so literal <AGY_LINK_CHANNEL> or <USER_REQUEST> strings inside attached source
+  // files can never consume the attachment closing boundary or forge the user's bubble text.
   const stripChannelTags = (s: string) =>
     s
-      .replace(/<AGY_LINK_CHANNEL>[\s\S]*?<\/AGY_LINK_CHANNEL>/g, "")
+      .replace(
+        /<AGY_LINK_ATTACHED_FILE\s+id="([a-z0-9]+)"\s+name="([^"\n>]+)">[\s\S]*?<\/AGY_LINK_ATTACHED_FILE_\1>/g,
+        (_m, _id: string, name: string) => `[已附文件: ${name.trim()}]`
+      )
       .replace(
         /<AGY_LINK_ATTACHED_FILE\s+name="([^"\n>]+)">[\s\S]*?<\/AGY_LINK_ATTACHED_FILE>/g,
         (_m, name: string) => `[已附文件: ${name.trim()}]`
       )
+      .replace(/<AGY_LINK_CHANNEL>[\s\S]*?<\/AGY_LINK_CHANNEL>/g, "")
       .trim();
 
   const trimmed = raw.trim();
   if (!trimmed) return "";
 
+  // Strip channel directives and file attachment payloads BEFORE matching <USER_REQUEST>
+  // so attached source files containing literal <USER_REQUEST>...</USER_REQUEST> tags can never
+  // truncate or forge the user's bubble text.
+  const preSanitized = stripChannelTags(trimmed);
+  if (!preSanitized) return "";
+
   // Extract inner <USER_REQUEST>...</USER_REQUEST> blocks (can appear multiple times in batched turns)
   const reqMatches = Array.from(
-    trimmed.matchAll(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g)
+    preSanitized.matchAll(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g)
   );
   if (reqMatches.length > 0) {
     return reqMatches
-      .map((m) => stripChannelTags(m[1]))
+      .map((m) => m[1].trim())
       .filter(Boolean)
       .join("\n\n");
   }
 
   // Strip internal harness wrappers
-  const cleaned = stripChannelTags(
-    trimmed
-      .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, "")
-      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
-      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, "")
-  );
+  const cleaned = preSanitized
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, "")
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, "")
+    .trim();
 
   // Strip internal /btw Side Question context block so user bubbles show the clean question
   const btwHeader = "[旁路分支提问 / Side Question]";
@@ -1774,7 +1786,7 @@ export class BrainWatcher {
     return null;
   }
 
-  private getTranscriptPath(convId: string): string {
+  getTranscriptPath(convId: string): string {
     const logsDir = path.join(
       this.brainDir,
       path.basename(convId),
@@ -1953,22 +1965,52 @@ export class BrainWatcher {
           if (tokens.length > 0) {
             const ftsExpr = tokens.map((t) => `"${t}"`).join(" AND ");
             try {
-              const rows = db
+              const idRows = db
                 .prepare(
-                  `SELECT conversation_id,
-                          snippet(conversations_fts, -1, '', '', ' … ', 18) AS hit_snippet
+                  `SELECT conversation_id, MAX(rowid) AS rid
                    FROM conversations_fts
                    WHERE conversations_fts MATCH ?
+                   GROUP BY conversation_id
+                   ORDER BY rid DESC
                    LIMIT ?`
                 )
                 .all(ftsExpr, Math.max(limit * 2, 40)) as Array<{
                 conversation_id: string;
-                hit_snippet: string | null;
+                rid: number;
               }>;
-              for (const r of rows) {
-                if (out.size >= limit) break;
-                if (r.conversation_id && UUID_RE.test(r.conversation_id) && !out.has(r.conversation_id)) {
-                  out.set(r.conversation_id, cleanSnippet(r.hit_snippet, tokens[0]!));
+              const validIdRows = idRows.filter(
+                (r) =>
+                  r.conversation_id &&
+                  UUID_RE.test(r.conversation_id) &&
+                  typeof r.rid === "number"
+              );
+              if (validIdRows.length > 0) {
+                const placeholders = validIdRows.map(() => "?").join(",");
+                const snipRows = db
+                  .prepare(
+                    `SELECT rowid AS rid,
+                            conversation_id,
+                            snippet(conversations_fts, -1, '', '', ' … ', 18) AS hit_snippet
+                     FROM conversations_fts
+                     WHERE conversations_fts MATCH ? AND rowid IN (${placeholders})`
+                  )
+                  .all(ftsExpr, ...validIdRows.map((r) => r.rid)) as Array<{
+                  rid: number;
+                  conversation_id: string;
+                  hit_snippet: string | null;
+                }>;
+                const snipByRid = new Map<number, string | null>();
+                for (const sr of snipRows) {
+                  snipByRid.set(sr.rid, sr.hit_snippet);
+                }
+                for (const r of validIdRows) {
+                  if (out.size >= limit) break;
+                  if (!out.has(r.conversation_id)) {
+                    out.set(
+                      r.conversation_id,
+                      cleanSnippet(snipByRid.get(r.rid) ?? null, tokens[0]!)
+                    );
+                  }
                 }
               }
             } catch {
@@ -1982,13 +2024,15 @@ export class BrainWatcher {
             try {
               const likeRows = db
                 .prepare(
-                  `SELECT conversation_id, title, user_body, agent_body
+                  `SELECT conversation_id, title, user_body, agent_body, MAX(rowid) AS rid
                    FROM conversations_fts
                    WHERE title LIKE ? ESCAPE '\\'
                       OR project LIKE ? ESCAPE '\\'
                       OR workspace LIKE ? ESCAPE '\\'
                       OR user_body LIKE ? ESCAPE '\\'
                       OR agent_body LIKE ? ESCAPE '\\'
+                   GROUP BY conversation_id
+                   ORDER BY rid DESC
                    LIMIT ?`
                 )
                 .all(pat, pat, pat, pat, pat, Math.max(limit * 2, 40)) as Array<{
@@ -2038,20 +2082,28 @@ export class BrainWatcher {
           }
         }
         dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-        for (const d of dirs.slice(0, 80)) {
+        for (const d of dirs.slice(0, 200)) {
           if (out.size >= limit) break;
           try {
             const st = fs.statSync(d.tPath);
-            const maxBytes = 128 * 1024;
-            const offset = Math.max(0, st.size - maxBytes);
-            const len = st.size - offset;
-            if (len <= 0) continue;
+            if (st.size <= 0) continue;
+            const headBytes = 64 * 1024;
+            const tailBytes = 128 * 1024;
             const fd = fs.openSync(d.tPath, "r");
             let chunk = "";
             try {
-              const buf = Buffer.alloc(len);
-              fs.readSync(fd, buf, 0, len, offset);
-              chunk = buf.toString("utf8");
+              if (st.size <= headBytes + tailBytes) {
+                const buf = Buffer.alloc(st.size);
+                fs.readSync(fd, buf, 0, st.size, 0);
+                chunk = buf.toString("utf8");
+              } else {
+                const headBuf = Buffer.alloc(headBytes);
+                fs.readSync(fd, headBuf, 0, headBytes, 0);
+                const tailOffset = st.size - tailBytes;
+                const tailBuf = Buffer.alloc(tailBytes);
+                fs.readSync(fd, tailBuf, 0, tailBytes, tailOffset);
+                chunk = `${headBuf.toString("utf8")}\n${tailBuf.toString("utf8")}`;
+              }
             } finally {
               fs.closeSync(fd);
             }
@@ -3427,8 +3479,8 @@ export class BrainWatcher {
     }
   }
 
-  listArtifacts(convId: string): ArtifactItem[] {
-    const convRoot = path.join(this.brainDir, path.basename(convId));
+  listArtifacts(convId: string, overrideBrainDir?: string): ArtifactItem[] {
+    const convRoot = path.join(overrideBrainDir || this.brainDir, path.basename(convId));
     if (!fs.existsSync(convRoot)) return [];
     const results: ArtifactItem[] = [];
 
@@ -3462,6 +3514,7 @@ export class BrainWatcher {
           results.push({
             name: ent.name,
             relativePath: path.relative(convRoot, full).split(path.sep).join("/"),
+            path: full,
             kind,
             size: st.size,
             updatedAt: st.mtime.toISOString()

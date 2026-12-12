@@ -158,11 +158,15 @@ export interface TurnDiffHunk {
 
 export interface TurnFileChange {
   path: string;
+  oldPath?: string;
   name: string;
   relativeDir: string;
   added: number;
   removed: number;
   isNew?: boolean;
+  isDeleted?: boolean;
+  binaryOrOversized?: boolean;
+  section?: "staged" | "unstaged" | "untracked";
   hunks: TurnDiffHunk[];
 }
 
@@ -269,6 +273,7 @@ export interface WorkspaceSearchEntry {
 export interface ArtifactItem {
   name: string;
   relativePath: string;
+  path?: string;
   kind: "markdown" | "image" | "html" | "text";
   size: number;
   updatedAt: string;

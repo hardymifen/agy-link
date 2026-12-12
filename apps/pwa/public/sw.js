@@ -1,4 +1,4 @@
-const CACHE_NAME = "agy-link-shell-v47";
+const CACHE_NAME = "agy-link-shell-v48";
 const CACHE_PREFIX = "agy-link-shell-";
 const NAV_NETWORK_TIMEOUT_MS = 1800;
 

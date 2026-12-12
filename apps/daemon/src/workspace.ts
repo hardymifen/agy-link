@@ -240,7 +240,8 @@ export class WorkspaceService {
   }
 
   listTree(dirPath: string): WorkspaceEntry[] {
-    const safeDir = assertSafePath(dirPath, this.getAllowedRoots());
+    const allowedRoots = this.getAllowedRoots();
+    const safeDir = assertSafePath(dirPath, allowedRoots);
     const stat = fs.statSync(safeDir);
     if (!stat.isDirectory()) {
       throw new Error("Not a directory");
@@ -250,14 +251,23 @@ export class WorkspaceService {
     const entries: WorkspaceEntry[] = [];
 
     for (const d of dirents) {
-      if (d.isDirectory() && IGNORED_DIRS.has(d.name)) continue;
       const fullPath = path.join(safeDir, d.name);
       if (isSensitivePath(fullPath)) continue;
       try {
-        if (d.isDirectory()) {
+        let isDir = d.isDirectory();
+        let isFile = d.isFile();
+        let resolvedStat: fs.Stats | null = null;
+        if (d.isSymbolicLink()) {
+          const safeTarget = assertSafePath(fullPath, allowedRoots);
+          resolvedStat = fs.statSync(safeTarget);
+          isDir = resolvedStat.isDirectory();
+          isFile = resolvedStat.isFile();
+        }
+        if (isDir && IGNORED_DIRS.has(d.name)) continue;
+        if (isDir) {
           entries.push({ name: d.name, path: fullPath, type: "dir" });
-        } else if (d.isFile()) {
-          const st = fs.statSync(fullPath);
+        } else if (isFile) {
+          const st = resolvedStat ?? fs.statSync(fullPath);
           entries.push({
             name: d.name,
             path: fullPath,
@@ -266,7 +276,7 @@ export class WorkspaceService {
           });
         }
       } catch {
-        // skip unreadable entry
+        // skip unreadable or outside-workspace symlink entry
       }
     }
 
@@ -282,19 +292,23 @@ export class WorkspaceService {
     rawQuery: string,
     limit = 60
   ): WorkspaceSearchEntry[] {
-    const safeRoot = assertSafePath(rootDir, this.getAllowedRoots());
+    const allowedRoots = this.getAllowedRoots();
+    const safeRoot = assertSafePath(rootDir, allowedRoots);
     const rootStat = fs.statSync(safeRoot);
     if (!rootStat.isDirectory()) {
       throw new Error("Not a directory");
     }
 
     const cappedLimit = Math.max(1, Math.min(limit, 120));
-    const query = rawQuery.trim().toLowerCase().replace(/\\/g, "/");
+    const query = rawQuery.trim().toLowerCase().replace(/\\/g, "/").replace(/^\/+/, "");
+    const isDirPrefixQuery = query.endsWith("/") && query.length > 1;
+    const dirPrefix = isDirPrefixQuery ? query : "";
     const queryParts = query.split("/").filter(Boolean);
-    const maxDepth = 8;
-    const maxCandidates = 4000;
+    const maxDepth = 10;
+    const maxCandidates = 12_000;
 
     const candidates: Array<{ entry: WorkspaceSearchEntry; score: number }> = [];
+    const visitedRealDirs = new Set<string>([safeRoot]);
     let visited = 0;
 
     const scoreCandidate = (name: string, relPath: string, type: "dir" | "file"): number | null => {
@@ -304,10 +318,20 @@ export class WorkspaceService {
       }
       const nameLow = name.toLowerCase();
       const relLow = relPath.toLowerCase();
+
+      if (isDirPrefixQuery) {
+        if (!relLow.startsWith(dirPrefix) || relLow.length <= dirPrefix.length) {
+          return null;
+        }
+        const remainder = relLow.slice(dirPrefix.length);
+        const relDepth = remainder.split("/").length;
+        return 900 - relDepth * 40 + (type === "dir" ? 4 : 0) - remainder.length * 0.05;
+      }
+
       if (nameLow === query) return 1000 - relPath.length * 0.1;
       if (nameLow.startsWith(query)) return 860 - relPath.length * 0.1;
       if (relLow === query) return 840;
-      if (relLow.startsWith(query)) return 780 - relPath.length * 0.1;
+      if (relLow.startsWith(query)) return 810 - relPath.length * 0.1;
       if (nameLow.includes(query)) return 700 - nameLow.indexOf(query) * 2 - relPath.length * 0.1;
       if (relLow.includes(query)) return 560 - relLow.indexOf(query) - relPath.length * 0.1;
 
@@ -345,14 +369,33 @@ export class WorkspaceService {
       for (const d of dirents) {
         if (visited >= maxCandidates) break;
         if (d.name === ".DS_Store" || d.name === ".cache") continue;
-        if (d.isDirectory() && IGNORED_DIRS.has(d.name)) continue;
 
         const fullPath = path.join(current.dir, d.name);
         if (isSensitivePath(fullPath)) continue;
 
         const relPath = current.relPrefix ? `${current.relPrefix}/${d.name}` : d.name;
         try {
-          if (d.isDirectory()) {
+          let isDir = d.isDirectory();
+          let isFile = d.isFile();
+          let resolvedReal: string | null = null;
+          let resolvedStat: fs.Stats | null = null;
+          if (d.isSymbolicLink()) {
+            resolvedReal = assertSafePath(fullPath, allowedRoots);
+            resolvedStat = fs.statSync(resolvedReal);
+            isDir = resolvedStat.isDirectory();
+            isFile = resolvedStat.isFile();
+          }
+
+          if (isDir) {
+            if (IGNORED_DIRS.has(d.name)) continue;
+            const relLowSlash = `${relPath.toLowerCase()}/`;
+            if (
+              isDirPrefixQuery &&
+              !relLowSlash.startsWith(dirPrefix) &&
+              !dirPrefix.startsWith(relLowSlash)
+            ) {
+              continue;
+            }
             visited++;
             const sc = scoreCandidate(d.name, relPath, "dir");
             if (sc !== null) {
@@ -363,21 +406,25 @@ export class WorkspaceService {
                   path: fullPath,
                   type: "dir"
                 },
-                score: sc - 5
+                score: isDirPrefixQuery ? sc : sc - 5
               });
             }
             if (current.depth + 1 < maxDepth) {
-              queue.push({
-                dir: fullPath,
-                relPrefix: relPath,
-                depth: current.depth + 1
-              });
+              const realDir = resolvedReal ?? fs.realpathSync(fullPath);
+              if (!visitedRealDirs.has(realDir)) {
+                visitedRealDirs.add(realDir);
+                queue.push({
+                  dir: fullPath,
+                  relPrefix: relPath,
+                  depth: current.depth + 1
+                });
+              }
             }
-          } else if (d.isFile()) {
+          } else if (isFile) {
             visited++;
             const sc = scoreCandidate(d.name, relPath, "file");
             if (sc !== null) {
-              const st = fs.statSync(fullPath);
+              const st = resolvedStat ?? fs.statSync(fullPath);
               candidates.push({
                 entry: {
                   name: d.name,
@@ -391,7 +438,7 @@ export class WorkspaceService {
             }
           }
         } catch {
-          // skip unreadable entry
+          // skip unreadable or outside-workspace symlink entry
         }
       }
     }
@@ -571,28 +618,33 @@ export class WorkspaceService {
         { cwd: safeDir, timeout: 10000, maxBuffer: 2 * 1024 * 1024 }
       );
       let untrackedDiff = "";
+      let untrackedTruncated = false;
       try {
         const { stdout: untrackedOut } = await execFileAsync(
           "git",
           ["ls-files", "-z", "--others", "--exclude-standard"],
           { cwd: safeDir, timeout: 8000, maxBuffer: 512 * 1024 }
         );
-        const untrackedPaths = untrackedOut
-          .split("\0")
-          .filter((s) => s.length > 0)
-          .slice(0, 25);
+        const allUntracked = untrackedOut.split("\0").filter((s) => s.length > 0);
+        if (allUntracked.length > 40) {
+          untrackedTruncated = true;
+        }
+        const untrackedPaths = allUntracked.slice(0, 40);
         const allowedRoots = this.getAllowedRoots();
         const chunks: string[] = [];
         let budget = 80_000;
         for (const rel of untrackedPaths) {
-          if (budget <= 0) break;
+          if (budget <= 0) {
+            untrackedTruncated = true;
+            break;
+          }
           if (/[\r\n]/.test(rel)) continue;
           const relPosix = rel.replace(/\\/g, "/");
           const full = path.resolve(safeDir, rel);
           if (!full.startsWith(safeDir + path.sep) || isSensitivePath(full)) continue;
           try {
             const lst = fs.lstatSync(full);
-            if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 64 * 1024) continue;
+            if (lst.isSymbolicLink() || !lst.isFile()) continue;
             const verifiedFile = assertSafePath(full, allowedRoots);
             if (lst.size === 0) {
               const block = [
@@ -605,8 +657,27 @@ export class WorkspaceService {
               budget -= block.length;
               continue;
             }
+            if (lst.size > 64 * 1024) {
+              const block = [
+                `diff --git a/${relPosix} b/${relPosix}`,
+                "new file mode 100644",
+                `Binary files /dev/null and b/${relPosix} differ`
+              ].join("\n");
+              chunks.push(block);
+              budget -= block.length;
+              continue;
+            }
             const buf = fs.readFileSync(verifiedFile);
-            if (buf.subarray(0, Math.min(4096, buf.length)).includes(0)) continue;
+            if (buf.subarray(0, Math.min(4096, buf.length)).includes(0)) {
+              const block = [
+                `diff --git a/${relPosix} b/${relPosix}`,
+                "new file mode 100644",
+                `Binary files /dev/null and b/${relPosix} differ`
+              ].join("\n");
+              chunks.push(block);
+              budget -= block.length;
+              continue;
+            }
             const rawText = buf.toString("utf8").replace(/\r\n/g, "\n");
             const fileLines = rawText.endsWith("\n")
               ? rawText.slice(0, -1).split("\n")
@@ -639,7 +710,7 @@ export class WorkspaceService {
         .join("\n\n");
 
       const maxDiff = 200_000;
-      const truncated = combined.length > maxDiff;
+      const truncated = combined.length > maxDiff || untrackedTruncated;
       return {
         isGitRepo: true,
         branch: branchOut.trim(),

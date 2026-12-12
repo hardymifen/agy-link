@@ -45,10 +45,13 @@ import {
 } from "lucide-react";
 import type { AgyLinkClient } from "../store/link-client";
 import { acquireTopOverlay } from "../utils/top-surface";
+import { CircleCheck } from "lucide-react";
+import { normalizeArtifactFilePath } from "../utils/artifact-utils";
 import { getFileBadge } from "../utils/diff-utils";
 import { highlightCodeLine, inferLanguageFromPath } from "../utils/highlight";
 import { MarkdownView } from "./MarkdownView";
 import { ReviewTabView, type TurnSummaryOption } from "./ReviewTabView";
+import { ArtifactChips, TurnProcess } from "./TurnProcess";
 import { IOSButton, ListRow, ListSection, SegmentedControl, ThinkingDots, cx } from "./ios";
 
 export type DrawerSnap = "closed" | "half" | "full";
@@ -105,6 +108,7 @@ interface BottomInspectorDrawerProps {
   onOpenPickerTab: () => void;
   onOpenFileTab: (filePath: string, lineRange?: string) => void;
   onRefreshFileTab?: (
+    tabId: string,
     filePath: string,
     lineRange?: string,
     options?: { tail?: boolean }
@@ -113,6 +117,8 @@ interface BottomInspectorDrawerProps {
     artifactPath: string,
     action: { approved: boolean; comment?: string }
   ) => Promise<void>;
+  isSideQuestionSession?: boolean;
+  resolvedArtifactStates?: ReadonlyMap<string, "approved" | "commented">;
   onOpenWorkspaceReview: () => void;
   onOpenScreenTab: () => void;
   onOpenSubsessionTab?: (
@@ -250,6 +256,11 @@ function parseRange(range?: string): { start: number; end: number } | null {
 function FileTabBody({
   tab,
   visible,
+  activeSessionId,
+  deviceOnline,
+  parentRunning,
+  isSideQuestionSession,
+  resolvedArtifactStates,
   isLiveTaskRunning,
   onRefreshFileTab,
   onSubmitArtifactFeedback,
@@ -258,8 +269,14 @@ function FileTabBody({
 }: {
   tab: Extract<InspectorTab, { kind: "file" }>;
   visible: boolean;
+  activeSessionId: string | null;
+  deviceOnline: boolean;
+  parentRunning?: boolean;
+  isSideQuestionSession?: boolean;
+  resolvedArtifactStates?: ReadonlyMap<string, "approved" | "commented">;
   isLiveTaskRunning?: boolean;
   onRefreshFileTab?: (
+    tabId: string,
     filePath: string,
     lineRange?: string,
     options?: { tail?: boolean }
@@ -279,9 +296,14 @@ function FileTabBody({
     return /\/\.system_generated\/tasks\/[^/]+$/i.test(p);
   }, [tab.file?.path, tab.path]);
   const isBrainArtifact = useMemo(() => {
+    if (!activeSessionId || isSideQuestionSession) return false;
     const p = (tab.file?.path || tab.path || "").replace(/\\/g, "/");
-    return p.includes("/brain/") && !p.includes("/.system_generated/") && /\.(md|markdown|html)$/i.test(p);
-  }, [tab.file?.path, tab.path]);
+    return (
+      p.includes(`/brain/${activeSessionId}/`) &&
+      !p.includes("/.system_generated/") &&
+      /\.(md|markdown|html)$/i.test(p)
+    );
+  }, [activeSessionId, isSideQuestionSession, tab.file?.path, tab.path]);
   const [artifactCommentOpen, setArtifactCommentOpen] = useState(false);
   const [artifactCommentText, setArtifactCommentText] = useState("");
   const [submittingArtifact, setSubmittingArtifact] = useState(false);
@@ -291,6 +313,11 @@ function FileTabBody({
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const prevLenRef = useRef(0);
   const tailInFlightRef = useRef(false);
+
+  useEffect(() => {
+    setArtifactCommentOpen(false);
+    setArtifactCommentText("");
+  }, [tab.id]);
 
   useEffect(() => {
     if (tab.file?.kind === "markdown" || tab.file?.kind === "html") {
@@ -307,7 +334,9 @@ function FileTabBody({
     const timer = window.setInterval(() => {
       if (cancelled || tailInFlightRef.current || !tab.file) return;
       tailInFlightRef.current = true;
-      Promise.resolve(onRefreshFileTab(tab.file.path, tab.lineRange, { tail: true })).finally(() => {
+      Promise.resolve(
+        onRefreshFileTab(tab.id, tab.file.path, tab.lineRange, { tail: true })
+      ).finally(() => {
         tailInFlightRef.current = false;
       });
     }, 1000);
@@ -315,7 +344,16 @@ function FileTabBody({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isTaskLog, visible, autoTail, isLiveTaskRunning, onRefreshFileTab, tab.file?.path, tab.lineRange]);
+  }, [
+    isTaskLog,
+    visible,
+    autoTail,
+    isLiveTaskRunning,
+    onRefreshFileTab,
+    tab.id,
+    tab.file?.path,
+    tab.lineRange
+  ]);
 
   useEffect(() => {
     if (tab.loading || !tab.file || tab.file.isBase64) return;
@@ -434,7 +472,7 @@ function FileTabBody({
             type="button"
             onClick={() => {
               setFollowBottom(true);
-              void onRefreshFileTab(file.path, tab.lineRange, { tail: true });
+              void onRefreshFileTab(tab.id, file.path, tab.lineRange, { tail: true });
             }}
             aria-label="刷新日志"
             className="ios-press w-11 h-11 rounded-full flex items-center justify-center text-[var(--ios-blue)] shrink-0"
@@ -468,80 +506,102 @@ function FileTabBody({
       </div>
 
       {/* Brain Artifact Review & Proceed Bar */}
-      {isBrainArtifact && onSubmitArtifactFeedback && (
-        <div className="px-4 py-2 ios-hairline-b bg-[var(--fill-4)]/60 shrink-0 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="ios-footnote text-[var(--label-2)] truncate">
-              方案 / 产物文档审阅
-            </span>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <IOSButton
-                variant="gray"
-                size="sm"
-                disabled={submittingArtifact}
-                onClick={() => setArtifactCommentOpen((v) => !v)}
-              >
-                <MessageSquarePlus className="w-3.5 h-3.5" strokeWidth={2} />
-                批注反馈
-              </IOSButton>
-              <IOSButton
-                variant="filled"
-                size="sm"
-                disabled={submittingArtifact}
-                onClick={async () => {
-                  setSubmittingArtifact(true);
-                  try {
-                    await onSubmitArtifactFeedback(file.path, { approved: true });
-                    setArtifactCommentOpen(false);
-                    setArtifactCommentText("");
-                  } finally {
-                    setSubmittingArtifact(false);
-                  }
-                }}
-              >
-                {submittingArtifact ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+      {isBrainArtifact && onSubmitArtifactFeedback && (() => {
+        const normPath = normalizeArtifactFilePath(file.path);
+        const resolvedState = resolvedArtifactStates?.get(normPath) ?? null;
+        const feedbackBlocked = submittingArtifact || Boolean(parentRunning) || !deviceOnline;
+        return (
+          <div className="px-4 py-2 ios-hairline-b bg-[var(--fill-4)]/60 shrink-0 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 min-w-0 ios-footnote text-[var(--label-2)] truncate">
+                {resolvedState ? (
+                  <>
+                    <CircleCheck className="w-3.5 h-3.5 shrink-0 text-[var(--ios-green)]" strokeWidth={2.2} />
+                    <span className="truncate">
+                      {resolvedState === "approved" ? "已批准执行该文档" : "已提交批注反馈"}
+                    </span>
+                  </>
                 ) : (
-                  <Check className="w-3.5 h-3.5" strokeWidth={2.4} />
+                  <span className="truncate">
+                    {parentRunning ? "等待当前轮次完成后可提交审阅" : "方案 / 产物文档审阅"}
+                  </span>
                 )}
-                批准执行
-              </IOSButton>
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <IOSButton
+                  variant="gray"
+                  size="sm"
+                  disabled={feedbackBlocked}
+                  onClick={() => setArtifactCommentOpen((v) => !v)}
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5" strokeWidth={2} />
+                  批注反馈
+                </IOSButton>
+                {resolvedState !== "approved" && (
+                  <IOSButton
+                    variant="filled"
+                    size="sm"
+                    disabled={feedbackBlocked}
+                    onClick={async () => {
+                      setSubmittingArtifact(true);
+                      try {
+                        await onSubmitArtifactFeedback(file.path, { approved: true });
+                        setArtifactCommentOpen(false);
+                        setArtifactCommentText("");
+                      } catch {
+                        // Error toast surfaced by caller
+                      } finally {
+                        setSubmittingArtifact(false);
+                      }
+                    }}
+                  >
+                    {submittingArtifact ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" strokeWidth={2.4} />
+                    )}
+                    批准执行
+                  </IOSButton>
+                )}
+              </div>
             </div>
+            {artifactCommentOpen && (
+              <div className="flex items-end gap-2">
+                <textarea
+                  rows={2}
+                  value={artifactCommentText}
+                  onChange={(e) => setArtifactCommentText(e.target.value)}
+                  placeholder="输入对此文档的修改意见…"
+                  className="flex-1 min-w-0 rounded-[10px] bg-[var(--bg-grouped-2)] px-3 py-1.5 text-[14px] leading-[19px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none focus:outline-none ring-[0.5px] ring-inset ring-[var(--separator)]"
+                />
+                <IOSButton
+                  variant="filled"
+                  size="sm"
+                  disabled={feedbackBlocked || !artifactCommentText.trim()}
+                  onClick={async () => {
+                    if (!artifactCommentText.trim()) return;
+                    setSubmittingArtifact(true);
+                    try {
+                      await onSubmitArtifactFeedback(file.path, {
+                        approved: false,
+                        comment: artifactCommentText.trim()
+                      });
+                      setArtifactCommentText("");
+                      setArtifactCommentOpen(false);
+                    } catch {
+                      // Error toast surfaced by caller; keep draft intact
+                    } finally {
+                      setSubmittingArtifact(false);
+                    }
+                  }}
+                >
+                  发送
+                </IOSButton>
+              </div>
+            )}
           </div>
-          {artifactCommentOpen && (
-            <div className="flex items-end gap-2">
-              <textarea
-                rows={2}
-                value={artifactCommentText}
-                onChange={(e) => setArtifactCommentText(e.target.value)}
-                placeholder="输入对此文档的修改意见…"
-                className="flex-1 min-w-0 rounded-[10px] bg-[var(--bg-grouped-2)] px-3 py-1.5 text-[14px] leading-[19px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none focus:outline-none ring-[0.5px] ring-inset ring-[var(--separator)]"
-              />
-              <IOSButton
-                variant="filled"
-                size="sm"
-                disabled={submittingArtifact || !artifactCommentText.trim()}
-                onClick={async () => {
-                  if (!artifactCommentText.trim()) return;
-                  setSubmittingArtifact(true);
-                  try {
-                    await onSubmitArtifactFeedback(file.path, {
-                      approved: false,
-                      comment: artifactCommentText.trim()
-                    });
-                    setArtifactCommentText("");
-                    setArtifactCommentOpen(false);
-                  } finally {
-                    setSubmittingArtifact(false);
-                  }
-                }}
-              >
-                发送
-              </IOSButton>
-            </div>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {/* File Content */}
       <div
@@ -626,7 +686,9 @@ function FileTabBody({
 
         {file.truncated && (
           <div className="py-4 px-4 text-center ios-footnote text-[var(--label-2)]">
-            文件较大，当前仅预览前 512 KB
+            {isTaskLog
+              ? "日志较大，当前展示最新 512 KB 尾部输出"
+              : "文件较大，当前仅预览前 512 KB"}
           </div>
         )}
       </div>
@@ -761,7 +823,7 @@ function PickerTabBody({
               chevron
               onClick={() =>
                 onOpenFileTab(
-                  `~/.gemini/antigravity/brain/${activeSessionId}/${a.relativePath}`
+                  a.path || `~/.gemini/antigravity/brain/${activeSessionId}/${a.relativePath}`
                 )
               }
             />
@@ -1547,43 +1609,61 @@ function SubsessionTabBody({
             <span>正在发起旁路分析，主对话不受影响…</span>
           </div>
         )}
-        {items.map((m) =>
-          m.role === "user" ? (
-            <div key={m.id} className="flex justify-end">
-              <div className="max-w-[85%] rounded-[18px] px-3.5 py-2 bg-[var(--user-bubble)] text-[var(--user-bubble-text)] text-[15px] leading-[20px] whitespace-pre-wrap break-words">
-                {m.content}
+        {items.map((m, idx) => {
+          if (m.role === "user") {
+            return (
+              <div key={m.id} className="flex justify-end">
+                <div className="max-w-[85%] rounded-[18px] px-3.5 py-2 bg-[var(--user-bubble)] text-[var(--user-bubble-text)] text-[15px] leading-[20px] whitespace-pre-wrap break-words space-y-2">
+                  {m.images && m.images.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {m.images.map((img, imgIdx) => (
+                        <img
+                          key={imgIdx}
+                          src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                          alt={img.name || "attachment"}
+                          className="max-h-36 rounded-[10px] object-cover"
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {m.content && <div>{m.content}</div>}
+                </div>
               </div>
-            </div>
-          ) : (
+            );
+          }
+
+          const inlineThoughts: string[] = [];
+          const cleaned = (m.content || "")
+            .replace(/<thought>([\s\S]*?)<\/thought>/gi, (_match, inner: string) => {
+              const t = inner.trim();
+              if (t) inlineThoughts.push(t);
+              return "";
+            })
+            .trim();
+          const mergedThinking = [m.thinking?.trim(), ...inlineThoughts]
+            .filter(Boolean)
+            .join("\n\n");
+          const isLatestAssistant = subRunning && idx === items.length - 1;
+          const turnTools = m.toolCalls ?? [];
+
+          return (
             <div key={m.id} className="space-y-2 text-[15px]">
-              {m.thinking && (
-                <details className="rounded-[10px] bg-[var(--fill-4)] px-3 py-2 group">
-                  <summary className="cursor-pointer ios-footnote text-[var(--label-2)] list-none flex items-center gap-1">
-                    <ChevronRight
-                      className="w-3.5 h-3.5 shrink-0 transition-transform group-open:rotate-90"
-                      strokeWidth={2.4}
-                    />
-                    思考与工具过程 ({m.thinking.length} 字
-                    {m.toolCalls?.length ? ` · ${m.toolCalls.length} 步工具` : ""})
-                  </summary>
-                  <div className="mt-2 pt-2 border-t-[0.5px] border-[var(--separator)] ios-footnote text-[var(--label-2)] whitespace-pre-wrap max-h-48 overflow-y-auto">
-                    {m.thinking}
-                  </div>
-                </details>
+              {(mergedThinking || turnTools.length > 0 || (m.steps && m.steps.length > 0)) && (
+                <TurnProcess
+                  thinking={mergedThinking}
+                  toolCalls={turnTools}
+                  steps={m.steps}
+                  isStreaming={isLatestAssistant}
+                  onOpenFile={onOpenFileTab}
+                />
               )}
-              {m.content ? (
-                <MarkdownView content={m.content} onOpenFile={onOpenFileTab} />
-              ) : (
-                m.toolCalls &&
-                m.toolCalls.length > 0 && (
-                  <div className="ios-footnote text-[var(--label-2)]">
-                    已执行 {m.toolCalls.length} 步工具调用
-                  </div>
-                )
+              {turnTools.length > 0 && (
+                <ArtifactChips toolCalls={turnTools} onOpenFile={onOpenFileTab} />
               )}
+              {cleaned && <MarkdownView content={cleaned} onOpenFile={onOpenFileTab} />}
             </div>
-          )
-        )}
+          );
+        })}
         {(subRunning || waitingForInitialAnswer) && items.length > 0 && (
           <div className="flex items-center gap-2 ios-footnote text-[var(--label-2)] pb-2">
             <ThinkingDots className="text-[var(--ios-indigo)]" size={5} />
@@ -1620,6 +1700,8 @@ export function BottomInspectorDrawer({
   onOpenFileTab,
   onRefreshFileTab,
   onSubmitArtifactFeedback,
+  isSideQuestionSession,
+  resolvedArtifactStates,
   onOpenWorkspaceReview,
   onOpenScreenTab,
   onOpenSubsessionTab,
@@ -2179,6 +2261,11 @@ export function BottomInspectorDrawer({
         <FileTabBody
           tab={activeTab}
           visible={effectiveSnap !== "closed"}
+          activeSessionId={activeSessionId}
+          deviceOnline={deviceOnline}
+          parentRunning={parentRunning}
+          isSideQuestionSession={isSideQuestionSession}
+          resolvedArtifactStates={resolvedArtifactStates}
           isLiveTaskRunning={(() => {
             const p = (activeTab.file?.path || activeTab.path || "").replace(/\\/g, "/");
             if (!liveOverview) return undefined;
