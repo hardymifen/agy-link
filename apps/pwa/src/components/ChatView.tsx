@@ -58,8 +58,6 @@ import {
   SquarePen,
   Star,
   Terminal,
-  ThumbsDown,
-  ThumbsUp,
   Trash2,
   X
 } from "lucide-react";
@@ -86,6 +84,7 @@ import {
 } from "../utils/usage-utils";
 import { MarkdownView } from "./MarkdownView";
 import { StreamingMarkdownView } from "./StreamingMarkdownView";
+import { PullIndicator, usePullToRefresh } from "./PullToRefresh";
 import {
   GlassMenu,
   IOSButton,
@@ -216,7 +215,18 @@ interface ChatViewProps {
   liveReveal?: { messageId: string; fromLen: number } | null;
   hasOtherRunning?: boolean;
   hasOtherUnread?: boolean;
+  /** The approval request to show: the open conversation's own, else the oldest waiting one. */
   permissionRequest: PermissionRequestEvent | null;
+  /** Set when that request belongs to another conversation: that conversation's title. */
+  permissionElsewhereTitle?: string | null;
+  /** How many more requests are waiting behind the one shown. */
+  permissionMoreCount?: number;
+  onOpenPermissionSession?: () => void;
+  /** The computer removed this phone's pairing. */
+  linkRevoked?: boolean;
+  onRetryLink?: () => void;
+  /** Pull down at the top of the conversation to reconnect and reload. */
+  onRefresh?: () => Promise<void> | void;
   skills: SlashCommandItem[];
   onSwitchDevice: (deviceId: string) => void;
   onOpenDrawer: () => void;
@@ -376,6 +386,12 @@ export function ChatView({
   hasOtherRunning = false,
   hasOtherUnread = false,
   permissionRequest,
+  permissionElsewhereTitle = null,
+  permissionMoreCount = 0,
+  onOpenPermissionSession,
+  linkRevoked = false,
+  onRetryLink,
+  onRefresh,
   skills,
   onSwitchDevice,
   onOpenDrawer,
@@ -442,7 +458,6 @@ export function ChatView({
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedFileCards, setExpandedFileCards] = useState<Record<string, boolean>>({});
-  const [feedback, setFeedback] = useState<Record<string, "up" | "down">>({});
   const [sending, setSending] = useState(false);
   const [respondingPerm, setRespondingPerm] = useState(false);
   const [, setNowTick] = useState(0);
@@ -453,6 +468,13 @@ export function ChatView({
   }, [zoomImg]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  // At the top of a conversation a pull means "load older turns" while there are any; only
+  // once the whole history is on screen does it mean "refresh".
+  const chatPull = usePullToRefresh(
+    scrollRef,
+    onRefresh,
+    !hasMoreHistory && !loadingHistory && !loadingSession
+  );
   const isNearBottomRef = useRef(true);
   const prevFirstMsgIdRef = useRef<string | undefined>(undefined);
   const prevLastMsgIdRef = useRef<string | undefined>(undefined);
@@ -485,7 +507,7 @@ export function ChatView({
   }`;
 
   const deviceOnline = activeDevice
-    ? Boolean(presence[activeDevice.deviceId]?.online)
+    ? Boolean(presence[activeDevice.deviceId]?.online) && !linkRevoked
     : false;
   const canSendNow = Boolean(
     activeDevice &&
@@ -582,6 +604,23 @@ export function ChatView({
     prevLastMsgIdRef.current = curLast;
   }, [messages, permissionRequest]);
 
+  // Stay at the bottom when the content changes height after the fact: rows that were first
+  // laid out with an estimated height (see `.chat-rows` in index.css), images that finish
+  // loading, code that gets highlighted. The effect above only runs when messages change.
+  const lastScrollTopRef = useRef(0);
+  const rowsObserverRef = useRef<ResizeObserver | null>(null);
+  const attachRowsObserver = useCallback((node: HTMLDivElement | null) => {
+    rowsObserverRef.current?.disconnect();
+    rowsObserverRef.current = null;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const el = scrollRef.current;
+      if (el && isNearBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(node);
+    rowsObserverRef.current = ro;
+  }, []);
+
   // Reset per-session UI state cleanly on session switch
   useEffect(() => {
     isNearBottomRef.current = true;
@@ -602,7 +641,6 @@ export function ChatView({
     setInspectingSkill(null);
     setSubmittingQuestionId(null);
     setLocalAnswers({});
-    setFeedback({});
     setCopiedMsgId(null);
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
@@ -708,7 +746,12 @@ export function ChatView({
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distance < 120;
+    // Only an upward move takes the view off the bottom. A scroll event can arrive after the
+    // content has grown again (a table or code block appearing in one step): the distance is
+    // large then, but nobody scrolled away, and the view must keep following.
+    const movedUp = el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+    const near = distance < 120 ? true : movedUp ? false : isNearBottomRef.current;
     isNearBottomRef.current = near;
     setShowScrollBtn(!near && messages.length > 2);
     if (
@@ -1257,6 +1300,20 @@ export function ChatView({
   const showPendingAssistant = running && (!lastMsg || lastMsg.role === "user");
   const subtitleModel = activeModelName;
 
+  /** What the composer's one primary button does with the current draft (null: nothing to send). */
+  const primaryAction: { kind: "send" | "queue" | "answer" | "side"; label: string } | null =
+    !hasDraftContent || voiceState !== "idle"
+      ? null
+      : parseBtwPrompt(text).isBtw
+        ? { kind: "side", label: "立即旁路快问" }
+        : running && hasPendingAskQuestion
+          ? { kind: "answer", label: "发送回答" }
+          : running
+            ? onEnqueuePrompt
+              ? { kind: "queue", label: "放入等待队列" }
+              : null
+            : { kind: "send", label: "发送消息" };
+
   function openMoreMenu() {
     const el = moreBtnRef.current;
     if (!el) return;
@@ -1461,7 +1518,9 @@ export function ChatView({
               <span aria-hidden>·</span>
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  !relayConnected
+                  linkRevoked
+                    ? "bg-[var(--ios-red)]"
+                    : !relayConnected
                     ? "bg-[var(--ios-orange)]"
                     : deviceOnline
                       ? "bg-[var(--ios-green)]"
@@ -1470,7 +1529,13 @@ export function ChatView({
               />
               <span className="truncate">
                 {activeDevice.deviceName}{" "}
-                {!relayConnected ? "连接中" : deviceOnline ? "在线" : "离线"}
+                {linkRevoked
+                  ? "已取消配对"
+                  : !relayConnected
+                    ? "连接中"
+                    : deviceOnline
+                      ? "在线"
+                      : "离线"}
               </span>
             </>
           ) : (
@@ -1674,7 +1739,49 @@ export function ChatView({
         </button>
       ) : null)}
 
+      {/* Connection state that needs the user: always visible, with the one thing to do about it */}
+      {activeDevice && (linkRevoked || !relayConnected || !deviceOnline) && (
+        <div
+          role="status"
+          data-testid="link-rail"
+          className={`ios-hairline-b w-full px-4 py-2 flex items-center gap-3 shrink-0 ${
+            linkRevoked
+              ? "bg-[rgba(255,59,48,0.10)]"
+              : !relayConnected
+                ? "bg-[rgba(255,149,0,0.12)]"
+                : "bg-[var(--fill-4)]"
+          }`}
+        >
+          <span className="flex-1 min-w-0 ios-footnote text-[var(--label)] truncate">
+            {linkRevoked
+              ? `「${activeDevice.deviceName}」已取消这台手机的配对`
+              : !relayConnected
+                ? "正在连接中继服务器…"
+                : `「${activeDevice.deviceName}」不在线，上线后自动恢复`}
+          </span>
+          {linkRevoked ? (
+            <button
+              type="button"
+              onClick={onOpenPair}
+              className="ios-press shrink-0 ios-footnote font-semibold text-[var(--ios-red)] min-h-[32px] px-1"
+            >
+              重新配对
+            </button>
+          ) : onRetryLink ? (
+            <button
+              type="button"
+              onClick={onRetryLink}
+              className="ios-press shrink-0 ios-footnote font-semibold text-[var(--ios-blue)] min-h-[32px] px-1"
+            >
+              立即重试
+            </button>
+          ) : null}
+        </div>
+      )}
+
       {/* Message stream */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+      <PullIndicator {...chatPull} />
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -1747,11 +1854,13 @@ export function ChatView({
               className="w-14 h-14 rounded-[14px] shadow-[0_2px_10px_rgba(0,0,0,0.12)]"
             />
             <div className="mt-4 flex items-center justify-center gap-2 ios-headline text-[var(--label)]">
-              {(!relayConnected || !deviceOnline || loadingSessions) && (
+              {!linkRevoked && (!relayConnected || !deviceOnline || loadingSessions) && (
                 <Loader2 className="w-4 h-4 text-[var(--ios-blue)] animate-spin shrink-0" />
               )}
               <span>
-                {!relayConnected
+                {linkRevoked
+                  ? `「${activeDevice.deviceName}」已取消这台手机的配对`
+                  : !relayConnected
                   ? "正在连接加密中继服务器..."
                   : !deviceOnline
                     ? `等待「${activeDevice.deviceName}」上线...`
@@ -1768,7 +1877,7 @@ export function ChatView({
           </div>
         )}
 
-        <div className="max-w-3xl mx-auto flex flex-col gap-5">
+        <div ref={attachRowsObserver} className="chat-rows max-w-3xl mx-auto flex flex-col gap-5">
           {activeDevice && messages.length > 0 && (hasMoreHistory || loadingHistory) && (
             <div className="flex justify-center pt-1">
               <button
@@ -1888,7 +1997,6 @@ export function ChatView({
             const turnLabel = m.promptPreview || activeSession?.title || "本轮代码变更";
             const ago = formatAgo(m.createdAt);
             const filesExpanded = Boolean(expandedFileCards[m.id]);
-            const vote = feedback[m.id];
             const askCalls = toolCalls.length > 0 ? getAskQuestionCalls(toolCalls) : [];
             const askCardIds = askCalls.map(
               (call) => `${sessionScope}:${call.toolCallId}:${(call.questions[0]?.question ?? "").slice(0, 32)}`
@@ -2192,44 +2300,6 @@ export function ChatView({
                       <CornerUpLeft className="w-[18px] h-[18px]" strokeWidth={1.8} />
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setFeedback((prev) => ({
-                          ...prev,
-                          [m.id]: prev[m.id] === "up" ? undefined! : "up"
-                        }))
-                      }
-                      aria-label="有帮助"
-                      aria-pressed={vote === "up"}
-                      className={`${footerBtn} ${vote === "up" ? "text-[var(--ios-blue)]" : ""}`}
-                    >
-                      <ThumbsUp
-                        className="w-[18px] h-[18px]"
-                        strokeWidth={1.8}
-                        fill={vote === "up" ? "currentColor" : "none"}
-                      />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setFeedback((prev) => ({
-                          ...prev,
-                          [m.id]: prev[m.id] === "down" ? undefined! : "down"
-                        }))
-                      }
-                      aria-label="需改进"
-                      aria-pressed={vote === "down"}
-                      className={`${footerBtn} ${vote === "down" ? "text-[var(--ios-red)]" : ""}`}
-                    >
-                      <ThumbsDown
-                        className="w-[18px] h-[18px]"
-                        strokeWidth={1.8}
-                        fill={vote === "down" ? "currentColor" : "none"}
-                      />
-                    </button>
-
                     {ago && (
                       <span className="ml-1.5 ios-caption text-[var(--label-3)] tabular-nums">
                         {ago}
@@ -2250,6 +2320,7 @@ export function ChatView({
             </div>
           )}
         </div>
+      </div>
       </div>
 
       {/* Scroll to bottom */}
@@ -2285,13 +2356,43 @@ export function ChatView({
                   <span className="w-8 h-8 rounded-full bg-[rgba(255,149,0,0.15)] text-[var(--ios-orange)] flex items-center justify-center shrink-0">
                     <ShieldAlert className="w-[18px] h-[18px]" />
                   </span>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="ios-headline text-[var(--label)]">需要你核准操作</div>
                     <div className="ios-footnote text-[var(--label-2)] line-clamp-2">
                       {permissionRequest.title}
                     </div>
                   </div>
+                  {permissionMoreCount > 0 && (
+                    <span
+                      className="shrink-0 px-2 py-0.5 rounded-full bg-[rgba(255,149,0,0.15)] ios-caption font-semibold text-[var(--ios-orange)] tabular-nums"
+                      aria-label={`还有 ${permissionMoreCount} 条待批准`}
+                    >
+                      还有 {permissionMoreCount} 条
+                    </span>
+                  )}
                 </div>
+                {permissionElsewhereTitle !== null && (
+                  <div
+                    data-testid="permission-elsewhere"
+                    className="flex items-center gap-2 px-3 py-2 rounded-[10px] bg-[rgba(255,149,0,0.10)]"
+                  >
+                    <span className="flex-1 min-w-0 ios-footnote text-[var(--label)]">
+                      <span className="text-[var(--label-2)]">来自另一个会话：</span>
+                      <span className="font-medium break-words line-clamp-2">
+                        {permissionElsewhereTitle || "未命名会话"}
+                      </span>
+                    </span>
+                    {onOpenPermissionSession && (
+                      <button
+                        type="button"
+                        onClick={onOpenPermissionSession}
+                        className="ios-press shrink-0 ios-footnote font-semibold text-[var(--ios-blue)] min-h-[32px] px-1"
+                      >
+                        打开会话
+                      </button>
+                    )}
+                  </div>
+                )}
                 {permissionRequest.commandOrPath && (
                   <pre className="px-3 py-2.5 rounded-[10px] bg-[var(--fill-4)] font-mono text-[12.5px] leading-[18px] text-[var(--label)] overflow-x-auto max-h-32 whitespace-pre-wrap break-all">
                     {permissionRequest.commandOrPath}
@@ -3092,89 +3193,59 @@ export function ChatView({
                           ? running
                             ? hasPendingAskQuestion
                               ? "直接输入回答，或在上方卡片点选…"
-                              : "回答中，新消息将进入等待队列"
+                              : "回答中，新消息会排队；/btw 可立即旁路提问"
                             : isCodexActive
                               ? `向 ${subtitleModel} 下达指令`
                               : "给 Antigravity 下达指令"
-                          : "电脑离线，等待重连..."
+                          : linkRevoked
+                            ? "配对已被电脑端取消，请重新配对"
+                            : "电脑离线，等待重连..."
                         : "请先绑定电脑"
                     }
                     className="flex-1 min-w-0 pl-3.5 pr-1 py-[7px] bg-transparent text-[17px] leading-[22px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none min-h-[36px] max-h-[146px] focus:outline-none"
                   />
 
                   <div className="flex items-center gap-1.5 shrink-0 p-[3px]">
-                    {parseBtwPrompt(text).isBtw && hasDraftContent && voiceState === "idle" ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={!canSendNow}
-                          onClick={() => void handleSend()}
-                          title="立即旁路快问（不打断当前对话）"
-                          aria-label="立即旁路快问"
-                          className="ios-press h-[30px] px-3 rounded-full bg-[var(--ios-indigo)] text-white text-[14px] font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-40 ios-anim-pop"
-                        >
-                          <GitBranch className="w-3.5 h-3.5" strokeWidth={2.3} />
-                          快问
-                        </button>
-                        {running && (
-                          <button
-                            type="button"
-                            onClick={() => void onCancelTurn()}
-                            title="中途打断"
-                            aria-label="中途打断"
-                            className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
-                          >
-                            <Square className="w-3 h-3" fill="currentColor" strokeWidth={0} />
-                          </button>
-                        )}
-                      </>
-                    ) : running && hasPendingAskQuestion && hasDraftContent && voiceState === "idle" ? (
+                    {/*
+                      One primary button, always the same size and in the same place. What a
+                      tap will do (send, queue, answer, side question) is shown by its icon and
+                      colour and spelled out in the placeholder and the label; the stop button
+                      sits next to it while a turn is running.
+                    */}
+                    {primaryAction && (
                       <button
                         type="button"
                         disabled={!canSendNow}
                         onClick={() => void handleSend()}
-                        title="发送回答"
-                        aria-label="发送回答"
-                        className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-blue)] text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop"
+                        title={primaryAction.label}
+                        aria-label={primaryAction.label}
+                        data-action={primaryAction.kind}
+                        className={`ios-press w-[30px] h-[30px] rounded-full text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop ${
+                          primaryAction.kind === "side"
+                            ? "bg-[var(--ios-indigo)]"
+                            : "bg-[var(--ios-blue)]"
+                        }`}
                       >
-                        <ArrowUp className="w-[18px] h-[18px]" strokeWidth={2.6} />
-                      </button>
-                    ) : running ? (
-                      <>
-                        {canSendNow && onEnqueuePrompt && (
-                          <button
-                            type="button"
-                            onClick={() => void handleSend()}
-                            title="放入等待队列"
-                            aria-label="放入等待队列"
-                            className="ios-press h-[30px] px-3 rounded-full bg-[var(--ios-blue)] text-white text-[14px] font-semibold inline-flex items-center gap-1 whitespace-nowrap ios-anim-pop"
-                          >
-                            <ListPlus className="w-4 h-4" strokeWidth={2.2} />
-                            排队
-                          </button>
+                        {primaryAction.kind === "side" ? (
+                          <GitBranch className="w-[15px] h-[15px]" strokeWidth={2.4} />
+                        ) : primaryAction.kind === "queue" ? (
+                          <ListPlus className="w-[17px] h-[17px]" strokeWidth={2.3} />
+                        ) : (
+                          <ArrowUp className="w-[18px] h-[18px]" strokeWidth={2.6} />
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void onCancelTurn()}
-                          title="中途打断"
-                          aria-label="中途打断"
-                          className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
-                        >
-                          <Square className="w-3 h-3" fill="currentColor" strokeWidth={0} />
-                        </button>
-                      </>
-                    ) : voiceState === "idle" && hasDraftContent ? (
+                      </button>
+                    )}
+                    {running ? (
                       <button
                         type="button"
-                        disabled={!canSendNow}
-                        onClick={() => void handleSend()}
-                        title="发送"
-                        aria-label="发送消息"
-                        className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-blue)] text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop"
+                        onClick={() => void onCancelTurn()}
+                        title="中途打断"
+                        aria-label="中途打断"
+                        className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
                       >
-                        <ArrowUp className="w-[18px] h-[18px]" strokeWidth={2.6} />
+                        <Square className="w-3 h-3" fill="currentColor" strokeWidth={0} />
                       </button>
-                    ) : (
+                    ) : primaryAction ? null : (
                       <button
                         type="button"
                         disabled={voiceState === "transcribing"}

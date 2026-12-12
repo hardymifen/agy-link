@@ -4,6 +4,7 @@ import {
   Activity,
   BarChart3,
   Bell,
+  BellRing,
   Check,
   Info,
   Lock,
@@ -20,6 +21,7 @@ import {
   getSavedPinHash,
   hashPin,
   savePinHash,
+  savePinLength,
   type PairedDevice,
   type ThemeMode
 } from "../store/crypto-store";
@@ -31,6 +33,14 @@ import {
   isWebAuthnSupported
 } from "../store/webauthn-lock";
 import type { AgyLinkClient, DevicePresence } from "../store/link-client";
+import {
+  disablePush,
+  enablePush,
+  pushStatus,
+  pushSupport,
+  type PushState
+} from "../store/push-client";
+import { uiStore, useStore } from "../store/ui-store";
 import {
   formatCompactTokens,
   formatQuotaPercent,
@@ -181,10 +191,97 @@ export function DevicesView({
   const [pingingId, setPingingId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const confirm = useTwoStepConfirm(3200);
+  const revokedDeviceIds = useStore(uiStore, (s) => s.revokedDeviceIds);
+  /** null: not known yet (the computer has to be asked whether it has this phone's subscription). */
+  const [pushState, setPushState] = useState<PushState | null>(() => {
+    const support = pushSupport();
+    return support === "ok" ? null : support;
+  });
+  const [pushBusy, setPushBusy] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
+  /** The computer runs a version without system notifications: the section is left out. */
+  const [pushMissingOnComputer, setPushMissingOnComputer] = useState(false);
 
   const activeOnline = activeDevice
-    ? Boolean(presence[activeDevice.deviceId]?.online)
+    ? Boolean(presence[activeDevice.deviceId]?.online) &&
+      !revokedDeviceIds.includes(activeDevice.deviceId)
     : false;
+
+  useEffect(() => {
+    if (pushSupport() !== "ok") return;
+    if (!activeDevice || !activeOnline) {
+      setPushState(null);
+      return;
+    }
+    let cancelled = false;
+    setPushState(null);
+    setPushMissingOnComputer(false);
+    void pushStatus(client, activeDevice.deviceId)
+      .then((s) => {
+        if (!cancelled) setPushState(s);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        // A computer that predates system notifications does not know the call.
+        const msg = err instanceof Error ? err.message : "";
+        if (/unknown rpc method/i.test(msg)) {
+          setPushMissingOnComputer(true);
+        } else {
+          setPushState("off");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDevice?.deviceId, activeOnline]);
+
+  async function togglePush(next: boolean) {
+    if (!activeDevice || pushBusy) return;
+    setPushBusy(true);
+    try {
+      if (next) {
+        const state = await enablePush(client, activeDevice.deviceId);
+        setPushState(state);
+        if (state === "on") onToast("已开启：任务完成、等待审批或报错时，这台手机会收到系统通知");
+        else if (state === "denied") onToast("系统已拒绝通知权限，请到系统设置里为本 App 打开通知");
+      } else {
+        await disablePush(client, activeDevice.deviceId);
+        setPushState("off");
+        onToast("已关闭这台手机的系统通知");
+      }
+    } catch (err) {
+      // The browser registers with its vendor's push service first; on Android Chrome that is
+      // Google's, which is not reachable from every network.
+      const name = err instanceof Error ? err.name : "";
+      onToast(
+        name === "AbortError" || name === "NetworkError" || name === "InvalidStateError"
+          ? "连不上浏览器厂商的推送服务（安卓 Chrome 需要能访问 Google）。可以改用下面的机器人推送"
+          : err instanceof Error
+            ? err.message
+            : "操作失败，请重试"
+      );
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function testPush() {
+    if (!activeDevice || testingPush) return;
+    setTestingPush(true);
+    try {
+      const res = await client.call<{ sent: number; errors: string[] }>(
+        activeDevice.deviceId,
+        "push.test"
+      );
+      if (res.sent > 0) onToast("已发出测试通知，几秒内应出现在通知栏");
+      else onToast(`测试通知没有发出：${res.errors[0] ?? "推送服务没有响应"}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "测试通知失败");
+    } finally {
+      setTestingPush(false);
+    }
+  }
 
   useEffect(() => {
     confirm.reset();
@@ -264,6 +361,7 @@ export function DevicesView({
     }
     const h = await hashPin(cleanPin);
     savePinHash(h);
+    savePinLength(cleanPin.length);
     setPinEnabled(true);
     setPinSetupOpen(false);
     setPinInput("");
@@ -384,7 +482,8 @@ export function DevicesView({
             </>
           ) : (
             devices.map((d) => {
-              const online = Boolean(presence[d.deviceId]?.online);
+              const revoked = revokedDeviceIds.includes(d.deviceId);
+              const online = Boolean(presence[d.deviceId]?.online) && !revoked;
               const isCurrent = activeDevice?.deviceId === d.deviceId;
               const expanded = expandedId === d.deviceId;
               const armed = confirm.isArmed(`rm:${d.deviceId}`);
@@ -446,10 +545,14 @@ export function DevicesView({
                         <span
                           className={cx(
                             "ios-subhead shrink-0",
-                            online ? "text-[var(--ios-green)]" : "text-[var(--label-2)]"
+                            revoked
+                              ? "text-[var(--ios-red)]"
+                              : online
+                                ? "text-[var(--ios-green)]"
+                                : "text-[var(--label-2)]"
                           )}
                         >
-                          {online ? "在线" : "离线"}
+                          {revoked ? "已取消配对" : online ? "在线" : "离线"}
                         </span>
                         <span className="w-5 shrink-0 flex justify-center">
                           {isCurrent && (
@@ -476,15 +579,26 @@ export function DevicesView({
                   {expanded && (
                     <div className="ios-list-row pl-[60px] ios-anim-fade">
                       <div className="ios-list-row-body flex items-center gap-2 pr-4 py-2.5">
-                        <button
-                          type="button"
-                          disabled={!online || pingingId === d.deviceId}
-                          onClick={() => void pingDevice(d.deviceId)}
-                          className="ios-press flex-1 h-9 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] ios-subhead font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
-                        >
-                          <Activity className="w-4 h-4" strokeWidth={2.2} />
-                          {pingingId === d.deviceId ? "测速中…" : "测速"}
-                        </button>
+                        {revoked ? (
+                          <button
+                            type="button"
+                            onClick={onOpenPair}
+                            className="ios-press flex-1 h-9 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] ios-subhead font-semibold flex items-center justify-center gap-1.5"
+                          >
+                            <Plus className="w-4 h-4" strokeWidth={2.4} />
+                            重新配对
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!online || pingingId === d.deviceId}
+                            onClick={() => void pingDevice(d.deviceId)}
+                            className="ios-press flex-1 h-9 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] ios-subhead font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                          >
+                            <Activity className="w-4 h-4" strokeWidth={2.2} />
+                            {pingingId === d.deviceId ? "测速中…" : "测速"}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -613,20 +727,71 @@ export function DevicesView({
           </ListSection>
         )}
 
+        {/* ------------ System notifications on this phone ------------ */}
+        {activeDevice && !pushMissingOnComputer && (
+          <ListSection
+            header="系统通知（这台手机）"
+            footer={
+              pushState === "needs-install"
+                ? "iPhone 需要先把本页「添加到主屏幕」，再从主屏幕图标打开，才能收到系统通知（iOS 16.4 及以上）。"
+                : pushState === "unsupported"
+                  ? "这个浏览器不支持系统通知。可以改用下面的机器人推送。"
+                  : pushState === "denied"
+                    ? "通知权限已被拒绝。请到系统设置里为本 App 打开通知，再回来开启。"
+                    : pushState === "elsewhere"
+                      ? "系统通知目前开在另一台电脑上。一台手机同一时间只能接收一台电脑的系统通知，在这里开启会把它移过来。"
+                      : "锁屏或 App 在后台时，由电脑直接通知这台手机，不需要机器人。正在看 App 时不会重复提醒。提醒哪些事由下面三个开关决定。"
+            }
+          >
+            <ListRow
+              icon={<BellRing className={iconCls} strokeWidth={2} />}
+              iconBg="bg-[var(--ios-red)]"
+              title="锁屏通知"
+              subtitle={
+                !activeOnline
+                  ? "电脑在线时才能开关"
+                  : pushState === null
+                    ? "正在查询…"
+                    : undefined
+              }
+              accessory={
+                <IOSSwitch
+                  label="锁屏通知"
+                  checked={pushState === "on"}
+                  disabled={
+                    !activeOnline ||
+                    pushBusy ||
+                    pushState === null ||
+                    pushState === "unsupported" ||
+                    pushState === "needs-install" ||
+                    pushState === "denied"
+                  }
+                  onChange={(v) => void togglePush(v)}
+                />
+              }
+            />
+            {pushState === "on" && (
+              <ActionRow disabled={!activeOnline || testingPush} onClick={() => void testPush()}>
+                {testingPush ? "正在发送…" : "发送测试通知"}
+              </ActionRow>
+            )}
+          </ListSection>
+        )}
+
         {/* ------------ Push notifications ------------ */}
         {activeDevice && notifier && (
           <>
             <ListSection
-              header="消息推送"
-              footer="由电脑端直接发送，国内网络可用。"
+              header="提醒与机器人推送"
+              footer="三类事件的开关同时作用于系统通知和机器人推送。机器人由电脑端直接发送，国内网络可用。"
             >
               <ListRow
                 icon={<Bell className={iconCls} strokeWidth={2} />}
                 iconBg="bg-[var(--ios-red)]"
-                title="启用推送"
+                title="启用机器人推送"
                 accessory={
                   <IOSSwitch
-                    label="启用推送"
+                    label="启用机器人推送"
                     checked={notifier.enabled}
                     onChange={(v) => setNotifier({ ...notifier, enabled: v })}
                   />

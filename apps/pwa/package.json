@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -p tsconfig.json && vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json --noEmit && node --test test/sync-utils.test.ts test/webauthn-lock.test.ts test/model-display.test.ts"
+    "test": "tsc -p tsconfig.json --noEmit && node --test test/*.test.ts"
   },
   "dependencies": {
     "@agy-link/protocol": "workspace:*",

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { splitStableMarkdown } from "../utils/markdown-segments";
 import { MarkdownView } from "./MarkdownView";
 
 interface StreamingMarkdownViewProps {
@@ -111,11 +112,18 @@ export function StreamingMarkdownView({
   const visibleContent =
     effectiveLen >= content.length ? content : content.slice(0, effectiveLen);
   const isAnimating = effectiveLen < content.length;
+  // Only the last piece changes from one step to the next; the finished ones keep their text,
+  // so the memoised MarkdownView leaves them (and their highlighted code) alone.
+  const pieces = useMemo(() => splitStableMarkdown(visibleContent), [visibleContent]);
 
   return (
     <div className="space-y-1.5">
       {visibleContent && (
-        <MarkdownView content={visibleContent} onOpenFile={onOpenFile} />
+        <div className="md-split">
+          {pieces.map((piece, i) => (
+            <MarkdownView key={i} content={piece} onOpenFile={onOpenFile} />
+          ))}
+        </div>
       )}
       {(isStreaming || isAnimating) && (
         <div className="flex items-center justify-between gap-2 text-[13px] text-[var(--label-3)] pt-0.5">

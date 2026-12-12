@@ -19,6 +19,7 @@ import {
   PinOff,
   Plus,
   Search,
+  ShieldAlert,
   SquarePen,
   Star,
   StarOff,
@@ -41,6 +42,7 @@ import {
   type SwipeAction
 } from "./ios";
 import { acquireTopOverlay } from "../utils/top-surface";
+import { PullIndicator, usePullToRefresh } from "./PullToRefresh";
 
 const DEFAULT_VISIBLE_SESSIONS = 3;
 const ARCHIVE_COLOR = "color-mix(in srgb, var(--ios-blue) 32%, var(--ios-gray))";
@@ -81,6 +83,10 @@ interface SessionDrawerProps {
   deviceName?: string | null;
   deviceOnline?: boolean;
   relayConnected?: boolean;
+  /** Conversations with an approval request that is waiting for an answer. */
+  pendingApprovalSessionIds?: ReadonlySet<string>;
+  /** Pull down at the top of the list to reconnect and reload. */
+  onRefresh?: () => Promise<void> | void;
 }
 
 type FilterTab = "all" | "unread" | "starred" | "archived";
@@ -142,6 +148,8 @@ function menuAlignFor(x: number): "left" | "right" {
 interface SessionRowProps {
   session: SessionSummary;
   unread: boolean;
+  /** The agent in this conversation is blocked until the user approves or rejects something. */
+  needsApproval: boolean;
   highlighted: boolean;
   hoverOnlyMore: boolean;
   onOpen: () => void;
@@ -155,6 +163,7 @@ interface SessionRowProps {
 function SessionRow({
   session: s,
   unread,
+  needsApproval,
   highlighted,
   hoverOnlyMore,
   onOpen,
@@ -210,6 +219,13 @@ function SessionRow({
   const taskCount = s.activeTaskCount ?? 0;
   const hasBackgroundActivity = subCount > 0 || taskCount > 0;
   const secondary: ReactNode[] = [];
+  if (needsApproval) {
+    secondary.push(
+      <span key="perm" className="text-[var(--ios-orange)] font-semibold">
+        等你批准
+      </span>
+    );
+  }
   if (s.running) {
     secondary.push(
       <span key="run" className="text-[var(--ios-green)] font-medium">
@@ -268,7 +284,9 @@ function SessionRow({
       >
         {/* Leading status slot */}
         <span className="w-[26px] shrink-0 flex justify-center pt-[17px]" aria-hidden>
-          {s.running ? (
+          {needsApproval ? (
+            <ShieldAlert className="w-[15px] h-[15px] text-[var(--ios-orange)]" strokeWidth={2.4} />
+          ) : s.running ? (
             <Loader2 className="w-[14px] h-[14px] text-[var(--ios-green)] animate-spin" strokeWidth={2.6} />
           ) : unread ? (
             <span className="mt-[2px] w-[10px] h-[10px] rounded-full bg-[var(--ios-blue)]" />
@@ -371,7 +389,9 @@ export function SessionDrawer({
   onQuickNewSession,
   deviceName = null,
   deviceOnline,
-  relayConnected
+  relayConnected,
+  pendingApprovalSessionIds,
+  onRefresh
 }: SessionDrawerProps) {
   const effectiveReadingId =
     readingSessionId !== undefined ? readingSessionId : activeSessionId;
@@ -397,6 +417,7 @@ export function SessionDrawer({
   const [collapsed, setCollapsed] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const pullState = usePullToRefresh(scrollRef, onRefresh);
 
   const isSidebar = mode === "sidebar";
   const isOverlay = mode === "drawer";
@@ -1012,6 +1033,7 @@ export function SessionDrawer({
                   key={s.sessionId}
                   session={s}
                   unread={unread}
+                  needsApproval={Boolean(pendingApprovalSessionIds?.has(s.sessionId))}
                   highlighted={isSidebar && s.sessionId === activeSessionId}
                   hoverOnlyMore={isSidebar}
                   onOpen={() => openSession(s)}
@@ -1126,6 +1148,43 @@ export function SessionDrawer({
   const showSkeleton = loading && groups.length === 0;
   const showEmpty = !loading && groups.length === 0;
 
+  // Folding, filters and the search box can all hide a row, so the conversations that are
+  // blocked on an approval also get one line that is always there.
+  const waitingSessions = pendingApprovalSessionIds?.size
+    ? sessions.filter((s) => pendingApprovalSessionIds.has(s.sessionId))
+    : [];
+  const waitingCount = pendingApprovalSessionIds?.size ?? 0;
+  const approvalBanner =
+    waitingCount > 0 ? (
+      <div className="px-4 pb-2">
+        <button
+          type="button"
+          disabled={waitingSessions.length === 0}
+          onClick={() => {
+            const first = waitingSessions[0];
+            if (first) openSession(first);
+          }}
+          data-testid="approval-banner"
+          className="ios-press w-full min-h-[44px] px-3 py-2 rounded-[12px] bg-[rgba(255,149,0,0.14)] flex items-center gap-2 text-left"
+        >
+          <ShieldAlert className="w-[18px] h-[18px] text-[var(--ios-orange)] shrink-0" strokeWidth={2.2} />
+          <span className="flex-1 min-w-0 ios-subhead text-[var(--label)]">
+            <span className="font-semibold">
+              {waitingCount === 1 ? "1 个会话在等你批准" : `${waitingCount} 个会话在等你批准`}
+            </span>
+            {waitingSessions[0] && (
+              <span className="block truncate ios-footnote text-[var(--label-2)]">
+                {waitingSessions[0].title}
+              </span>
+            )}
+          </span>
+          {waitingSessions.length > 0 && (
+            <ChevronRight className="w-4 h-4 text-[var(--label-3)] shrink-0" strokeWidth={2.4} />
+          )}
+        </button>
+      </div>
+    ) : null;
+
   const panelBody = (
     <div
       className={cx(
@@ -1134,6 +1193,7 @@ export function SessionDrawer({
       )}
     >
       {navBar}
+      <PullIndicator {...pullState} top={topPad} />
 
       <div
         ref={scrollRef}
@@ -1150,6 +1210,7 @@ export function SessionDrawer({
         )}
         {searchField}
         {filterControl}
+        {approvalBanner}
         {newInProjectRow}
 
         {showSkeleton && skeleton}

@@ -14,7 +14,6 @@ import type {
   ExecPolicy,
   FilePreviewResult,
   ModelUsageReport,
-  PermissionRequestEvent,
   PromptImage,
   SessionConfigState,
   SessionMeta,
@@ -35,6 +34,8 @@ import {
   clearDeviceKeyCache,
   getActiveDeviceId,
   getSavedPinHash,
+  getSavedPinLength,
+  savePinLength,
   verifyPin,
   loadDefaultModelPrefs,
   loadOrCreateClientProfile,
@@ -54,6 +55,31 @@ import {
   rememberPairLink,
   type PairProgress
 } from "./store/link-client";
+import { ToastHost } from "./components/ToastHost";
+import {
+  addApproval,
+  clearApprovals,
+  clearDeviceRevoked,
+  markDeviceRevoked,
+  pickApproval,
+  pruneExpiredApprovals,
+  removeApproval,
+  replaceApprovals,
+  showToast,
+  uiStore,
+  useStore
+} from "./store/ui-store";
+import { pushMayBeActive, syncPush } from "./store/push-client";
+import {
+  PIN_FULL_TRY_UNITS,
+  RELOCK_AFTER_MS,
+  formatLockoutRemaining,
+  loadPinLockout,
+  pinLockoutRemainingMs,
+  registerPinFailure,
+  savePinLockout,
+  shouldRelock
+} from "./store/pin-lockout";
 import {
   clearDeviceCache,
   deleteCachedSession,
@@ -175,10 +201,24 @@ function buildDraftSessionConfig(
   };
 }
 
+/**
+ * Asks a computer which approval requests are still waiting. This is what brings a request
+ * back after the phone was away or restarted; computers that predate the call just refuse it.
+ */
+function syncPendingApprovals(client: AgyLinkClient, deviceId: string): void {
+  if (client.isRevoked(deviceId)) return;
+  void client
+    .call<{ pending?: unknown }>(deviceId, "permission.list", {}, 15_000)
+    .then((res) => replaceApprovals(deviceId, res?.pending))
+    .catch(() => undefined);
+}
+
 export function App() {
   const [profile, setProfile] = useState<ClientProfile | null>(null);
   const [client, setClient] = useState<AgyLinkClient | null>(null);
   const [devices, setDevices] = useState<PairedDevice[]>(() => loadPairedDevices());
+  const devicesRef = useRef(devices);
+  devicesRef.current = devices;
   const [activeDeviceId, setActiveDevId] = useState<string | null>(() =>
     getActiveDeviceId()
   );
@@ -186,8 +226,9 @@ export function App() {
   const [relayConnected, setRelayConnected] = useState(false);
 
   const [theme, setTheme] = useState<ThemeMode>(() => loadThemeMode());
-  const [toast, setToast] = useState<string | null>(null);
-  const toastTimer = useRef<number | null>(null);
+  // Approval requests and removed pairings live in the UI store (see store/ui-store.ts).
+  const approvalsByDevice = useStore(uiStore, (s) => s.approvalsByDevice);
+  const revokedDeviceIds = useStore(uiStore, (s) => s.revokedDeviceIds);
 
   const [pairOpen, setPairOpen] = useState(false);
   const [initialPairCode, setInitialPairCode] = useState("");
@@ -273,8 +314,6 @@ export function App() {
   const prevEffectiveRunningRef = useRef(false);
   const prevQueueKeyRef = useRef<string | null>(null);
   const autoDrainingRef = useRef(false);
-  const [permissionRequest, setPermissionRequest] =
-    useState<PermissionRequestEvent | null>(null);
   const [screenShot, setScreenShot] = useState<{
     dataBase64: string;
     capturedAt: string;
@@ -287,6 +326,38 @@ export function App() {
   const [showPinFallback, setShowPinFallback] = useState(() => !getSavedBiometricLock());
   const [pinAttempt, setPinAttempt] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
+  const [pinLockout, setPinLockout] = useState(() => loadPinLockout());
+  /** Re-renders the lock screen while a wait is counting down. */
+  const [, setLockClock] = useState(0);
+  const hiddenAtRef = useRef<number | null>(null);
+
+  // Lock again after the app has been out of sight for a while, like the cold-start lock.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      const lockConfigured = Boolean(getSavedBiometricLock() || getSavedPinHash());
+      if (shouldRelock(hiddenAtRef.current, Date.now(), lockConfigured, RELOCK_AFTER_MS)) {
+        setPinAttempt("");
+        setPinError(null);
+        setBiometricError(null);
+        setShowPinFallback(!getSavedBiometricLock());
+        setPinLockout(loadPinLockout());
+        setLocked(true);
+      }
+      hiddenAtRef.current = null;
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!locked || pinLockout.lockedUntil <= Date.now()) return;
+    const t = window.setInterval(() => setLockClock((n) => n + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [locked, pinLockout.lockedUntil]);
 
   const [inspectorSnap, setInspectorSnap] = useState<DrawerSnap>("closed");
   const [inspectorTabs, setInspectorTabs] = useState<InspectorTab[]>([]);
@@ -366,12 +437,6 @@ export function App() {
   const eventHandlerRef = useRef<
     (devId: string, event: string, data: unknown) => void
   >(() => undefined);
-
-  function showToast(msg: string) {
-    setToast(msg);
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
-  }
 
   const hasUnparsedImagePath = (msgs: TranscriptItem[] | null | undefined) =>
     Boolean(
@@ -467,6 +532,11 @@ export function App() {
       const cli = new AgyLinkClient(prof);
       instance = cli;
       cli.setDevices(loadPairedDevices());
+      cli.setRevokedDevices(uiStore.get().revokedDeviceIds);
+      cli.onRevoked((deviceId) => {
+        markDeviceRevoked(deviceId);
+        clearApprovals(deviceId);
+      });
 
       cli.onStatus((c) => {
         setRelayConnected(c);
@@ -480,6 +550,7 @@ export function App() {
       });
       cli.onReconnect(() => {
         const devId = activeDeviceIdRef.current;
+        if (devId) syncPendingApprovals(cli, devId);
         if (devId && activeOnlineRef.current) {
           needsActiveSessionResyncRef.current = false;
           hotReloadActiveSession(devId, { force: true, alsoRefreshList: true });
@@ -596,9 +667,68 @@ export function App() {
   }, [client, devices]);
 
   // Fetch device info, skills, and sessions when active device comes online
+  // A computer that removed this phone's pairing is treated as unreachable: nothing is asked
+  // of it until the user pairs again.
+  const activeRevoked = Boolean(
+    activeDevice && revokedDeviceIds.includes(activeDevice.deviceId)
+  );
   const activeOnline = activeDevice
-    ? Boolean(presence[activeDevice.deviceId]?.online)
+    ? Boolean(presence[activeDevice.deviceId]?.online) && !activeRevoked
     : false;
+
+  const deviceApprovals = activeDevice ? approvalsByDevice[activeDevice.deviceId] : undefined;
+  const approvalPick = useMemo(
+    () => pickApproval(deviceApprovals ?? [], activeSessionId),
+    [deviceApprovals, activeSessionId]
+  );
+  const pendingApprovalSessionIds = useMemo(
+    () => new Set((deviceApprovals ?? []).map((a) => a.sessionId).filter(Boolean)),
+    [deviceApprovals]
+  );
+
+  // Tell the computers whether the app is on screen, so a phone that has system notifications
+  // turned on is not also buzzed for something the user is already looking at. Only worth
+  // sending when a notification could be shown at all.
+  const presenceRef = useRef(presence);
+  presenceRef.current = presence;
+  const noPresenceCallRef = useRef(new Set<string>());
+  const onlineDeviceKey = devices
+    .filter((d) => presence[d.deviceId]?.online && !revokedDeviceIds.includes(d.deviceId))
+    .map((d) => d.deviceId)
+    .join(",");
+  useEffect(() => {
+    if (!client || !onlineDeviceKey) return;
+    const report = () => {
+      if (!pushMayBeActive()) return;
+      const visible = document.visibilityState === "visible";
+      for (const deviceId of onlineDeviceKey.split(",")) {
+        if (noPresenceCallRef.current.has(deviceId)) continue;
+        if (!presenceRef.current[deviceId]?.online) continue;
+        void client.call(deviceId, "app.presence", { visible }, 8000).catch((err) => {
+          // A computer that predates the call: stop asking it.
+          if (err instanceof Error && /unknown rpc method/i.test(err.message)) {
+            noPresenceCallRef.current.add(deviceId);
+          }
+        });
+        if (visible) void syncPush(client, deviceId).catch(() => undefined);
+      }
+    };
+    report();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") report();
+    }, 25_000);
+    document.addEventListener("visibilitychange", report);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", report);
+    };
+  }, [client, onlineDeviceKey]);
+
+  // Older computers never say when a request timed out: forget it after the computer's limit.
+  useEffect(() => {
+    const t = window.setInterval(() => pruneExpiredApprovals(), 20_000);
+    return () => window.clearInterval(t);
+  }, []);
 
   // Older history pages are fetched on demand via "加载更早历史" (do not auto-prefetch on slow links).
 
@@ -1372,6 +1502,7 @@ export function App() {
     if (!client) return;
     const reqSeq = ++deviceRefreshSeqRef.current;
     setLoadingSessions(true);
+    syncPendingApprovals(client, devId);
 
     // Fire active conversation hot-reload immediately in parallel (zero waterfall behind device.info/session.list)
     const earlySid = activeSessionRef.current;
@@ -1739,17 +1870,28 @@ export function App() {
 
   eventHandlerRef.current = (devId: string, event: string, data: unknown) => {
     const rec = (data ?? {}) as Record<string, unknown>;
-    if (!activeDeviceIdRef.current || devId !== activeDeviceIdRef.current) return;
 
+    // Approval requests are kept whichever conversation (or computer) is open: the agent is
+    // blocked until someone answers, so the card must still be there when the user gets to it.
     if (event === "permission.request") {
-      const perm = data as PermissionRequestEvent;
-      if (perm.sessionId && perm.sessionId !== activeSessionRef.current) {
-        showToast("其他会话有待审批操作，请切换会话处理");
-        return;
+      if (addApproval(devId, data)) {
+        const sid = typeof rec.sessionId === "string" ? rec.sessionId : "";
+        if (devId !== activeDeviceIdRef.current) {
+          const name = devicesRef.current.find((d) => d.deviceId === devId)?.deviceName;
+          showToast(`${name ? `「${name}」` : "另一台电脑"}有操作在等你批准，切换到它即可处理`);
+        } else if (sid && sid !== activeSessionRef.current) {
+          const title = sessionsRef.current.find((s) => s.sessionId === sid)?.title;
+          showToast(title ? `「${title}」在等你批准` : "另一个会话在等你批准");
+        }
       }
-      setPermissionRequest(perm);
       return;
     }
+    if (event === "permission.resolved") {
+      removeApproval(devId, String(rec.requestId ?? ""));
+      return;
+    }
+
+    if (!activeDeviceIdRef.current || devId !== activeDeviceIdRef.current) return;
 
     if (event === "sessions.changed") {
       refreshSessionsOnly(devId);
@@ -2040,7 +2182,6 @@ export function App() {
       seenBrainIdsRef.current.clear();
     }
     setLiveReveal(null);
-    setPermissionRequest(null);
     setInspectorSnap("closed");
     setInspectorTabs([]);
     setActiveInspectorTabId(null);
@@ -2119,6 +2260,7 @@ export function App() {
   async function handlePairCode(code: string, onProgress?: (p: PairProgress) => void) {
     if (!client) return;
     const paired = await client.pairWithCode(code, onProgress);
+    clearDeviceRevoked(paired.deviceId);
     setDevices((prev) => {
       const next = [...prev.filter((d) => d.deviceId !== paired.deviceId), paired];
       savePairedDevices(next);
@@ -2967,26 +3109,66 @@ export function App() {
     }
   }
 
+  /** Opens the conversation the shown approval request belongs to. */
+  function handleOpenApprovalSession() {
+    const sid = approvalPick.request?.sessionId;
+    const target = sid ? sessions.find((s) => s.sessionId === sid) : undefined;
+    if (target) void handleSelectSession(target);
+    else showToast("这个会话不在当前列表里，可以直接在这里批准或拒绝");
+  }
+
+  /** "立即重试" on the connection rail: drop the socket, connect again, then reload. */
+  async function handleRetryLink() {
+    if (!client) return;
+    client.forceReconnect();
+    const alive = await client.ensureAliveAndResume(2500);
+    const devId = activeDeviceIdRef.current;
+    if (!alive) {
+      showToast("还没有连上中继服务器，请检查手机网络");
+      return;
+    }
+    if (!devId) return;
+    needsActiveSessionResyncRef.current = true;
+    await refreshDeviceData(devId, { resyncActiveSession: true });
+    if (!activeOnlineRef.current) {
+      showToast("已连上中继，但电脑端还没有上线");
+    }
+  }
+
+  /** Pull to refresh: make sure the link works, then reload the list and the open conversation. */
+  async function handleRefreshAll() {
+    if (!client) return;
+    const alive = await client.ensureAliveAndResume(1500);
+    const devId = activeDeviceIdRef.current;
+    if (!alive) {
+      showToast("还没有连上中继服务器，稍后再试");
+      return;
+    }
+    if (!devId) return;
+    if (!activeOnlineRef.current) {
+      showToast(client.isRevoked(devId) ? "电脑已取消这台手机的配对" : "电脑端不在线，暂时无法刷新");
+      return;
+    }
+    hotReloadActiveSession(devId, { force: true, alsoRefreshList: false });
+    setOverviewDirtyPulse((v) => v + 1);
+    await refreshDeviceData(devId, { resyncActiveSession: false });
+  }
+
   async function handleRespondPermission(
     requestId: string,
     optionId: string | null
   ) {
     if (!client || !activeDevice) return;
+    const devId = activeDevice.deviceId;
     try {
-      const res = await client.call<{ ok?: boolean }>(
-        activeDevice.deviceId,
-        "permission.respond",
-        {
-          requestId,
-          optionId
-        }
-      );
+      const res = await client.call<{ ok?: boolean }>(devId, "permission.respond", {
+        requestId,
+        optionId
+      });
+      removeApproval(devId, requestId);
       if (res?.ok === false) {
-        setPermissionRequest((cur) => (cur?.requestId === requestId ? null : cur));
         showToast("该审批请求已过期或已处理");
-        return;
       }
-      setPermissionRequest((cur) => (cur?.requestId === requestId ? null : cur));
     } catch (err) {
       showToast(err instanceof Error ? err.message : "发送审批失败，请重试");
     }
@@ -3404,6 +3586,8 @@ export function App() {
   ]);
 
   function handleRemoveDevice(deviceId: string) {
+    clearDeviceRevoked(deviceId);
+    clearApprovals(deviceId);
     clearDeviceKeyCache(deviceId);
     void clearDeviceCache(deviceId);
     const prefix = `${deviceId}::`;
@@ -4023,29 +4207,53 @@ export function App() {
     ? `turn:${activeSessionId ?? ""}:${activeReviewTab.turnFilter.messageId}`
     : `git:${activeSessionId ?? ""}:${gitDiffState.nonce}`;
 
-  async function tryUnlockWith(code: string) {
-    if (!/^\d{4,6}$/.test(code)) return false;
-    if (await verifyPin(code)) {
-      setLocked(false);
-      setPinAttempt("");
-      setPinError(null);
-      return true;
-    }
-    return false;
+  function clearPinLockout() {
+    const cleared = { units: 0, lockedUntil: 0 };
+    savePinLockout(cleared);
+    setPinLockout(cleared);
   }
 
   function pressPinDigit(d: string) {
     if (pinAttempt.length >= 6) return;
+    // A wait only blocks the start of a new try, so a correct PIN that is being typed when the
+    // limit is reached (see pin-lockout.ts on prefix checks) can still be finished.
+    if (pinAttempt.length === 0 && pinLockoutRemainingMs(loadPinLockout(), Date.now()) > 0) {
+      return;
+    }
     const next = pinAttempt + d;
     setPinAttempt(next);
     setPinError(null);
+    const knownLength = getSavedPinLength();
+    if (next.length < 4) return;
+    if (knownLength !== null && next.length !== knownLength) return;
     void (async () => {
-      const ok = await tryUnlockWith(next);
-      if (!ok && next.length >= 6) {
-        setPinError("密码不正确");
-        setPinShakeSeq((s) => s + 1);
-        window.setTimeout(() => setPinAttempt(""), 380);
+      if (await verifyPin(next)) {
+        savePinLength(next.length);
+        clearPinLockout();
+        setLocked(false);
+        setPinAttempt("");
+        setPinError(null);
+        return;
       }
+      const complete = knownLength !== null || next.length >= 6;
+      const state = registerPinFailure(
+        loadPinLockout(),
+        knownLength !== null ? PIN_FULL_TRY_UNITS : 1,
+        Date.now()
+      );
+      savePinLockout(state);
+      setPinLockout(state);
+      if (!complete) return;
+      const triesLeft = Math.ceil((5 * PIN_FULL_TRY_UNITS - state.units) / PIN_FULL_TRY_UNITS);
+      setPinError(
+        state.lockedUntil > Date.now()
+          ? null
+          : triesLeft <= 2 && triesLeft > 0
+            ? `密码不正确，再输错 ${triesLeft} 次将暂时锁定`
+            : "密码不正确"
+      );
+      setPinShakeSeq((s) => s + 1);
+      window.setTimeout(() => setPinAttempt(""), 380);
     })();
   }
 
@@ -4056,6 +4264,7 @@ export function App() {
     try {
       const ok = await verifyBiometricUnlock();
       if (ok) {
+        clearPinLockout();
         setLocked(false);
         setBiometricError(null);
       } else {
@@ -4116,6 +4325,10 @@ export function App() {
       );
     }
     const keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
+    const pinDots = getSavedPinLength() ?? 6;
+    const lockoutLeftMs =
+      pinAttempt.length === 0 ? pinLockoutRemainingMs(pinLockout, Date.now()) : 0;
+    const lockedOut = lockoutLeftMs > 0;
     const letters: Record<string, string> = {
       "2": "ABC",
       "3": "DEF",
@@ -4141,7 +4354,7 @@ export function App() {
             key={pinShakeSeq}
             className={`flex items-center gap-4 h-4 ${pinShakeSeq > 0 ? "ios-anim-shake" : ""}`}
           >
-            {[0, 1, 2, 3, 4, 5].map((i) => (
+            {Array.from({ length: pinDots }, (_, i) => i).map((i) => (
               <span
                 key={i}
                 className={`w-[13px] h-[13px] rounded-full border-[1.5px] transition-colors duration-150 ${
@@ -4152,7 +4365,11 @@ export function App() {
               />
             ))}
           </div>
-          <p className="ios-footnote h-5 text-[var(--ios-red)]">{pinError ?? ""}</p>
+          <p className="ios-footnote min-h-5 text-center text-[var(--ios-red)]" role="status">
+            {lockedOut
+              ? `输错次数过多，请 ${formatLockoutRemaining(lockoutLeftMs)}后再试`
+              : (pinError ?? "")}
+          </p>
           {hasBio && (
             <button
               type="button"
@@ -4187,8 +4404,9 @@ export function App() {
               <button
                 key={idx}
                 type="button"
+                disabled={lockedOut}
                 onClick={() => pressPinDigit(k)}
-                className="w-[78px] h-[78px] rounded-full bg-[var(--fill-3)] active:bg-[var(--fill)] flex flex-col items-center justify-center transition-colors"
+                className="w-[78px] h-[78px] rounded-full bg-[var(--fill-3)] active:bg-[var(--fill)] flex flex-col items-center justify-center transition-colors disabled:opacity-35"
               >
                 <span className="text-[32px] leading-[36px] font-normal tabular-nums">{k}</span>
                 {letters[k] && (
@@ -4267,6 +4485,8 @@ export function App() {
           deviceName={activeDevice?.deviceName ?? null}
           deviceOnline={activeOnline}
           relayConnected={relayConnected}
+          pendingApprovalSessionIds={pendingApprovalSessionIds}
+          onRefresh={handleRefreshAll}
           onOpenDevices={() => setDevicesOpen(true)}
           onQuickNewSession={() =>
             handleStartNewDraft(
@@ -4317,6 +4537,8 @@ export function App() {
             deviceName={activeDevice.deviceName}
             deviceOnline={activeOnline}
             relayConnected={relayConnected}
+            pendingApprovalSessionIds={pendingApprovalSessionIds}
+            onRefresh={handleRefreshAll}
             onOpenDevices={() => setDevicesOpen(true)}
             onQuickNewSession={() =>
               handleStartNewDraft(
@@ -4441,7 +4663,18 @@ export function App() {
                 (Boolean(s.meta.markedAsUnread) ||
                   (s.sessionId !== activeSessionId && Boolean(s.unread)))
             )}
-            permissionRequest={permissionRequest}
+            permissionRequest={approvalPick.request}
+            permissionElsewhereTitle={
+              approvalPick.request && approvalPick.elsewhere
+                ? (sessions.find((s) => s.sessionId === approvalPick.request?.sessionId)?.title ??
+                  "")
+                : null
+            }
+            permissionMoreCount={approvalPick.more}
+            onOpenPermissionSession={handleOpenApprovalSession}
+            linkRevoked={activeRevoked}
+            onRetryLink={handleRetryLink}
+            onRefresh={handleRefreshAll}
             skills={skills}
             onSwitchDevice={handleSwitchDevice}
             onOpenDrawer={() => goBackToList()}
@@ -4625,18 +4858,7 @@ export function App() {
         onDismiss={dismissUpdate}
       />
 
-      {/* Toast */}
-      {toast && (
-        <div
-          className="fixed left-1/2 -translate-x-1/2 z-[80] px-4 py-2 rounded-full ios-menu-glass ios-subhead font-medium text-[var(--label)] pointer-events-none max-w-[88vw] truncate ios-anim-pop"
-          style={{
-            top: "calc(env(safe-area-inset-top, 0px) + 8px)",
-            boxShadow: "var(--pop-shadow)"
-          }}
-        >
-          {toast}
-        </div>
-      )}
+      <ToastHost />
     </div>
   );
 }

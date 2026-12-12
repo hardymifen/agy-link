@@ -1,4 +1,4 @@
-const CACHE_NAME = "agy-link-shell-v44";
+const CACHE_NAME = "agy-link-shell-v45";
 const CACHE_PREFIX = "agy-link-shell-";
 const NAV_NETWORK_TIMEOUT_MS = 1800;
 
@@ -77,6 +77,30 @@ self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "SKIP_WAITING") {
     self.skipWaiting();
   }
+});
+
+// A system notification sent by the paired computer (Web Push). The payload is encrypted for
+// this browser by the computer itself; the push service only sees ciphertext.
+self.addEventListener("push", (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch (e) {
+    data = {};
+  }
+  const title = typeof data.title === "string" && data.title ? data.title : "AgyLink";
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body: typeof data.body === "string" ? data.body : "",
+      // Same conversation + same kind of event replaces the earlier notification.
+      tag: typeof data.tag === "string" && data.tag ? data.tag : "agy-link",
+      icon: "./icons/icon-192.png",
+      data: {
+        sessionId: typeof data.sessionId === "string" ? data.sessionId : "",
+        deviceId: typeof data.deviceId === "string" ? data.deviceId : ""
+      }
+    })
+  );
 });
 
 self.addEventListener("notificationclick", (event) => {

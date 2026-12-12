@@ -311,3 +311,129 @@ test("compression is negotiated end to end, and a dead-but-open connection is re
     fs.rmSync(path.join(root, "apps/pwa/node_modules/.e2e-link-client.mjs"), { force: true });
   }
 });
+
+test("pending approvals survive a reconnect, and a removed pairing is announced to the phone", async () => {
+  const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), "agy-e2e-"));
+  const { createRelayServer } = await import(
+    pathToFileURL(path.join(root, "apps/relay/dist/server.js")).href
+  );
+  const { DaemonRuntime } = await import(
+    pathToFileURL(path.join(root, "apps/daemon/dist/daemon-runtime.js")).href
+  );
+  const relay = createRelayServer({ port: 0, host: "127.0.0.1", pwaDistDir: path.join(tmp3, "no-dist") });
+  await new Promise((r) => relay.server.listen(0, "127.0.0.1", r));
+  const port = relay.server.address().port;
+  installBrowserEnv(port);
+
+  const pwa = await bundlePwaClient();
+  const homeDir = path.join(tmp3, "home");
+  const brainDir = path.join(tmp3, "brain");
+  fs.mkdirSync(brainDir, { recursive: true });
+  const prevBrainDir = process.env.AGY_BRAIN_DIR;
+  process.env.AGY_LINK_RELAY_URL = `ws://127.0.0.1:${port}/ws`;
+  process.env.AGY_LINK_HOME = homeDir;
+  process.env.AGY_BRAIN_DIR = brainDir;
+  const daemon = new DaemonRuntime(homeDir);
+  const profile = await pwa.loadOrCreateClientProfile();
+  let client = new pwa.AgyLinkClient(profile);
+  const received = [];
+  const revoked = [];
+  client.onEvent((deviceId, event, data) => received.push({ event, data }));
+  client.onRevoked((deviceId) => revoked.push(deviceId));
+  const pairByQr = async (c) => {
+    const qr = await daemon.requestPairingCode();
+    pwa.rememberPairLink(
+      `http://127.0.0.1:${port}/?pair=${qr.code}#ps=${qr.secret}&fp=${qr.keyFingerprint}`
+    );
+    return c.pairWithCode(qr.code);
+  };
+
+  try {
+    const info = await daemon.start({ disableAcp: true });
+    await until(() => relay.hub.getOnlineDaemonCount() === 1, "daemon online at relay");
+    client.connect();
+    const paired = await pairByQr(client);
+    client.setDevices([paired]);
+    await client.call(info.deviceId, "device.ping");
+
+    // --- 1. A request announced while the phone was not listening can still be fetched ---
+    const pending = new Map();
+    const request = {
+      requestId: "req-1",
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      title: "运行命令",
+      commandOrPath: "pnpm install",
+      options: [{ optionId: "allow_once", name: "允许一次", kind: "allow_once" }],
+      createdAt: Date.now()
+    };
+    pending.set(request.requestId, request);
+    daemon.acpBridges.set("e2e", {
+      isRunningSession: () => false,
+      stop: () => undefined,
+      listPendingPermissions: () => Array.from(pending.values()),
+      respondPermission(requestId, optionId) {
+        const ev = pending.get(requestId);
+        if (!ev) return false;
+        pending.delete(requestId);
+        void daemon.broadcastEvent("permission.resolved", {
+          requestId,
+          sessionId: ev.sessionId,
+          outcome: optionId ? "selected" : "cancelled"
+        });
+        return true;
+      }
+    });
+    const listed = await client.call(info.deviceId, "permission.list", {});
+    assert.deepEqual(listed.pending, [request]);
+    const answer = await client.call(info.deviceId, "permission.respond", {
+      requestId: "req-1",
+      optionId: "allow_once"
+    });
+    assert.equal(answer.ok, true);
+    const settled = await until(
+      () => received.find((e) => e.event === "permission.resolved"),
+      "permission.resolved event"
+    );
+    assert.deepEqual(settled.data, {
+      requestId: "req-1",
+      sessionId: request.sessionId,
+      outcome: "selected"
+    });
+    assert.deepEqual((await client.call(info.deviceId, "permission.list", {})).pending, []);
+
+    // --- 2. The computer removes the pairing while the phone is connected ---
+    assert.equal(await daemon.removePairedClient(profile.clientId), true);
+    await until(() => revoked.includes(info.deviceId), "revoked notice for the connected phone");
+    assert.equal(client.isRevoked(info.deviceId), true);
+    let t0 = Date.now();
+    await assert.rejects(() => client.call(info.deviceId, "device.ping", {}, 20_000), /取消这台手机的配对/);
+    assert.ok(Date.now() - t0 < 1000, "a removed pairing fails at once instead of timing out");
+
+    // --- 3. The phone was away: a freshly started app learns it on its first attempt ---
+    client.destroy();
+    client = new pwa.AgyLinkClient(profile);
+    const revokedLater = [];
+    client.onRevoked((deviceId) => revokedLater.push(deviceId));
+    client.setDevices([paired]);
+    client.connect();
+    t0 = Date.now();
+    await assert.rejects(() => client.call(info.deviceId, "device.ping", {}, 20_000), /取消这台手机的配对/);
+    assert.ok(Date.now() - t0 < 8000, `expected a prompt answer, took ${Date.now() - t0} ms`);
+    assert.deepEqual(revokedLater, [info.deviceId]);
+
+    // --- 4. Pairing again clears it on both sides ---
+    const again = await pairByQr(client);
+    assert.equal(client.isRevoked(info.deviceId), false);
+    client.setDevices([again]);
+    assert.ok(await client.call(info.deviceId, "device.ping"));
+    assert.equal((daemon.identity.revokedClients ?? []).length, 0);
+  } finally {
+    client.destroy();
+    await daemon.stop();
+    await relay.close();
+    if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrainDir;
+    fs.rmSync(tmp3, { recursive: true, force: true });
+    fs.rmSync(path.join(root, "apps/pwa/node_modules/.e2e-link-client.mjs"), { force: true });
+  }
+});

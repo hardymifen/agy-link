@@ -343,6 +343,26 @@ button {
   animation: ios-dot-pulse 1.2s ease-in-out infinite;
 }
 
+/*
+ * Messages that are off screen are left out of layout and painting, so a long conversation
+ * does not make every streamed step (or keystroke) slower. Their height is remembered once
+ * they have been shown (`auto`), with an estimate before that.
+ *
+ * Only where the browser keeps the visible content in place when something above it changes
+ * height (scroll anchoring): without that, scrolling up through messages whose real height
+ * differs from the estimate would make the page jump.
+ *
+ * The clip margin keeps the few things that reach a little outside a row visible (the action
+ * buttons' negative margin, image shadows).
+ */
+@supports (overflow-anchor: auto) and (content-visibility: auto) {
+  .chat-rows > * {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 320px;
+    overflow-clip-margin: 16px;
+  }
+}
+
 /* Markdown styling */
 .md-body {
   font-size: 17px;
@@ -361,6 +381,17 @@ button {
 }
 .md-body p:last-child {
   margin-bottom: 0;
+}
+/*
+ * A reply that is streaming in is rendered as several .md-body pieces (see
+ * utils/markdown-segments.ts). Paragraphs at the seams keep their normal spacing, so the pieces
+ * look exactly like one block.
+ */
+.md-split > .md-body:not(:first-child) > p:first-child {
+  margin-top: 0.55em;
+}
+.md-split > .md-body:not(:last-child) > p:last-child {
+  margin-bottom: 0.55em;
 }
 .md-body strong {
   font-weight: 600;

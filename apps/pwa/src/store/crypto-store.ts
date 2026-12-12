@@ -370,13 +370,32 @@ export async function verifyPin(pin: string): Promise<boolean> {
   return true;
 }
 
+const PIN_LENGTH_KEY = "agy_link_pin_len_v1";
+
+/**
+ * How many digits the saved PIN has, when known. With it the lock screen checks a PIN once,
+ * when it is complete, and can say "wrong" straight away. PINs set by older builds have no
+ * stored length until the first successful unlock records it.
+ */
+export function getSavedPinLength(): number | null {
+  const n = Number(localStorage.getItem(PIN_LENGTH_KEY));
+  return Number.isInteger(n) && n >= 4 && n <= 6 ? n : null;
+}
+
+export function savePinLength(length: number | null): void {
+  if (length === null) localStorage.removeItem(PIN_LENGTH_KEY);
+  else localStorage.setItem(PIN_LENGTH_KEY, String(length));
+}
+
 export function getSavedPinHash(): string | null {
   return localStorage.getItem(PIN_KEY);
 }
 
 export function savePinHash(hash: string | null): void {
-  if (!hash) localStorage.removeItem(PIN_KEY);
-  else localStorage.setItem(PIN_KEY, hash);
+  if (!hash) {
+    localStorage.removeItem(PIN_KEY);
+    localStorage.removeItem(PIN_LENGTH_KEY);
+  } else localStorage.setItem(PIN_KEY, hash);
 }
 
 function parseDefaultModelPrefs(raw: string | null): DefaultModelPrefs | null {

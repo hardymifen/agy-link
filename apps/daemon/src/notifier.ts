@@ -27,18 +27,36 @@ async function postJson(url: string, body: unknown): Promise<void> {
   }
 }
 
+/** Delivers one message as a system notification to the phones that asked for them. */
+export type WebPushSender = (msg: NotifyMessage) => Promise<{ sent: number; errors: string[] }>;
+
 export class NotifierService {
-  constructor(private getConfig: () => NotifierConfig) {}
+  constructor(
+    private getConfig: () => NotifierConfig,
+    private webPush?: WebPushSender
+  ) {}
 
   async send(msg: NotifyMessage): Promise<{ sent: string[]; errors: string[] }> {
     const cfg = this.getConfig();
     if (msg.event !== "test") {
-      if (!cfg.enabled) return { sent: [], errors: [] };
       if (msg.event === "done" && !cfg.notifyOnDone) return { sent: [], errors: [] };
       if (msg.event === "error" && !cfg.notifyOnError) return { sent: [], errors: [] };
       if (msg.event === "permission" && !cfg.notifyOnPermission) {
         return { sent: [], errors: [] };
       }
+    }
+
+    // System notifications are switched on per phone, so they do not depend on the webhook
+    // switch below. The test message of the webhook form is not sent to phones: each phone has
+    // its own test button.
+    const pushed =
+      this.webPush && msg.event !== "test"
+        ? await this.webPush(msg).catch((e: Error) => ({ sent: 0, errors: [e.message] }))
+        : { sent: 0, errors: [] as string[] };
+    const pushSent = pushed.sent > 0 ? ["webpush"] : [];
+    const pushErrors = pushed.errors.map((e) => `webpush: ${e}`);
+    if (msg.event !== "test" && !cfg.enabled) {
+      return { sent: pushSent, errors: pushErrors };
     }
 
     const safeDeepLink =
@@ -103,10 +121,11 @@ export class NotifierService {
     }
 
     const results = await Promise.all(tasks);
-    const sent = results.filter((r) => !r.error).map((r) => r.channel);
-    const errors = results
-      .filter((r) => r.error)
-      .map((r) => `${r.channel}: ${r.error}`);
+    const sent = [...pushSent, ...results.filter((r) => !r.error).map((r) => r.channel)];
+    const errors = [
+      ...pushErrors,
+      ...results.filter((r) => r.error).map((r) => `${r.channel}: ${r.error}`)
+    ];
     return { sent, errors };
   }
 }

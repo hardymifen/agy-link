@@ -81,6 +81,16 @@ export function rememberPairLink(raw: string): string | null {
   return code;
 }
 
+export const DEVICE_REVOKED_MESSAGE = "电脑已取消这台手机的配对，请重新配对";
+
+/** Thrown for calls to a computer that has removed this phone's pairing. */
+export class DeviceRevokedError extends Error {
+  constructor() {
+    super(DEVICE_REVOKED_MESSAGE);
+    this.name = "DeviceRevokedError";
+  }
+}
+
 export type PairProgress =
   | { stage: "connecting" }
   | { stage: "await-confirm"; safetyCode: string; deviceName: string };
@@ -159,6 +169,10 @@ export class AgyLinkClient {
   private helloFallbackTimer: number | null = null;
   private challenge: { ws: WebSocket; nonce: string; publicJwk: JsonWebKey } | null = null;
 
+  /** Computers that told us, in a sealed notice, that this phone's pairing was removed. */
+  private revokedDevices = new Set<string>();
+  private revokedListeners = new Set<(deviceId: string) => void>();
+
   private eventListeners = new Set<EventListener>();
   private statusListeners = new Set<StatusListener>();
   private presenceListeners = new Set<PresenceListener>();
@@ -175,6 +189,34 @@ export class AgyLinkClient {
     if (this.isReady()) {
       void this.sendHello();
     }
+  }
+
+  /** Restores what earlier runs learned (the app keeps the list across restarts). */
+  setRevokedDevices(deviceIds: Iterable<string>): void {
+    this.revokedDevices = new Set(deviceIds);
+  }
+
+  isRevoked(deviceId: string): boolean {
+    return this.revokedDevices.has(deviceId);
+  }
+
+  onRevoked(fn: (deviceId: string) => void): () => void {
+    this.revokedListeners.add(fn);
+    return () => this.revokedListeners.delete(fn);
+  }
+
+  private markRevoked(deviceId: string): void {
+    if (this.revokedDevices.has(deviceId)) return;
+    this.revokedDevices.add(deviceId);
+    this.dropSession(deviceId);
+    for (const [reqId, entry] of Array.from(this.pendingRpc.entries())) {
+      if (entry.deviceId !== deviceId) continue;
+      this.pendingRpc.delete(reqId);
+      window.clearTimeout(entry.timer);
+      if (entry.retryDeadlineTimer) window.clearTimeout(entry.retryDeadlineTimer);
+      entry.reject(new DeviceRevokedError());
+    }
+    for (const fn of this.revokedListeners) fn(deviceId);
   }
 
   /** The relay socket is open and hello has gone out, so routed frames will be accepted. */
@@ -222,6 +264,7 @@ export class AgyLinkClient {
     device: PairedDevice,
     timeoutMs = HANDSHAKE_TIMEOUT_MS
   ): Promise<SecureSession> {
+    if (this.revokedDevices.has(device.deviceId)) throw new DeviceRevokedError();
     const existing = this.sessions.get(device.deviceId);
     if (existing?.state === "ready" && existing.session) return existing.session;
 
@@ -273,6 +316,7 @@ export class AgyLinkClient {
     if (!session) {
       const cur = this.sessions.get(device.deviceId);
       if (cur === pending && cur.state === "pending") this.sessions.delete(device.deviceId);
+      if (this.revokedDevices.has(device.deviceId)) throw new DeviceRevokedError();
       throw new Error("电脑端未响应加密握手（电脑可能离线，或电脑端 Daemon 需要升级到新版本）");
     }
     return session;
@@ -316,6 +360,12 @@ export class AgyLinkClient {
       // The computer does not know this session any more. Start over and resend what is in flight.
       this.dropSession(device.deviceId);
       void this.resendPendingForDevice(device.deviceId);
+      return;
+    }
+    if (frame.t === "revoked") {
+      // Sealed with the pairing key and naming our current session id: this really is the
+      // computer saying the pairing is gone. Stop trying until the user pairs again.
+      if (!this.provisionalDevices.has(device.deviceId)) this.markRevoked(device.deviceId);
     }
   }
 
@@ -959,6 +1009,8 @@ export class AgyLinkClient {
     this.provisionalDevices.set(paired.deviceId, paired);
     clearDeviceKeyCache(paired.deviceId);
     this.dropSession(paired.deviceId);
+    // Pairing again is how a removed phone comes back.
+    this.revokedDevices.delete(paired.deviceId);
     try {
       if (viaQr) {
         await this.ensureSession(paired, 10_000);
@@ -994,6 +1046,7 @@ export class AgyLinkClient {
   ): Promise<T> {
     const device = this.findDevice(deviceId);
     if (!device) throw new Error("未找到已配对设备");
+    if (this.revokedDevices.has(deviceId)) throw new DeviceRevokedError();
     if (!this.isReady()) {
       const opened = await this.waitForOpen(RPC_RECONNECT_WAIT_MS);
       if (!opened || !this.isReady()) {

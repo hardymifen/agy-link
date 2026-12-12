@@ -19,11 +19,26 @@ export interface PairedClientRecord {
   pairedAt: string;
 }
 
+/**
+ * A phone whose pairing was removed on this computer. Only its public key is kept, for a
+ * while, so the phone can be told "you were removed" in a message it can verify instead of
+ * waiting forever for an answer. Nothing else is accepted from it.
+ */
+export interface RevokedClientRecord {
+  clientId: string;
+  publicJwk: JsonWebKey;
+  revokedAt: number;
+}
+
+export const REVOKED_CLIENT_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
+export const REVOKED_CLIENT_MAX = 32;
+
 export interface DeviceIdentityFile {
   deviceId: string;
   deviceName: string;
   identityKeyPair: SerializedKeyPair;
   pairedClients: PairedClientRecord[];
+  revokedClients?: RevokedClientRecord[];
 }
 
 export interface DaemonConfigFile {

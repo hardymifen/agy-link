@@ -14,6 +14,7 @@ import {
   constantTimeEqual,
   deriveSessionKey,
   generateEphemeralKeyPair,
+  isValidSessionId,
   localCapabilities,
   openHandshake,
   publicKeyThumbprint,
@@ -25,6 +26,7 @@ import {
   type ExecPolicy,
   type ModelOption,
   type NotifierConfig,
+  type PermissionRequestEvent,
   type PromptImage,
   type SessionConfigState,
   type SessionMeta,
@@ -40,6 +42,8 @@ import {
   saveDaemonConfig,
   saveDeviceIdentity,
   SessionMetaStore,
+  REVOKED_CLIENT_KEEP_MS,
+  REVOKED_CLIENT_MAX,
   type DaemonConfigFile,
   type DeviceIdentityFile
 } from "./config.js";
@@ -70,7 +74,8 @@ import {
   formatPriorContextForCodex,
   mergeChronologicalTranscripts
 } from "./codex-bridge.js";
-import { NotifierService } from "./notifier.js";
+import { NotifierService, type NotifyMessage } from "./notifier.js";
+import { WebPushService } from "./web-push.js";
 import { captureDesktopScreen } from "./screen-capture.js";
 import { scanInstalledSkills } from "./skills-scanner.js";
 import { WorkspaceService } from "./workspace.js";
@@ -493,6 +498,12 @@ export class DaemonRuntime {
     }
   >();
   private warnedLegacyClients = new Set<string>();
+  private webPush!: WebPushService;
+  /** When each phone last said its app is on screen (absent: in the background or unknown). */
+  private clientForegroundAt = new Map<string, number>();
+  /** Pairing keys of removed phones, only ever used to seal the "you were removed" notice. */
+  private revokedClientKeys = new Map<string, CryptoKey>();
+  private lastRevokedNoticeAt = new Map<string, number>();
   private helloFallbackTimer: NodeJS.Timeout | null = null;
   /** The one pairing attempt that is currently allowed, if any. */
   private pairWindow: PairWindow | null = null;
@@ -514,7 +525,15 @@ export class DaemonRuntime {
     this.config = loadOrCreateDaemonConfig(this.homeDir);
     this.metaStore = new SessionMetaStore(this.homeDir);
     this.codexTranscripts = new CodexTranscriptStore(this.homeDir);
-    this.notifier = new NotifierService(() => this.config.notifier);
+    this.webPush = new WebPushService({
+      homeDir: this.homeDir,
+      subject: () => this.getPublicBaseUrl() ?? "https://localhost",
+      isPaired: (clientId) => this.identity.pairedClients.some((c) => c.clientId === clientId)
+    });
+    this.notifier = new NotifierService(
+      () => this.config.notifier,
+      (msg) => this.sendWebPushAlert(msg)
+    );
     this.brainWatcher = new BrainWatcher();
     this.desktopBridge = new DesktopBridgeClient(this.homeDir);
     this.workspace = new WorkspaceService(() => {
@@ -583,7 +602,8 @@ export class DaemonRuntime {
     }
   }
 
-  private buildSessionDeepLink(sessionId?: string): string | undefined {
+  /** The https address the phone app is served from, when one is known. */
+  private getPublicBaseUrl(): string | undefined {
     const rawPublic = (process.env.AGY_LINK_PUBLIC_URL || "").trim();
     let base = rawPublic;
     if (!base && /^wss:\/\//i.test(this.config.relayUrl)) {
@@ -592,6 +612,40 @@ export class DaemonRuntime {
         .replace(/\/ws\/?$/i, "/");
     }
     if (!base || !/^https:\/\//i.test(base)) return undefined;
+    return base;
+  }
+
+  /** A phone counts as "on screen" while it is connected and said so within the last minute. */
+  private isClientOnScreen(clientId: string): boolean {
+    const at = this.clientForegroundAt.get(clientId);
+    if (!at || Date.now() - at > 70_000) return false;
+    return this.clientSessions.get(clientId)?.online === true;
+  }
+
+  /** System notification for the phones that turned them on and are not looking at the app. */
+  private async sendWebPushAlert(
+    msg: NotifyMessage,
+    onlyClient?: string
+  ): Promise<{ sent: number; errors: string[] }> {
+    if (this.webPush.count() === 0) return { sent: 0, errors: [] };
+    return this.webPush.send(
+      {
+        title: msg.title,
+        body: msg.body.slice(0, 180),
+        sessionId: msg.sessionId,
+        deviceId: this.identity.deviceId,
+        tag: `${msg.event}:${msg.sessionId ?? "general"}`
+      },
+      {
+        onlyClient,
+        skip: onlyClient ? undefined : (clientId) => this.isClientOnScreen(clientId)
+      }
+    );
+  }
+
+  private buildSessionDeepLink(sessionId?: string): string | undefined {
+    const base = this.getPublicBaseUrl();
+    if (!base) return undefined;
     try {
       const u = new URL(base);
       u.searchParams.set("device", this.identity.deviceId);
@@ -882,8 +936,7 @@ export class DaemonRuntime {
 
       if (req.method === "DELETE" && req.url?.startsWith("/devices/")) {
         const clientId = decodeURIComponent(req.url.slice("/devices/".length));
-        this.revokeClientAuth(clientId);
-        saveDeviceIdentity(this.identity, this.homeDir);
+        await this.removePairedClient(clientId);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
         return;
@@ -961,6 +1014,7 @@ export class DaemonRuntime {
     safetyCode: string
   ): void {
     this.revokeClientAuth(clientId, false);
+    this.forgetRevokedClient(clientId);
     this.identity.pairedClients.push({
       clientId,
       clientName,
@@ -1193,6 +1247,104 @@ export class DaemonRuntime {
       subMap.clear();
     }
     return nextGen;
+  }
+
+  private forgetRevokedClient(clientId: string): void {
+    this.revokedClientKeys.delete(clientId);
+    this.lastRevokedNoticeAt.delete(clientId);
+    if (this.identity.revokedClients?.some((c) => c.clientId === clientId)) {
+      this.identity.revokedClients = this.identity.revokedClients.filter(
+        (c) => c.clientId !== clientId
+      );
+    }
+  }
+
+  /**
+   * Removes a phone's pairing for good (the user did this on the computer). The phone is told
+   * in a message only this computer can produce: at once if it is connected, otherwise the
+   * next time it knocks (see `answerRevokedClient`).
+   */
+  private async removePairedClient(clientId: string): Promise<boolean> {
+    const rec = this.identity.pairedClients.find((c) => c.clientId === clientId);
+    if (!rec) {
+      this.revokeClientAuth(clientId);
+      return false;
+    }
+    const currentSid = this.clientSessions.get(clientId)?.current?.sid;
+    const staticKey = await this.getClientAesKey(clientId).catch(() => null);
+    if (staticKey && currentSid) {
+      try {
+        const notice = await sealHandshake(
+          staticKey,
+          { t: "revoked", sid: currentSid },
+          this.identity.deviceId,
+          clientId,
+          "d2c"
+        );
+        this.sendRoutedEnvelope(clientId, notice);
+      } catch {
+        // The phone learns about it on its next attempt instead.
+      }
+    }
+    const now = Date.now();
+    const kept = (this.identity.revokedClients ?? []).filter(
+      (c) => c.clientId !== clientId && now - c.revokedAt < REVOKED_CLIENT_KEEP_MS
+    );
+    kept.push({ clientId, publicJwk: rec.publicJwk, revokedAt: now });
+    this.identity.revokedClients = kept.slice(-REVOKED_CLIENT_MAX);
+    this.revokeClientAuth(clientId);
+    this.revokedClientKeys.delete(clientId);
+    this.clientForegroundAt.delete(clientId);
+    this.webPush.unsubscribe(clientId);
+    saveDeviceIdentity(this.identity, this.homeDir);
+    console.log(`[agy-link-daemon] removed paired phone "${rec.clientName}" (${clientId})`);
+    return true;
+  }
+
+  /**
+   * A removed phone sent something. It gets no service, only a sealed "revoked" notice naming
+   * the session id it just used, so its app can say so instead of showing "offline" forever.
+   */
+  private async answerRevokedClient(clientId: string, rawEnvelope: unknown): Promise<void> {
+    const rec = this.identity.revokedClients?.find((c) => c.clientId === clientId);
+    if (!rec || Date.now() - rec.revokedAt > REVOKED_CLIENT_KEEP_MS) return;
+    const now = Date.now();
+    if (now - (this.lastRevokedNoticeAt.get(clientId) ?? 0) < 2000) return;
+    const envelope = rawEnvelope as EncryptedEnvelope | undefined;
+    if (!envelope || typeof envelope !== "object" || envelope.v !== 2) return;
+    this.lastRevokedNoticeAt.set(clientId, now);
+
+    let staticKey = this.revokedClientKeys.get(clientId);
+    if (!staticKey) {
+      staticKey = await deriveSessionKey(this.identity.identityKeyPair.privateJwk, rec.publicJwk);
+      this.revokedClientKeys.set(clientId, staticKey);
+    }
+    let sid: string | undefined;
+    if (envelope.k === "hs") {
+      try {
+        const frame = await openHandshake(
+          staticKey,
+          envelope,
+          this.identity.deviceId,
+          clientId,
+          "c2d"
+        );
+        if (frame.t === "hello") sid = frame.sid;
+      } catch {
+        return;
+      }
+    } else if (isValidSessionId(envelope.s)) {
+      sid = envelope.s;
+    }
+    if (!sid) return;
+    const notice = await sealHandshake(
+      staticKey,
+      { t: "revoked", sid },
+      this.identity.deviceId,
+      clientId,
+      "d2c"
+    );
+    this.sendRoutedEnvelope(clientId, notice);
   }
 
   private async getClientAesKey(clientId: string): Promise<CryptoKey | null> {
@@ -1560,6 +1712,14 @@ export class DaemonRuntime {
     const authGenAtStart = this.clientAuthGen.get(fromId) ?? 0;
     const key = await this.getClientAesKey(fromId);
     if (!key) {
+      // A removed phone that is in the middle of pairing again is not told "revoked" once more.
+      if (
+        this.pairWindow?.pending?.clientId !== fromId &&
+        this.identity.revokedClients?.some((c) => c.clientId === fromId)
+      ) {
+        await this.answerRevokedClient(fromId, msg.envelope).catch(() => undefined);
+        return;
+      }
       // A phone waiting for its pairing to be confirmed keeps knocking; that is expected.
       if (this.pairWindow?.pending?.clientId !== fromId) {
         console.warn(`[agy-link-daemon] rejected message from unpaired client ${fromId}`);
@@ -3133,6 +3293,65 @@ export class DaemonRuntime {
           }
         }
         return { ok: matched };
+      }
+
+      case "permission.list": {
+        // Requests that are still waiting, so a phone that connects (or reconnects) after one
+        // was announced can still show and answer it.
+        const pending: PermissionRequestEvent[] = [];
+        for (const bridge of this.acpBridges.values()) {
+          pending.push(...bridge.listPendingPermissions());
+        }
+        pending.sort((a, b) => a.createdAt - b.createdAt);
+        return { pending };
+      }
+
+      case "app.presence": {
+        if (fromClientId) {
+          if (params.visible === true) this.clientForegroundAt.set(fromClientId, Date.now());
+          else this.clientForegroundAt.delete(fromClientId);
+        }
+        return { ok: true };
+      }
+
+      case "push.info":
+        return {
+          publicKey: this.webPush.publicKey(),
+          subscribed: Boolean(fromClientId) && this.webPush.has(fromClientId, params.endpoint)
+        };
+
+      case "push.subscribe": {
+        if (!fromClientId) throw new Error("无法识别发起订阅的手机");
+        this.webPush.subscribe(fromClientId, {
+          endpoint: params.endpoint,
+          p256dh: params.p256dh,
+          auth: params.auth
+        });
+        return { ok: true };
+      }
+
+      case "push.unsubscribe": {
+        if (fromClientId) {
+          this.webPush.unsubscribe(
+            fromClientId,
+            typeof params.endpoint === "string" ? params.endpoint : undefined
+          );
+        }
+        return { ok: true };
+      }
+
+      case "push.test": {
+        if (!fromClientId || this.webPush.count(fromClientId) === 0) {
+          throw new Error("这台手机还没有开启系统通知");
+        }
+        return await this.sendWebPushAlert(
+          {
+            event: "test",
+            title: "测试通知成功",
+            body: `来自电脑端「${this.identity.deviceName}」的系统通知链路正常`
+          },
+          fromClientId
+        );
       }
 
       case "brain.list":

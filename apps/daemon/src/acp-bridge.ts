@@ -5,6 +5,7 @@ import type {
   ExecPolicy,
   ModelOption,
   PermissionRequestEvent,
+  PermissionResolvedEvent,
   PromptImage,
   SessionConfigState,
   SlashCommandItem,
@@ -29,6 +30,8 @@ interface PendingRpc {
 interface PendingPermission {
   rpcId: number | string;
   sessionId: string;
+  /** What the phones were shown, kept so a phone that connects later can still be told. */
+  event: PermissionRequestEvent;
   resolveChoice: (optionId: string | null) => void;
   timer: NodeJS.Timeout;
 }
@@ -117,6 +120,7 @@ export class AcpBridge {
         clearTimeout(perm.timer);
         perm.resolveChoice(null);
         this.pendingPermissions.delete(reqId);
+        this.announcePermissionResolved(reqId, perm.sessionId, "cancelled");
       }
     };
     proc.on("exit", (code, signal) => onGone(`agy acp exited (${code ?? signal})`));
@@ -334,11 +338,13 @@ export class AcpBridge {
     const chosen = await new Promise<string | null>((resolveChoice) => {
       const timer = setTimeout(() => {
         this.pendingPermissions.delete(requestId);
+        this.announcePermissionResolved(requestId, sessionId, "expired");
         resolveChoice(null);
       }, 5 * 60 * 1000);
       this.pendingPermissions.set(requestId, {
         rpcId,
         sessionId,
+        event: reqEvent,
         resolveChoice,
         timer
       });
@@ -364,8 +370,29 @@ export class AcpBridge {
     if (!entry) return false;
     clearTimeout(entry.timer);
     this.pendingPermissions.delete(requestId);
+    this.announcePermissionResolved(requestId, entry.sessionId, optionId ? "selected" : "cancelled");
     entry.resolveChoice(optionId);
     return true;
+  }
+
+  /** Approval requests that are still waiting for an answer, oldest first. */
+  listPendingPermissions(): PermissionRequestEvent[] {
+    return Array.from(this.pendingPermissions.values(), (p) => p.event).sort(
+      (a, b) => a.createdAt - b.createdAt
+    );
+  }
+
+  /**
+   * Tells every phone that a request no longer needs an answer, so the card disappears on the
+   * phones that did not answer it (and on all of them when it timed out).
+   */
+  private announcePermissionResolved(
+    requestId: string,
+    sessionId: string,
+    outcome: PermissionResolvedEvent["outcome"]
+  ): void {
+    const event: PermissionResolvedEvent = { requestId, sessionId, outcome };
+    this.hooks.onSessionEvent("permission.resolved", event);
   }
 
   private handleSessionUpdate(params: Record<string, unknown>): void {

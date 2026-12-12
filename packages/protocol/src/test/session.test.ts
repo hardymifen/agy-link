@@ -203,3 +203,38 @@ test("malformed capability lists count as none announced", async () => {
   assert.equal(junk.client.compressesOutbound, false);
   assert.equal(junk.daemon.compressesOutbound, false);
 });
+
+test("a revoked notice opens only with the pairing key, in its direction, for its session id", async () => {
+  const desktop = await generateIdentityKeyPair();
+  const phone = await generateIdentityKeyPair();
+  const desktopKey = await deriveSessionKey(desktop.privateJwk, phone.publicJwk);
+  const phoneKey = await deriveSessionKey(phone.privateJwk, desktop.publicJwk);
+  const sid = randomToken(16);
+
+  const notice = await sealHandshake(desktopKey, { t: "revoked", sid }, "dev", "cli", "d2c");
+  assert.deepEqual(await openHandshake(phoneKey, notice, "dev", "cli", "d2c"), {
+    t: "revoked",
+    sid
+  });
+
+  // Not for another phone or computer, and a phone's own frame cannot be bounced back as one.
+  await assert.rejects(() => openHandshake(phoneKey, notice, "dev", "other-cli", "d2c"));
+  await assert.rejects(() => openHandshake(phoneKey, notice, "other-dev", "cli", "d2c"));
+  await assert.rejects(() => openHandshake(phoneKey, notice, "dev", "cli", "c2d"));
+
+  // The relay does not have the pairing key, so it cannot make one.
+  const stranger = await generateIdentityKeyPair();
+  const strangerKey = await deriveSessionKey(stranger.privateJwk, phone.publicJwk);
+  const forged = await sealHandshake(strangerKey, { t: "revoked", sid }, "dev", "cli", "d2c");
+  await assert.rejects(() => openHandshake(phoneKey, forged, "dev", "cli", "d2c"));
+
+  // A notice without a usable session id is refused outright.
+  const noSid = await sealHandshake(
+    desktopKey,
+    { t: "revoked", sid: "" } as never,
+    "dev",
+    "cli",
+    "d2c"
+  );
+  await assert.rejects(() => openHandshake(phoneKey, noSid, "dev", "cli", "d2c"), /Malformed/);
+});

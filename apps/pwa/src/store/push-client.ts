@@ -1,0 +1,146 @@
+/**
+ * System notifications on this phone (Web Push), sent by the computer itself. On iPhone this
+ * needs iOS 16.4+ and the app opened from its home-screen icon.
+ *
+ * A browser holds one subscription, and it is signed for one computer's key: turning
+ * notifications on for another computer moves them there.
+ */
+import type { WebPushInfo } from "@agy-link/protocol";
+import type { AgyLinkClient } from "./link-client";
+
+export type PushState =
+  /** This browser cannot show system notifications. */
+  | "unsupported"
+  /** iPhone/iPad in a browser tab: works once the app is added to the home screen. */
+  | "needs-install"
+  /** The user (or the system) refused notifications for this site. */
+  | "denied"
+  | "off"
+  | "on"
+  /** On, but for another paired computer. */
+  | "elsewhere";
+
+export function decodeBase64Url(s: string): Uint8Array<ArrayBuffer> {
+  const b = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4));
+  const out = new Uint8Array(new ArrayBuffer(b.length));
+  for (let i = 0; i < b.length; i += 1) out[i] = b.charCodeAt(i);
+  return out;
+}
+
+export function sameBytes(a: ArrayBuffer | null | undefined, b: Uint8Array): boolean {
+  if (!a) return false;
+  const x = new Uint8Array(a);
+  return x.length === b.length && x.every((v, i) => v === b[i]);
+}
+
+export function pushSupport(): "ok" | "needs-install" | "unsupported" {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return "unsupported";
+  if (!("serviceWorker" in navigator)) return "unsupported";
+  // Typed as the plain interface so the `in` checks do not narrow `window` away.
+  const w: Window = window;
+  if ("PushManager" in w && "Notification" in w) return "ok";
+  const ios =
+    /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const standalone =
+    w.matchMedia("(display-mode: standalone)").matches ||
+    (navigator as { standalone?: boolean }).standalone === true;
+  return ios && !standalone ? "needs-install" : "unsupported";
+}
+
+/** The service worker, or an error if it never came up (notifications need it). */
+function worker(): Promise<ServiceWorkerRegistration> {
+  return Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise<never>((_, reject) =>
+      setTimeout(
+        () => reject(new Error("后台服务没有启动，请完全关掉 App 再打开")),
+        5000
+      )
+    )
+  ]);
+}
+
+async function currentSubscription(): Promise<PushSubscription | null> {
+  return (await worker()).pushManager.getSubscription();
+}
+
+function subscriptionParams(sub: PushSubscription): {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+} {
+  const json = sub.toJSON();
+  return {
+    endpoint: sub.endpoint,
+    p256dh: json.keys?.p256dh ?? "",
+    auth: json.keys?.auth ?? ""
+  };
+}
+
+export async function pushStatus(client: AgyLinkClient, deviceId: string): Promise<PushState> {
+  const support = pushSupport();
+  if (support !== "ok") return support;
+  if (Notification.permission === "denied") return "denied";
+  const sub = await currentSubscription();
+  if (!sub || Notification.permission !== "granted") return "off";
+  const info = await client.call<WebPushInfo>(deviceId, "push.info", { endpoint: sub.endpoint });
+  if (!sameBytes(sub.options.applicationServerKey, decodeBase64Url(info.publicKey))) {
+    return "elsewhere";
+  }
+  return info.subscribed ? "on" : "off";
+}
+
+/** Call straight from a tap: iOS only asks for permission in response to one. */
+export async function enablePush(client: AgyLinkClient, deviceId: string): Promise<PushState> {
+  const permission = await Notification.requestPermission();
+  if (permission !== "granted") return permission === "denied" ? "denied" : "off";
+  const { publicKey } = await client.call<WebPushInfo>(deviceId, "push.info", {});
+  const key = decodeBase64Url(publicKey);
+  const reg = await worker();
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && !sameBytes(sub.options.applicationServerKey, key)) {
+    // Signed for another computer: a browser keeps one subscription, so it moves here.
+    await sub.unsubscribe();
+    sub = null;
+  }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  await client.call(deviceId, "push.subscribe", subscriptionParams(sub));
+  return "on";
+}
+
+export async function disablePush(client: AgyLinkClient, deviceId: string): Promise<void> {
+  const sub = await currentSubscription();
+  await client.call(deviceId, "push.unsubscribe", { endpoint: sub?.endpoint ?? null });
+  await sub?.unsubscribe();
+}
+
+const lastSyncAt = new Map<string, number>();
+const SYNC_EVERY_MS = 10 * 60_000;
+
+/**
+ * After connecting: make sure the computer still knows this phone's subscription (its list is
+ * lost when the computer's data folder is reset). Does nothing unless notifications are already
+ * allowed and the subscription was made for this computer.
+ */
+export async function syncPush(client: AgyLinkClient, deviceId: string): Promise<void> {
+  if (pushSupport() !== "ok" || Notification.permission !== "granted") return;
+  const now = Date.now();
+  if (now - (lastSyncAt.get(deviceId) ?? 0) < SYNC_EVERY_MS) return;
+  lastSyncAt.set(deviceId, now);
+  const sub = await currentSubscription();
+  if (!sub) return;
+  const info = await client.call<WebPushInfo>(deviceId, "push.info", { endpoint: sub.endpoint });
+  if (
+    info.subscribed ||
+    !sameBytes(sub.options.applicationServerKey, decodeBase64Url(info.publicKey))
+  ) {
+    return;
+  }
+  await client.call(deviceId, "push.subscribe", subscriptionParams(sub));
+}
+
+/** True when a system notification could reach this phone at all (so presence is worth sending). */
+export function pushMayBeActive(): boolean {
+  return pushSupport() === "ok" && Notification.permission === "granted";
+}

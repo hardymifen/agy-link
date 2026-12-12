@@ -209,6 +209,21 @@ export interface PermissionRequestEvent {
   createdAt: number;
 }
 
+/** A pending approval went away: answered (from any phone), cancelled, or timed out. */
+export interface PermissionResolvedEvent {
+  requestId: string;
+  sessionId: string;
+  outcome: "selected" | "cancelled" | "expired";
+}
+
+/** What `push.info` tells a phone about system notifications (Web Push) from this computer. */
+export interface WebPushInfo {
+  /** The computer's VAPID public key (base64url), used as `applicationServerKey`. */
+  publicKey: string;
+  /** Whether the endpoint the phone asked about is registered for this phone. */
+  subscribed: boolean;
+}
+
 export interface NotifierConfig {
   enabled: boolean;
   notifyOnDone: boolean;

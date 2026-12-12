@@ -57,7 +57,20 @@ export interface HandshakeReset {
   t: "reset";
   sid: string;
 }
-export type HandshakeFrame = HandshakeHello | HandshakeAck | HandshakeReset;
+/**
+ * Sent by the daemon to a phone whose pairing was removed on the computer. Like every handshake
+ * frame it is sealed with the static pairing key, so only that computer can produce it, and it
+ * names the session id the phone has just used, so an old copy cannot be replayed later.
+ */
+export interface HandshakeRevoked {
+  t: "revoked";
+  sid: string;
+}
+export type HandshakeFrame =
+  | HandshakeHello
+  | HandshakeAck
+  | HandshakeReset
+  | HandshakeRevoked;
 
 const REPLAY_WINDOW = 2048;
 const SID_RE = /^[A-Za-z0-9_-]{16,64}$/;
@@ -108,12 +121,15 @@ export async function openHandshake(
   );
   if (
     !frame ||
-    (frame.t !== "hello" && frame.t !== "ack" && frame.t !== "reset") ||
+    (frame.t !== "hello" &&
+      frame.t !== "ack" &&
+      frame.t !== "reset" &&
+      frame.t !== "revoked") ||
     !isValidSessionId(frame.sid)
   ) {
     throw new Error("Malformed handshake frame");
   }
-  if (frame.t !== "reset") {
+  if (frame.t === "hello" || frame.t === "ack") {
     // Keep only well-formed capability names; anything else counts as "none announced".
     const raw: unknown = frame.caps;
     frame.caps = Array.isArray(raw)
