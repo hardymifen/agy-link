@@ -1,4 +1,13 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from "react";
 import type {
   ConversationOverview,
   DeviceInfo,
@@ -20,7 +29,7 @@ import {
   clearDeviceKeyCache,
   getActiveDeviceId,
   getSavedPinHash,
-  hashPin,
+  verifyPin,
   loadDefaultModelPrefs,
   loadOrCreateClientProfile,
   loadPairedDevices,
@@ -35,7 +44,9 @@ import {
 } from "./store/crypto-store";
 import {
   AgyLinkClient,
-  type DevicePresence
+  type DevicePresence,
+  rememberPairLink,
+  type PairProgress
 } from "./store/link-client";
 import {
   clearDeviceCache,
@@ -51,11 +62,16 @@ import {
   saveCachedSession
 } from "./store/session-cache";
 import { ChatView, type QueuedPromptItem } from "./components/ChatView";
-import { DevicesView } from "./components/DevicesView";
+// Settings and usage panels are opened rarely: keep them out of the startup bundle.
+const DevicesView = lazy(() =>
+  import("./components/DevicesView").then((m) => ({ default: m.DevicesView }))
+);
+const UsageModal = lazy(() =>
+  import("./components/UsageModal").then((m) => ({ default: m.UsageModal }))
+);
 import { SessionDrawer } from "./components/SessionDrawer";
 import { PairModal } from "./components/PairModal";
 import { UpdatePromptBanner } from "./components/UpdatePromptBanner";
-import { UsageModal } from "./components/UsageModal";
 import {
   applyUpdate,
   checkForUpdate,
@@ -219,6 +235,17 @@ export function App() {
   }>({ sessionId: null, hasMore: false, oldestLineIdx: 0, loading: false });
   const historyStateRef = useRef(historyState);
   historyStateRef.current = historyState;
+  // Same function identity for the whole life of the app, so memoised message bodies are not
+  // re-rendered just because this component rendered again.
+  const openFileRef = useRef<(fp: string, lr?: string) => void>(() => undefined);
+  openFileRef.current = (fp, lr) => void handleOpenFile(fp, lr);
+  const stableOpenFile = useCallback((fp: string, lr?: string) => openFileRef.current(fp, lr), []);
+  const [usageEverOpened, setUsageEverOpened] = useState(false);
+  const historyPrefetchRef = useRef<{
+    key: string;
+    promise: Promise<{ items: TranscriptItem[]; oldestLineIdx: number; hasMoreHistory: boolean }>;
+  } | null>(null);
+  const sessionListInFlightRef = useRef(new Map<string, { dirty: boolean }>());
   const [liveReveal, setLiveReveal] = useState<{
     messageId: string;
     fromLen: number;
@@ -369,6 +396,10 @@ export function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const code = params.get("pair");
+    // A scanned pairing link also carries a one-time secret in the fragment; keep it for the
+    // claim and remove it from the address bar and history.
+    const hadPairFragment = Boolean(code) && /(^|[#&])ps=/.test(window.location.hash);
+    if (code) rememberPairLink(window.location.href);
     const targetSession = params.get("session")?.trim() || "";
     const targetDevice = params.get("device")?.trim() || "";
     let changed = false;
@@ -391,7 +422,8 @@ export function App() {
     if (changed) {
       const nextUrl =
         window.location.pathname +
-        (params.toString() ? `?${params.toString()}` : "");
+        (params.toString() ? `?${params.toString()}` : "") +
+        (hadPairFragment ? "" : window.location.hash);
       window.history.replaceState({}, "", nextUrl);
     }
 
@@ -557,6 +589,40 @@ export function App() {
   const activeOnline = activeDevice
     ? Boolean(presence[activeDevice.deviceId]?.online)
     : false;
+
+  // Fetch the next page of older turns shortly after a conversation settles, so that reaching
+  // the top of the list shows it at once instead of waiting for a round trip.
+  const prefetchDeviceId = activeDevice?.deviceId;
+  useEffect(() => {
+    if (!client || !prefetchDeviceId || !activeOnline) return;
+    const sid = historyState.sessionId;
+    const before = historyState.oldestLineIdx;
+    if (
+      !sid ||
+      sid !== activeSessionId ||
+      !historyState.hasMore ||
+      historyState.loading ||
+      before <= 0
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (activeSessionRef.current === sid && document.visibilityState === "visible") {
+        void fetchHistoryPage(prefetchDeviceId, sid, before).catch(() => undefined);
+      }
+    }, 900);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    client,
+    prefetchDeviceId,
+    activeOnline,
+    activeSessionId,
+    historyState.sessionId,
+    historyState.hasMore,
+    historyState.loading,
+    historyState.oldestLineIdx
+  ]);
 
   // Resolve push-notification / ?device=&session= deep links once device & sessions ready
   useEffect(() => {
@@ -1144,6 +1210,7 @@ export function App() {
   }
 
   function handleOpenUsage() {
+    setUsageEverOpened(true);
     setUsageOpen(true);
     if (!activeDevice || !activeOnline) return;
     const cur = modelUsageRef.current;
@@ -1477,9 +1544,26 @@ export function App() {
 
   function refreshSessionsOnly(devId: string) {
     if (!client) return;
+    // One list request per computer at a time. Change notifications that arrive while one is
+    // in flight are folded into a single follow-up request instead of piling up.
+    const inFlight = sessionListInFlightRef.current.get(devId);
+    if (inFlight) {
+      inFlight.dirty = true;
+      return;
+    }
+    const flight = { dirty: false };
+    sessionListInFlightRef.current.set(devId, flight);
     const slSeq = ++sessionListReqSeqRef.current;
     void client
       .call<{ sessions: SessionSummary[] }>(devId, "session.list")
+      .finally(() => {
+        if (sessionListInFlightRef.current.get(devId) === flight) {
+          sessionListInFlightRef.current.delete(devId);
+        }
+        if (flight.dirty && activeDeviceIdRef.current === devId) {
+          window.setTimeout(() => refreshSessionsOnly(devId), 0);
+        }
+      })
       .then((r) => {
         if (
           activeDeviceIdRef.current === devId &&
@@ -1519,8 +1603,24 @@ export function App() {
                   last.running &&
                   !freshSummary.running
               );
+              // The list can be older than the transcript we just loaded (it is often opened
+              // from a cached list). If the computer took our snapshot after this entry's
+              // `updatedAt`, the change is already on screen: remember the new stamp and do
+              // not load the whole conversation a second time.
+              const snapAt = client.getSnapshotServerTime(devId, curSid);
+              const freshMs = freshSummary.updatedAt ? Date.parse(freshSummary.updatedAt) : NaN;
+              const coveredBySnapshot =
+                snapAt !== undefined && Number.isFinite(freshMs) && freshMs <= snapAt - 1500;
+              if (
+                coveredBySnapshot &&
+                last?.sessionId === curSid &&
+                freshSummary.updatedAt !== last.updatedAt
+              ) {
+                last.updatedAt = freshSummary.updatedAt;
+              }
               const updatedWhileIdle = Boolean(
-                !freshSummary.running &&
+                !coveredBySnapshot &&
+                  !freshSummary.running &&
                   freshSummary.updatedAt &&
                   last?.sessionId === curSid &&
                   last.updatedAt &&
@@ -1588,6 +1688,27 @@ export function App() {
     }
   }
 
+  /** Fetches one page of older turns; a repeated request for the same page shares the result. */
+  function fetchHistoryPage(devId: string, sid: string, beforeLineIdx: number) {
+    const key = `${devId}::${sid}::${beforeLineIdx}`;
+    const cached = historyPrefetchRef.current;
+    if (cached && cached.key === key) return cached.promise;
+    const promise = client!.call<{
+      items: TranscriptItem[];
+      oldestLineIdx: number;
+      hasMoreHistory: boolean;
+    }>(devId, "session.history", {
+      sessionId: sid,
+      beforeLineIdx,
+      maxTurns: 25
+    });
+    historyPrefetchRef.current = { key, promise };
+    promise.catch(() => {
+      if (historyPrefetchRef.current?.key === key) historyPrefetchRef.current = null;
+    });
+    return promise;
+  }
+
   async function handleLoadMoreHistory(): Promise<void> {
     if (!client || !activeDevice || !activeOnline) return;
     const devId = activeDevice.deviceId;
@@ -1600,15 +1721,8 @@ export function App() {
     const reqBefore = cur.oldestLineIdx;
     updateSessionHistoryState(sid, { loading: true });
     try {
-      const page = await client.call<{
-        items: TranscriptItem[];
-        oldestLineIdx: number;
-        hasMoreHistory: boolean;
-      }>(devId, "session.history", {
-        sessionId: sid,
-        beforeLineIdx: reqBefore,
-        maxTurns: 25
-      });
+      // Usually already on its way (or here) thanks to the prefetch below.
+      const page = await fetchHistoryPage(devId, sid, reqBefore);
       if (
         activeDeviceIdRef.current !== devId ||
         contextEpochRef.current !== reqEpoch ||
@@ -2024,9 +2138,9 @@ export function App() {
     setScreenShot(null);
   }
 
-  async function handlePairCode(code: string) {
+  async function handlePairCode(code: string, onProgress?: (p: PairProgress) => void) {
     if (!client) return;
-    const paired = await client.pairWithCode(code);
+    const paired = await client.pairWithCode(code, onProgress);
     setDevices((prev) => {
       const next = [...prev.filter((d) => d.deviceId !== paired.deviceId), paired];
       savePairedDevices(next);
@@ -3907,8 +4021,7 @@ export function App() {
 
   async function tryUnlockWith(code: string) {
     if (!/^\d{4,6}$/.test(code)) return false;
-    const h = await hashPin(code);
-    if (h === getSavedPinHash()) {
+    if (await verifyPin(code)) {
       setLocked(false);
       setPinAttempt("");
       setPinError(null);
@@ -4276,7 +4389,7 @@ export function App() {
             onDeleteSession={handleDeleteSession}
             onRespondPermission={handleRespondPermission}
             onResumeBrainSession={handleResumeBrainSession}
-            onOpenFile={(fp, lr) => void handleOpenFile(fp, lr)}
+            onOpenFile={stableOpenFile}
             onOpenTurnReview={handleOpenTurnReview}
             onOpenOverviewTab={handleOpenOverviewTab}
             onOpenSubsessionTab={handleOpenSubsessionTab}
@@ -4307,7 +4420,7 @@ export function App() {
           onCloseTab={handleCloseInspectorTab}
           onOpenOverviewTab={handleOpenOverviewTab}
           onOpenPickerTab={handleOpenPickerTab}
-          onOpenFileTab={(fp, lr) => void handleOpenFile(fp, lr)}
+          onOpenFileTab={stableOpenFile}
           onRefreshFileTab={handleRefreshFileTab}
           onOpenWorkspaceReview={handleOpenWorkspaceReview}
           onOpenScreenTab={() => void handleQuickScreenshot()}
@@ -4357,6 +4470,7 @@ export function App() {
             onClick={(e) => e.stopPropagation()}
             className="w-full sm:max-w-md h-full bg-[var(--bg-grouped)] flex flex-col sm:shadow-2xl ios-anim-push"
           >
+            <Suspense fallback={null}>
             <DevicesView
               client={client}
               devices={devices}
@@ -4387,6 +4501,7 @@ export function App() {
               onApplyPwaUpdate={() => void handleApplyPwaUpdate()}
               onCheckPwaUpdate={() => void handleManualCheckPwaUpdate()}
             />
+            </Suspense>
           </div>
         </div>
       )}
@@ -4398,6 +4513,8 @@ export function App() {
         onSubmitCode={handlePairCode}
       />
 
+      {(usageOpen || usageEverOpened) && (
+        <Suspense fallback={null}>
       <UsageModal
         open={usageOpen}
         onClose={() => {
@@ -4415,6 +4532,8 @@ export function App() {
           }
         }}
       />
+        </Suspense>
+      )}
 
       {/* Update prompt banner */}
       <UpdatePromptBanner

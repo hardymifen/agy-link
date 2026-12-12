@@ -1329,6 +1329,50 @@ interface ScannedTranscriptLine {
   byteEnd: number;
 }
 
+/**
+ * Opening a conversation and every "load older" page used to read and re-scan the whole
+ * transcript file. The scan result is now kept for the few most recently used transcripts and
+ * reused for as long as the file is unchanged (same size and mtime), so paging back through a
+ * long conversation costs one read instead of one per page.
+ */
+const SCAN_CACHE_MAX_ENTRIES = 3;
+const SCAN_CACHE_MAX_FILE_BYTES = 48 * 1024 * 1024;
+const transcriptScanCache = new Map<
+  string,
+  { size: number; mtimeMs: number; scanned: ReturnType<typeof scanCompleteTranscriptBuffer> }
+>();
+
+function readScannedTranscript(tPath: string): ReturnType<typeof scanCompleteTranscriptBuffer> {
+  const st = fs.statSync(tPath);
+  const hit = transcriptScanCache.get(tPath);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
+    // refresh LRU position
+    transcriptScanCache.delete(tPath);
+    transcriptScanCache.set(tPath, hit);
+    return hit.scanned;
+  }
+  const scanned = scanCompleteTranscriptBuffer(fs.readFileSync(tPath));
+  transcriptScanCache.delete(tPath);
+  if (st.size <= SCAN_CACHE_MAX_FILE_BYTES) {
+    // Re-stat: if the file grew while we were reading, do not pin a result under stale stats.
+    let after: fs.Stats | null = null;
+    try {
+      after = fs.statSync(tPath);
+    } catch {
+      after = null;
+    }
+    if (after && after.size === st.size && after.mtimeMs === st.mtimeMs) {
+      transcriptScanCache.set(tPath, { size: st.size, mtimeMs: st.mtimeMs, scanned });
+      while (transcriptScanCache.size > SCAN_CACHE_MAX_ENTRIES) {
+        const oldest = transcriptScanCache.keys().next().value;
+        if (oldest === undefined) break;
+        transcriptScanCache.delete(oldest);
+      }
+    }
+  }
+  return scanned;
+}
+
 function scanCompleteTranscriptBuffer(buf: Buffer): {
   completeBytes: number;
   lines: ScannedTranscriptLine[];
@@ -2271,8 +2315,7 @@ export class BrainWatcher {
       };
     }
     try {
-      const buf = fs.readFileSync(tPath);
-      const scanned = scanCompleteTranscriptBuffer(buf);
+      const scanned = readScannedTranscript(tPath);
       const effectiveTurns = maxTurns === 250 ? 35 : maxTurns;
       const { startIdx, totalTurns } = findTurnWindowStartIdx(
         scanned.lines,
@@ -2327,8 +2370,7 @@ export class BrainWatcher {
       return { items: [], hasMoreHistory: false, oldestLineIdx: 0, totalTurns: 0 };
     }
     try {
-      const buf = fs.readFileSync(tPath);
-      const scanned = scanCompleteTranscriptBuffer(buf);
+      const scanned = readScannedTranscript(tPath);
       const endIdx = Math.max(0, Math.min(beforeLineIdx, scanned.lines.length));
       if (endIdx === 0) {
         return { items: [], hasMoreHistory: false, oldestLineIdx: 0, totalTurns: 0 };
@@ -2387,8 +2429,7 @@ export class BrainWatcher {
       };
     }
     try {
-      const buf = fs.readFileSync(tPath);
-      const scanned = scanCompleteTranscriptBuffer(buf);
+      const scanned = readScannedTranscript(tPath);
       const anchor = computeActiveTurnAnchor(scanned.lines, scanned.completeBytes);
       return {
         byteOffset: scanned.completeBytes,
@@ -2539,8 +2580,7 @@ export class BrainWatcher {
   ): void {
     if (!fs.existsSync(tPath)) return;
     try {
-      const buf = fs.readFileSync(tPath);
-      const scanned = scanCompleteTranscriptBuffer(buf);
+      const scanned = readScannedTranscript(tPath);
       if (scanned.completeBytes <= fromOffset) return;
       let startIdx = scanned.lines.findIndex((l) => l.byteStart >= fromOffset);
       if (startIdx < 0) return;

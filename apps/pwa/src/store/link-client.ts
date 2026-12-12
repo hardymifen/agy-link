@@ -1,13 +1,20 @@
 import {
-  buildRoutedAad,
-  decryptEnvelope,
-  encryptEnvelope,
+  SecureSession,
+  computeHelloProof,
+  computePairProof,
+  generateEphemeralKeyPair,
+  openHandshake,
+  publicKeyThumbprint,
+  randomToken,
+  sealHandshake,
+  type EncryptedEnvelope,
   type PlatformKind,
   type RpcEventPayload,
   type RpcResponsePayload
 } from "@agy-link/protocol";
 import {
   buildPairedDevice,
+  clearDeviceKeyCache,
   getDeviceAesKey,
   type ClientProfile,
   type PairedDevice
@@ -46,6 +53,49 @@ type EventListener = (deviceId: string, event: string, data: unknown) => void;
 type StatusListener = (connected: boolean) => void;
 type PresenceListener = (map: Record<string, DevicePresence>) => void;
 type ReconnectListener = () => void;
+
+/**
+ * A scanned pairing QR carries, in the URL fragment (never sent to the relay), a one-time
+ * secret and the fingerprint of the computer's key. They are remembered here by pairing code
+ * until the claim is made.
+ */
+const pairLinkSecrets = new Map<string, { secret: string; fingerprint: string; at: number }>();
+
+/** Extracts the 6-digit code from a pairing link and remembers its secret. Returns null if `raw` is not a link. */
+export function rememberPairLink(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  const code = (url.searchParams.get("pair") ?? "").trim();
+  if (!/^\d{6}$/.test(code)) return null;
+  const frag = new URLSearchParams(url.hash.replace(/^#/, ""));
+  const secret = frag.get("ps") ?? "";
+  const fingerprint = frag.get("fp") ?? "";
+  if (/^[A-Za-z0-9_-]{16,64}$/.test(secret) && /^[A-Za-z0-9_-]{16,64}$/.test(fingerprint)) {
+    pairLinkSecrets.set(code, { secret, fingerprint, at: Date.now() });
+  }
+  return code;
+}
+
+export type PairProgress =
+  | { stage: "connecting" }
+  | { stage: "await-confirm"; safetyCode: string; deviceName: string };
+
+interface DeviceSessionState {
+  state: "pending" | "ready";
+  sid: string;
+  ephPrivate?: CryptoKey;
+  session?: SecureSession;
+  startedAt: number;
+  waiters: Array<(s: SecureSession | null) => void>;
+}
+
+const HANDSHAKE_TIMEOUT_MS = 8000;
+const HELLO_CHALLENGE_WAIT_MS = 1200;
+const PAIR_CONFIRM_WAIT_MS = 150_000;
 
 const RECONNECT_DELAYS_MS = [250, 600, 1400, 2800];
 const OFFLINE_GRACE_MS = 3000;
@@ -92,6 +142,15 @@ export class AgyLinkClient {
 
   private devices: PairedDevice[] = [];
   private presence: Record<string, DevicePresence> = {};
+  /** Devices in the middle of pairing: not saved yet, but their frames must be understood. */
+  private provisionalDevices = new Map<string, PairedDevice>();
+  private sessions = new Map<string, DeviceSessionState>();
+  /** The socket on which hello has been sent; RPC traffic waits for this. */
+  private helloSentOn: WebSocket | null = null;
+  /** "deviceId::sessionId" -> computer-clock time of the last full transcript snapshot we received. */
+  private snapshotServerTimes = new Map<string, number>();
+  private helloFallbackTimer: number | null = null;
+  private challenge: { ws: WebSocket; nonce: string; publicJwk: JsonWebKey } | null = null;
 
   private eventListeners = new Set<EventListener>();
   private statusListeners = new Set<StatusListener>();
@@ -101,10 +160,187 @@ export class AgyLinkClient {
   constructor(private readonly profile: ClientProfile) {}
 
   setDevices(devices: PairedDevice[]): void {
-    this.devices = devices;
-    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
-      this.sendHello();
+    const keep = new Set(devices.map((d) => d.deviceId));
+    for (const id of Array.from(this.sessions.keys())) {
+      if (!keep.has(id) && !this.provisionalDevices.has(id)) this.dropSession(id);
     }
+    this.devices = devices;
+    if (this.isReady()) {
+      void this.sendHello();
+    }
+  }
+
+  /** The relay socket is open and hello has gone out, so routed frames will be accepted. */
+  private isReady(): boolean {
+    return Boolean(
+      this.ws && this.ws.readyState === WebSocket.OPEN && this.helloSentOn === this.ws
+    );
+  }
+
+  private findDevice(deviceId: string): PairedDevice | undefined {
+    return (
+      this.devices.find((d) => d.deviceId === deviceId) ?? this.provisionalDevices.get(deviceId)
+    );
+  }
+
+  private dropSession(deviceId: string): void {
+    const st = this.sessions.get(deviceId);
+    if (!st) return;
+    this.sessions.delete(deviceId);
+    for (const w of st.waiters) w(null);
+  }
+
+  private sendRouted(deviceId: string, envelope: EncryptedEnvelope): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("未连接到中继服务器");
+    }
+    this.ws.send(
+      JSON.stringify({
+        kind: "routed",
+        fromRole: "client",
+        fromId: this.profile.clientId,
+        toRole: "daemon",
+        toId: deviceId,
+        envelope
+      })
+    );
+  }
+
+  /**
+   * Returns the secure session with a computer, running the handshake first if there is none.
+   * The session outlives relay reconnects; it is redone when the computer says it no longer
+   * knows it (for instance after the daemon restarted).
+   */
+  private async ensureSession(
+    device: PairedDevice,
+    timeoutMs = HANDSHAKE_TIMEOUT_MS
+  ): Promise<SecureSession> {
+    const existing = this.sessions.get(device.deviceId);
+    if (existing?.state === "ready" && existing.session) return existing.session;
+
+    let st = existing;
+    if (!st || Date.now() - st.startedAt > 4000) {
+      if (st) {
+        // A stale attempt: let its waiters ride on the new one.
+        const carried = st.waiters;
+        st = { state: "pending", sid: randomToken(16), startedAt: Date.now(), waiters: carried };
+      } else {
+        st = { state: "pending", sid: randomToken(16), startedAt: Date.now(), waiters: [] };
+      }
+      this.sessions.set(device.deviceId, st);
+      const eph = await generateEphemeralKeyPair();
+      st.ephPrivate = eph.privateKey;
+      const staticKey = await getDeviceAesKey(this.profile, device);
+      const hello = await sealHandshake(
+        staticKey,
+        { t: "hello", sid: st.sid, eph: eph.publicJwk },
+        device.deviceId,
+        this.profile.clientId,
+        "c2d"
+      );
+      if (this.sessions.get(device.deviceId) === st) {
+        try {
+          this.sendRouted(device.deviceId, hello);
+        } catch {
+          // not connected: the waiter below times out and the caller retries after reconnect
+        }
+      }
+    }
+
+    const pending = st;
+    const session = await new Promise<SecureSession | null>((resolve) => {
+      let settled = false;
+      const finish = (v: SecureSession | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(v);
+      };
+      const timer = window.setTimeout(() => {
+        const idx = pending.waiters.indexOf(finish);
+        if (idx >= 0) pending.waiters.splice(idx, 1);
+        finish(null);
+      }, timeoutMs);
+      pending.waiters.push(finish);
+    });
+    if (!session) {
+      const cur = this.sessions.get(device.deviceId);
+      if (cur === pending && cur.state === "pending") this.sessions.delete(device.deviceId);
+      throw new Error("电脑端未响应加密握手（电脑可能离线，或电脑端 Daemon 需要升级到新版本）");
+    }
+    return session;
+  }
+
+  private async handleHandshakeFrame(
+    device: PairedDevice,
+    envelope: EncryptedEnvelope
+  ): Promise<void> {
+    const staticKey = await getDeviceAesKey(this.profile, device);
+    const frame = await openHandshake(
+      staticKey,
+      envelope,
+      device.deviceId,
+      this.profile.clientId,
+      "d2c"
+    );
+    const st = this.sessions.get(device.deviceId);
+    if (!st || frame.sid !== st.sid) return; // not about our current attempt: stale or replayed
+    if (frame.t === "ack") {
+      if (st.state !== "pending" || !st.ephPrivate) return;
+      const session = await SecureSession.establish({
+        role: "client",
+        sid: st.sid,
+        deviceId: device.deviceId,
+        clientId: this.profile.clientId,
+        myEphemeralPrivate: st.ephPrivate,
+        peerEphemeralPublic: frame.eph
+      });
+      if (this.sessions.get(device.deviceId) !== st) return;
+      st.state = "ready";
+      st.session = session;
+      st.ephPrivate = undefined;
+      const waiters = st.waiters;
+      st.waiters = [];
+      for (const w of waiters) w(session);
+      return;
+    }
+    if (frame.t === "reset") {
+      // The computer does not know this session any more. Start over and resend what is in flight.
+      this.dropSession(device.deviceId);
+      void this.resendPendingForDevice(device.deviceId);
+    }
+  }
+
+  private async resendPendingForDevice(deviceId: string): Promise<void> {
+    const device = this.findDevice(deviceId);
+    if (!device) return;
+    const entries = Array.from(this.pendingRpc.entries()).filter(
+      ([, e]) => e.deviceId === deviceId && !e.waitingForReconnect
+    );
+    try {
+      const session = await this.ensureSession(device);
+      for (const [reqId, entry] of entries) {
+        if (!this.pendingRpc.has(reqId)) continue;
+        const envelope = await session.seal({
+          kind: "rpc.req",
+          reqId,
+          method: entry.method,
+          params: entry.params
+        });
+        this.sendRouted(deviceId, envelope);
+      }
+    } catch {
+      // The individual RPC timers report the failure.
+    }
+  }
+
+  /**
+   * When the computer last produced a full transcript snapshot of this session for us, on the
+   * computer's own clock. A list entry whose `updatedAt` is older than this is already
+   * reflected in what the phone shows, so it does not need to be loaded again.
+   */
+  getSnapshotServerTime(deviceId: string, sessionId: string): number | undefined {
+    return this.snapshotServerTimes.get(`${deviceId}::${sessionId}`);
   }
 
   getPresence(): Record<string, DevicePresence> {
@@ -155,19 +391,17 @@ export class AgyLinkClient {
       }
       this.connected = true;
       this.clearOfflineGraceTimer();
-      const isRecovery = this.hasConnectedOnce && this.wasDisconnectedSinceLastOpen;
-      this.hasConnectedOnce = true;
-      this.wasDisconnectedSinceLastOpen = false;
       if (!this.uiConnected) {
         this.uiConnected = true;
         this.emitStatus(true);
       }
-      this.sendHello();
-      this.resolveOpenWaiters(true);
-      void this.replayPendingRpcAfterOpen(ws);
-      if (isRecovery) {
-        for (const fn of this.reconnectListeners) fn();
-      }
+      // The relay sends `hello.challenge` first; hello (with proof) follows in handleMessage.
+      // Relays that predate the challenge get a plain hello after a short wait.
+      if (this.helloFallbackTimer) window.clearTimeout(this.helloFallbackTimer);
+      this.helloFallbackTimer = window.setTimeout(() => {
+        this.helloFallbackTimer = null;
+        if (this.ws === ws && this.helloSentOn !== ws) void this.sendHello();
+      }, HELLO_CHALLENGE_WAIT_MS);
       if (this.pingTimer) window.clearInterval(this.pingTimer);
       this.pingTimer = window.setInterval(() => {
         if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
@@ -321,7 +555,7 @@ export class AgyLinkClient {
 
   private waitForOpen(timeoutMs = RPC_RECONNECT_WAIT_MS): Promise<boolean> {
     if (this.destroyed) return Promise.resolve(false);
-    if (this.ws?.readyState === WebSocket.OPEN) return Promise.resolve(true);
+    if (this.isReady()) return Promise.resolve(true);
     this.connect();
     return new Promise<boolean>((resolve) => {
       let settled = false;
@@ -430,32 +664,18 @@ export class AgyLinkClient {
         continue;
       }
       try {
-        const aesKey = await getDeviceAesKey(this.profile, device);
-        const aad = buildRoutedAad(device.deviceId, this.profile.clientId);
-        const envelope = await encryptEnvelope(
-          aesKey,
-          {
-            kind: "rpc.req",
-            reqId,
-            method: entry.method,
-            params: entry.params
-          },
-          aad
-        );
+        const session = await this.ensureSession(device);
+        const envelope = await session.seal({
+          kind: "rpc.req",
+          reqId,
+          method: entry.method,
+          params: entry.params
+        });
         if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
           entry.waitingForReconnect = true;
           continue;
         }
-        ws.send(
-          JSON.stringify({
-            kind: "routed",
-            fromRole: "client",
-            fromId: this.profile.clientId,
-            toRole: "daemon",
-            toId: device.deviceId,
-            envelope
-          })
-        );
+        this.sendRouted(device.deviceId, envelope);
       } catch (err) {
         this.pendingRpc.delete(reqId);
         window.clearTimeout(entry.timer);
@@ -503,6 +723,12 @@ export class AgyLinkClient {
     if (this.ws !== ws) return;
     this.ws = null;
     this.connected = false;
+    this.helloSentOn = null;
+    this.challenge = null;
+    if (this.helloFallbackTimer) {
+      window.clearTimeout(this.helloFallbackTimer);
+      this.helloFallbackTimer = null;
+    }
     this.wasDisconnectedSinceLastOpen = true;
     this.clearHeartbeatTimers();
     this.resolvePongWaiters(false);
@@ -525,18 +751,58 @@ export class AgyLinkClient {
     }, delay);
   }
 
-  private sendHello(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(
+  /** Sends (or re-sends) hello on the current socket, with a proof when the relay asked for one. */
+  private async sendHello(): Promise<void> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    let proof: string | undefined;
+    const ch = this.challenge;
+    if (ch && ch.ws === ws) {
+      try {
+        proof = await computeHelloProof(
+          this.profile.privateKey,
+          ch.publicJwk,
+          ch.nonce,
+          "client",
+          this.profile.clientId
+        );
+      } catch {
+        proof = undefined;
+      }
+    }
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
       JSON.stringify({
         kind: "control",
         type: "client.hello",
         clientId: this.profile.clientId,
         clientName: this.profile.clientName,
         publicJwk: this.profile.identityKeyPair.publicJwk,
-        subscribedDeviceIds: this.devices.map((d) => d.deviceId)
+        subscribedDeviceIds: this.devices.map((d) => d.deviceId),
+        proof
       })
     );
+    if (this.helloSentOn === ws) return;
+    this.helloSentOn = ws;
+    if (this.helloFallbackTimer) {
+      window.clearTimeout(this.helloFallbackTimer);
+      this.helloFallbackTimer = null;
+    }
+    const isRecovery = this.hasConnectedOnce && this.wasDisconnectedSinceLastOpen;
+    this.hasConnectedOnce = true;
+    this.wasDisconnectedSinceLastOpen = false;
+    this.resolveOpenWaiters(true);
+    void this.replayPendingRpcAfterOpen(ws);
+    if (isRecovery) {
+      // Let each computer know we are back (it pauses its event stream while we are away) and
+      // find out early whether it still knows our session.
+      for (const [deviceId, st] of this.sessions) {
+        if (st.state === "ready") {
+          void this.call(deviceId, "device.ping", {}, 6000).catch(() => undefined);
+        }
+      }
+      for (const fn of this.reconnectListeners) fn();
+    }
   }
 
   private emitStatus(val: boolean): void {
@@ -548,33 +814,60 @@ export class AgyLinkClient {
     for (const fn of this.presenceListeners) fn(snap);
   }
 
-  async pairWithCode(code: string): Promise<PairedDevice> {
+  /**
+   * Pairs with the computer showing `code`.
+   *
+   * The claim carries a proof that binds this phone's key to the code (and to the QR secret
+   * when the code came from a scanned link), which the computer verifies itself, so the relay
+   * cannot introduce a key of its own. With a scanned QR the computer's key is checked against
+   * the fingerprint in the QR and pairing completes at once. With a typed code the user has to
+   * confirm the safety code on the computer; `onProgress` reports it for display.
+   */
+  async pairWithCode(
+    code: string,
+    onProgress?: (p: PairProgress) => void
+  ): Promise<PairedDevice> {
     const cleanCode = code.trim().toUpperCase();
     if (!cleanCode) throw new Error("请输入配对码");
+    onProgress?.({ stage: "connecting" });
 
     const peekRes = await fetch(getApiUrl(`/api/pair/${encodeURIComponent(cleanCode)}`));
-    const peekJson = (await peekRes.json()) as {
-      ok: boolean;
+    const peekJson = (await peekRes.json().catch(() => ({}))) as {
+      ok?: boolean;
       error?: string;
+      publicJwk?: JsonWebKey;
     };
     if (!peekRes.ok || !peekJson.ok) {
       throw new Error(peekJson.error || "配对码无效或已过期");
     }
-
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.connect();
-      await new Promise<void>((resolve, reject) => {
-        const deadline = Date.now() + 5000;
-        const check = () => {
-          if (this.ws?.readyState === WebSocket.OPEN) return resolve();
-          if (Date.now() > deadline) return reject(new Error("WebSocket 连接中继超时"));
-          window.setTimeout(check, 100);
-        };
-        check();
-      });
+    const devicePublicJwk = peekJson.publicJwk;
+    if (!devicePublicJwk) {
+      throw new Error("中继服务版本过旧，请先升级中继后再配对");
     }
 
-    return new Promise<PairedDevice>((resolve, reject) => {
+    const link = pairLinkSecrets.get(cleanCode);
+    const viaQr = Boolean(link && Date.now() - link.at < 10 * 60_000);
+    if (viaQr && link) {
+      const fp = await publicKeyThumbprint(devicePublicJwk);
+      if (fp !== link.fingerprint) {
+        throw new Error("电脑密钥指纹与二维码不一致，已中止配对（中继可能被篡改）");
+      }
+    }
+
+    if (!this.isReady()) {
+      const opened = await this.waitForOpen(5000);
+      if (!opened) throw new Error("WebSocket 连接中继超时");
+    }
+
+    const proof = await computePairProof(this.profile.privateKey, devicePublicJwk, {
+      code: cleanCode,
+      secret: viaQr && link ? link.secret : "",
+      clientId: this.profile.clientId,
+      clientPublicJwk: this.profile.identityKeyPair.publicJwk,
+      devicePublicJwk
+    });
+
+    const paired = await new Promise<PairedDevice>((resolve, reject) => {
       if (this.pendingPairClaim) {
         window.clearTimeout(this.pendingPairClaim.timer);
       }
@@ -591,10 +884,50 @@ export class AgyLinkClient {
           code: cleanCode,
           clientId: this.profile.clientId,
           clientName: this.profile.clientName,
-          publicJwk: this.profile.identityKeyPair.publicJwk
+          publicJwk: this.profile.identityKeyPair.publicJwk,
+          proof,
+          mode: viaQr ? "qr" : "code"
         })
       );
     });
+    pairLinkSecrets.delete(cleanCode);
+
+    // The relay must hand back the same key it showed us (and, for QR, the one in the QR).
+    if (
+      (await publicKeyThumbprint(paired.publicJwk)) !== (await publicKeyThumbprint(devicePublicJwk))
+    ) {
+      throw new Error("配对过程中电脑密钥发生变化，已中止配对");
+    }
+
+    // Pairing only counts once the computer itself answers an encrypted handshake.
+    this.provisionalDevices.set(paired.deviceId, paired);
+    clearDeviceKeyCache(paired.deviceId);
+    this.dropSession(paired.deviceId);
+    try {
+      if (viaQr) {
+        await this.ensureSession(paired, 10_000);
+      } else {
+        onProgress?.({
+          stage: "await-confirm",
+          safetyCode: paired.safetyCode,
+          deviceName: paired.deviceName
+        });
+        const deadline = Date.now() + PAIR_CONFIRM_WAIT_MS;
+        for (;;) {
+          try {
+            await this.ensureSession(paired, 2500);
+            break;
+          } catch {
+            if (this.destroyed || Date.now() > deadline) {
+              throw new Error("电脑端未确认配对。请在电脑终端核对安全码并输入 y 确认后重试");
+            }
+          }
+        }
+      }
+    } finally {
+      this.provisionalDevices.delete(paired.deviceId);
+    }
+    return paired;
   }
 
   async call<T = unknown>(
@@ -603,32 +936,27 @@ export class AgyLinkClient {
     params: Record<string, unknown> = {},
     timeoutMs = 25_000
   ): Promise<T> {
-    const device = this.devices.find((d) => d.deviceId === deviceId);
+    const device = this.findDevice(deviceId);
     if (!device) throw new Error("未找到已配对设备");
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.isReady()) {
       const opened = await this.waitForOpen(RPC_RECONNECT_WAIT_MS);
-      if (!opened || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (!opened || !this.isReady()) {
         throw new Error("未连接到中继服务器");
       }
     }
 
-    const reqId = Math.random().toString(36).slice(2) + Date.now().toString(36);
-    const aesKey = await getDeviceAesKey(this.profile, device);
-    const aad = buildRoutedAad(device.deviceId, this.profile.clientId);
-    const envelope = await encryptEnvelope(
-      aesKey,
-      {
-        kind: "rpc.req",
-        reqId,
-        method,
-        params
-      },
-      aad
-    );
+    const reqId = randomToken(12);
+    const session = await this.ensureSession(device);
+    const envelope = await session.seal({
+      kind: "rpc.req",
+      reqId,
+      method,
+      params
+    });
 
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.isReady()) {
       const opened = await this.waitForOpen(RPC_RECONNECT_WAIT_MS);
-      if (!opened || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (!opened || !this.isReady()) {
         throw new Error("未连接到中继服务器");
       }
     }
@@ -656,16 +984,7 @@ export class AgyLinkClient {
       });
 
       try {
-        this.ws!.send(
-          JSON.stringify({
-            kind: "routed",
-            fromRole: "client",
-            fromId: this.profile.clientId,
-            toRole: "daemon",
-            toId: device.deviceId,
-            envelope
-          })
-        );
+        this.sendRouted(device.deviceId, envelope);
       } catch {
         const entry = this.pendingRpc.get(reqId);
         if (entry && !this.destroyed) {
@@ -694,6 +1013,14 @@ export class AgyLinkClient {
 
     if (msg.kind === "control") {
       if (msg.type === "pong") {
+        return;
+      }
+      if (msg.type === "hello.challenge") {
+        const ws = this.ws;
+        if (ws && typeof msg.nonce === "string" && msg.publicJwk) {
+          this.challenge = { ws, nonce: msg.nonce, publicJwk: msg.publicJwk as JsonWebKey };
+          await this.sendHello();
+        }
         return;
       }
       if (msg.type === "presence.update") {
@@ -773,21 +1100,23 @@ export class AgyLinkClient {
 
     if (msg.kind !== "routed") return;
     const fromId = String(msg.fromId ?? "");
-    const device = this.devices.find((d) => d.deviceId === fromId);
+    const device = this.findDevice(fromId);
     if (!device) return;
+    const envelope = msg.envelope as EncryptedEnvelope | undefined;
+    if (!envelope || envelope.v !== 2) return;
 
     const prevChain = this.recvQueues.get(fromId) ?? Promise.resolve();
     const nextChain = prevChain
       .catch(() => undefined)
       .then(async () => {
         try {
-          const aesKey = await getDeviceAesKey(this.profile, device);
-          const aad = buildRoutedAad(device.deviceId, this.profile.clientId);
-          const payload = await decryptEnvelope<RpcResponsePayload | RpcEventPayload>(
-            aesKey,
-            msg.envelope as Parameters<typeof decryptEnvelope>[1],
-            aad
-          );
+          if (envelope.k === "hs") {
+            await this.handleHandshakeFrame(device, envelope);
+            return;
+          }
+          const st = this.sessions.get(fromId);
+          if (!st?.session || envelope.s !== st.sid) return;
+          const payload = await st.session.open<RpcResponsePayload | RpcEventPayload>(envelope);
 
           if (payload.kind === "rpc.res") {
             const waiter = this.pendingRpc.get(payload.reqId);
@@ -798,6 +1127,17 @@ export class AgyLinkClient {
             window.clearTimeout(waiter.timer);
             this.pendingRpc.delete(payload.reqId);
             if (payload.ok) {
+              if (
+                (waiter.method === "session.load" || waiter.method === "brain.watch") &&
+                !waiter.params.skipInitial
+              ) {
+                const st = (payload.result as { serverTime?: unknown } | null)?.serverTime;
+                const sid = waiter.params.sessionId;
+                if (typeof st === "number" && typeof sid === "string") {
+                  if (this.snapshotServerTimes.size > 200) this.snapshotServerTimes.clear();
+                  this.snapshotServerTimes.set(`${waiter.deviceId}::${sid}`, st);
+                }
+              }
               waiter.resolve(payload.result);
             } else {
               waiter.reject(new Error(payload.error?.message || "RPC error"));

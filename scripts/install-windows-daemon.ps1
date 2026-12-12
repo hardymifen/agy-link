@@ -13,7 +13,9 @@ if (-not (Test-Path $DaemonEntry)) {
   throw "Missing $DaemonEntry — run 'pnpm build' in the repository root first."
 }
 
-$EnvWrapper = "set AGY_LINK_RELAY_URL=$RelayUrl && set AGY_LINK_DEVICE_NAME=$DeviceName && `"$NodeExe`" `"$DaemonEntry`" start"
+# `set "NAME=value"` keeps the value exact. The unquoted form `set NAME=value && next` stores the
+# space before `&&` as part of the value, which broke the relay URL.
+$EnvWrapper = "set `"AGY_LINK_RELAY_URL=$RelayUrl`"&& set `"AGY_LINK_DEVICE_NAME=$DeviceName`"&& `"$NodeExe`" `"$DaemonEntry`" start"
 $Action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c $EnvWrapper"
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)

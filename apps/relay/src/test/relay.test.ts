@@ -9,18 +9,61 @@ import {
   deriveSessionKey,
   encryptEnvelope,
   decryptEnvelope,
-  buildRoutedAad
+  buildRoutedAad,
+  computeHelloProof
 } from "@agy-link/protocol";
 import { createRelayServer } from "../server.js";
 
-function onceMessage(ws: WebSocket): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("ws timeout")), 5000);
-    ws.once("message", (data) => {
-      clearTimeout(timer);
-      resolve(JSON.parse(data.toString("utf8")) as Record<string, unknown>);
-    });
+type Msg = Record<string, unknown>;
+
+/** Buffers every frame so tests can wait for a specific one regardless of arrival order. */
+function collect(ws: WebSocket) {
+  const buffer: Msg[] = [];
+  const waiters: Array<{ pred: (m: Msg) => boolean; resolve: (m: Msg) => void }> = [];
+  ws.on("message", (data) => {
+    const msg = JSON.parse(data.toString("utf8")) as Msg;
+    const idx = waiters.findIndex((w) => w.pred(msg));
+    if (idx >= 0) {
+      waiters.splice(idx, 1)[0].resolve(msg);
+    } else {
+      buffer.push(msg);
+    }
   });
+  return (pred: (m: Msg) => boolean, timeoutMs = 5000): Promise<Msg> => {
+    const idx = buffer.findIndex(pred);
+    if (idx >= 0) return Promise.resolve(buffer.splice(idx, 1)[0]);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("ws timeout")), timeoutMs);
+      waiters.push({
+        pred,
+        resolve: (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        }
+      });
+    });
+  };
+}
+
+async function openWs(url: string, headers?: Record<string, string>) {
+  const ws = new WebSocket(url, { headers });
+  const next = collect(ws);
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  return { ws, next };
+}
+
+const isType = (type: string, refType?: string) => (m: Msg) =>
+  m.type === type && (refType === undefined || m.refType === refType);
+
+async function startRelay(overrides: Parameters<typeof createRelayServer>[0] = {}) {
+  const handle = createRelayServer({ port: 0, host: "127.0.0.1", ...overrides });
+  await new Promise<void>((resolve) => handle.server.listen(0, "127.0.0.1", resolve));
+  const addr = handle.server.address();
+  assert.ok(addr && typeof addr === "object");
+  return { handle, port: addr.port };
 }
 
 test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", async () => {
@@ -99,8 +142,7 @@ test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", a
     const daemonKeys = await generateIdentityKeyPair();
     const phoneKeys = await generateIdentityKeyPair();
 
-    const daemonWs = new WebSocket(wsUrl);
-    await new Promise<void>((resolve) => daemonWs.once("open", resolve));
+    const { ws: daemonWs, next: daemonNext } = await openWs(wsUrl);
     daemonWs.send(
       JSON.stringify({
         kind: "control",
@@ -111,7 +153,7 @@ test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", a
         publicJwk: daemonKeys.publicJwk
       })
     );
-    const dHelloAck = await onceMessage(daemonWs);
+    const dHelloAck = await daemonNext(isType("ack", "daemon.hello"));
     assert.equal(dHelloAck.ok, true);
 
     daemonWs.send(
@@ -125,18 +167,20 @@ test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", a
         publicJwk: daemonKeys.publicJwk
       })
     );
-    const regAck = await onceMessage(daemonWs);
+    const regAck = await daemonNext(isType("ack", "pair.register"));
     assert.equal(regAck.ok, true);
 
     // 3. Peek pair info over HTTP
     const peekRes = await fetch(`${baseUrl}/api/pair/998877`);
     assert.equal(peekRes.status, 200);
-    const peekJson = (await peekRes.json()) as { deviceId: string };
-    assert.equal(peekJson.deviceId, "dev-mac");
+    const peekJson = (await peekRes.json()) as { ok: boolean; deviceId?: string; deviceName: string };
+    assert.equal(peekJson.ok, true);
+    assert.equal(peekJson.deviceName, "Mac mini");
+    // the lookup no longer hands out the device id or key to whoever guesses a code
+    assert.equal(peekJson.deviceId, undefined);
 
     // 4. Connect phone client & claim pairing
-    const phoneWs = new WebSocket(wsUrl);
-    await new Promise<void>((resolve) => phoneWs.once("open", resolve));
+    const { ws: phoneWs, next: phoneNext } = await openWs(wsUrl);
     phoneWs.send(
       JSON.stringify({
         kind: "control",
@@ -147,10 +191,10 @@ test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", a
         subscribedDeviceIds: []
       })
     );
-    await onceMessage(phoneWs);
+    await phoneNext(isType("ack", "client.hello"));
 
-    const daemonPairPromise = onceMessage(daemonWs);
-    const phoneClaimPromise = onceMessage(phoneWs);
+    const daemonPairPromise = daemonNext(isType("pair.accepted"));
+    const phoneClaimPromise = phoneNext(isType("ack", "pair.claim"));
     phoneWs.send(
       JSON.stringify({
         kind: "control",
@@ -158,11 +202,16 @@ test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", a
         code: "998877",
         clientId: "phone-1",
         clientName: "iPhone",
-        publicJwk: phoneKeys.publicJwk
+        publicJwk: phoneKeys.publicJwk,
+        proof: "opaque-proof",
+        mode: "qr"
       })
     );
 
     const daemonPairEvent = await daemonPairPromise;
+    // the relay forwards the phone's proof untouched for the daemon to verify
+    assert.equal(daemonPairEvent.proof, "opaque-proof");
+    assert.equal(daemonPairEvent.mode, "qr");
     const phoneClaimAck = await phoneClaimPromise;
     assert.equal(daemonPairEvent.type, "pair.accepted");
     assert.equal(phoneClaimAck.ok, true);
@@ -173,7 +222,7 @@ test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", a
     const aad = buildRoutedAad("dev-mac", "phone-1");
 
     const env = await encryptEnvelope(pAes, { kind: "rpc.req", reqId: "r1", method: "device.ping" }, aad);
-    const daemonRx = onceMessage(daemonWs);
+    const daemonRx = daemonNext((m) => m.kind === "routed");
     phoneWs.send(
       JSON.stringify({
         kind: "routed",
@@ -194,10 +243,181 @@ test("relay supports BASE_PATH=/agy, pairing lookup, and opaque E2EE routing", a
     );
     assert.equal(decoded.method, "device.ping");
 
+    // 6. A frame for a phone that is not connected tells the daemon so
+    daemonWs.send(
+      JSON.stringify({
+        kind: "routed",
+        fromRole: "daemon",
+        fromId: "dev-mac",
+        toRole: "client",
+        toId: "phone-gone",
+        envelope: env
+      })
+    );
+    const offline = await daemonNext(isType("peer.offline"));
+    assert.equal(offline.clientId, "phone-gone");
+
     daemonWs.close();
     phoneWs.close();
   } finally {
     await handle.close();
     fs.rmSync(tmpDist, { recursive: true, force: true });
+  }
+});
+
+test("malformed URLs and percent-encoding do not crash the relay", async () => {
+  const { handle, port } = await startRelay();
+  try {
+    const bad = await fetch(`http://127.0.0.1:${port}/api/pair/%`);
+    assert.equal(bad.status, 400);
+    const odd = await fetch(`http://127.0.0.1:${port}/api/pair/%E0%A4%A`);
+    assert.equal(odd.status, 400);
+    // raw request line that the URL parser rejects
+    const net = await import("node:net");
+    const raw = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(port, "127.0.0.1", () => {
+        sock.write("GET // HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      });
+      let out = "";
+      sock.on("data", (d) => (out += d.toString("utf8")));
+      sock.on("end", () => resolve(out));
+      sock.on("error", reject);
+    });
+    assert.match(raw, /^HTTP\/1\.1 400/);
+    const post = await fetch(`http://127.0.0.1:${port}/api/health`, { method: "POST" });
+    assert.equal(post.status, 405);
+    // still alive
+    const health = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(health.status, 200);
+  } finally {
+    await handle.close();
+  }
+});
+
+test("pairing lookups are rate limited per IP", async () => {
+  const { handle, port } = await startRelay({ pairLookupsPerMinute: 3 });
+  try {
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`http://127.0.0.1:${port}/api/pair/00000${i}`);
+      statuses.push(r.status);
+    }
+    assert.deepEqual(statuses, [404, 404, 404, 429, 429]);
+  } finally {
+    await handle.close();
+  }
+});
+
+test("cross-origin browsers are refused, same-origin and allow-listed ones accepted", async () => {
+  const { handle, port } = await startRelay({ allowedOrigins: ["https://ok.example"] });
+  const url = `ws://127.0.0.1:${port}/ws`;
+  try {
+    await assert.rejects(() => openWs(url, { Origin: "https://evil.example" }), /403/);
+    const same = await openWs(url, { Origin: `http://127.0.0.1:${port}` });
+    same.ws.close();
+    const listed = await openWs(url, { Origin: "https://ok.example" });
+    listed.ws.close();
+  } finally {
+    await handle.close();
+  }
+});
+
+test("an id is bound to the first key that proves it; routed frames need hello; claims need hello", async () => {
+  const { handle, port } = await startRelay();
+  const url = `ws://127.0.0.1:${port}/ws`;
+  try {
+    const owner = await generateIdentityKeyPair();
+    const thief = await generateIdentityKeyPair();
+
+    const a = await openWs(url);
+    const chA = await a.next(isType("hello.challenge"));
+    const proofA = await computeHelloProof(
+      owner.privateJwk,
+      chA.publicJwk as JsonWebKey,
+      String(chA.nonce),
+      "daemon",
+      "dev-1"
+    );
+    const hello = (publicJwk: JsonWebKey, proof?: string) =>
+      JSON.stringify({
+        kind: "control",
+        type: "daemon.hello",
+        deviceId: "dev-1",
+        deviceName: "PC",
+        platform: "win32",
+        publicJwk,
+        proof
+      });
+    a.ws.send(hello(owner.publicJwk, proofA));
+    assert.equal((await a.next(isType("ack", "daemon.hello"))).ok, true);
+
+    // without proof: refused once the id is bound
+    const b = await openWs(url);
+    b.ws.send(hello(thief.publicJwk));
+    assert.equal((await b.next(isType("error"))).code, "IDENTITY_MISMATCH");
+
+    // with a valid proof for a different key: still refused
+    const c = await openWs(url);
+    const chC = await c.next(isType("hello.challenge"));
+    const proofC = await computeHelloProof(
+      thief.privateJwk,
+      chC.publicJwk as JsonWebKey,
+      String(chC.nonce),
+      "daemon",
+      "dev-1"
+    );
+    c.ws.send(hello(thief.publicJwk, proofC));
+    assert.equal((await c.next(isType("error"))).code, "IDENTITY_MISMATCH");
+
+    // a proof captured from another socket does not verify (per-socket nonce)
+    const d = await openWs(url);
+    d.ws.send(hello(owner.publicJwk, proofA));
+    assert.equal((await d.next(isType("error"))).code, "IDENTITY_MISMATCH");
+
+    // the rightful owner was not disturbed
+    a.ws.send(JSON.stringify({ kind: "control", type: "ping", ts: 1 }));
+    await a.next(isType("pong"));
+
+    // unauthenticated sockets can neither route nor claim
+    const e = await openWs(url);
+    e.ws.send(
+      JSON.stringify({
+        kind: "routed",
+        fromRole: "client",
+        fromId: "x",
+        toRole: "daemon",
+        toId: "dev-1",
+        envelope: { v: 2, iv: "AA", ct: "AA" }
+      })
+    );
+    assert.equal((await e.next(isType("error"))).code, "UNAUTHENTICATED");
+    e.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.claim",
+        code: "123456",
+        clientId: "x",
+        clientName: "x",
+        publicJwk: thief.publicJwk
+      })
+    );
+    assert.equal((await e.next(isType("ack", "pair.claim"))).ok, false);
+
+    for (const s of [a, b, c, d, e]) s.ws.close();
+  } finally {
+    await handle.close();
+  }
+});
+
+test("sockets that never say hello are closed", async () => {
+  const { handle, port } = await startRelay();
+  try {
+    // shorten the deadline for the test through the hub's limits
+    (handle.hub as unknown as { limits: { helloTimeoutMs: number } }).limits.helloTimeoutMs = 150;
+    const { ws } = await openWs(`ws://127.0.0.1:${port}/ws`);
+    const code = await new Promise<number>((resolve) => ws.once("close", (c) => resolve(c)));
+    assert.equal(code, 4001);
+  } finally {
+    await handle.close();
   }
 });

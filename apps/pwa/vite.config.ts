@@ -71,7 +71,21 @@ export default defineConfig(({ command }) => {
     },
     build: {
       outDir: "dist",
-      sourcemap: false
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          // Libraries change far less often than the app: in their own files they stay
+          // cached across app updates instead of being downloaded again with every release.
+          manualChunks(id: string) {
+            if (!id.includes("node_modules")) return undefined;
+            if (/[\\/]node_modules[\\/](\.pnpm[\\/])?(react|react-dom|scheduler)[@\\/]/.test(id)) {
+              return "react";
+            }
+            if (/highlight\.js|[\\/]marked[@\\/]|dompurify/.test(id)) return "markdown";
+            return undefined;
+          }
+        }
+      }
     }
   };
 });

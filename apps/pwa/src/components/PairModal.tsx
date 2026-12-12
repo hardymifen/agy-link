@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import { rememberPairLink, type PairProgress } from "../store/link-client";
 import { Camera, Loader2 } from "lucide-react";
 import { IOSButton, IOSSheet, SheetTextButton, cx } from "./ios";
 
@@ -6,7 +7,7 @@ interface PairModalProps {
   open: boolean;
   initialCode?: string;
   onClose: () => void;
-  onSubmitCode: (code: string) => Promise<void>;
+  onSubmitCode: (code: string, onProgress?: (p: PairProgress) => void) => Promise<void>;
 }
 
 const CODE_LEN = 6;
@@ -32,6 +33,9 @@ export function PairModal({
   const [slots, setSlots] = useState<string[]>(() => toSlots(initialCode));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmInfo, setConfirmInfo] = useState<{ safetyCode: string; deviceName: string } | null>(
+    null
+  );
   const [shaking, setShaking] = useState(false);
   const [scanning, setScanning] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -131,13 +135,8 @@ export function PairModal({
           const results = await detector.detect(videoRef.current);
           if (results.length > 0) {
             const raw = results[0].rawValue;
-            let extracted = raw;
-            try {
-              const u = new URL(raw);
-              extracted = u.searchParams.get("pair") || raw;
-            } catch {
-              // raw code
-            }
+            // Keeps the one-time secret from the QR so pairing needs no manual check.
+            const extracted = rememberPairLink(raw) ?? raw;
             stopScanner();
             const cleanCode = extractPairCode(extracted);
             setCode(cleanCode);
@@ -166,14 +165,20 @@ export function PairModal({
     }
     setBusy(true);
     setError(null);
+    setConfirmInfo(null);
     try {
-      await onSubmitCode(val);
+      await onSubmitCode(val, (p) => {
+        if (p.stage === "await-confirm") {
+          setConfirmInfo({ safetyCode: p.safetyCode, deviceName: p.deviceName });
+        }
+      });
       setCode("");
       onClose();
     } catch (err) {
       showError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setConfirmInfo(null);
     }
   }
 
@@ -283,11 +288,28 @@ export function PairModal({
           onClick={() => void handleSubmit()}
         >
           {busy && <Loader2 className="w-[18px] h-[18px] animate-spin" />}
-          {busy ? "正在建立加密连接…" : "绑定"}
+          {busy ? (confirmInfo ? "等待电脑端确认…" : "正在建立加密连接…") : "绑定"}
         </IOSButton>
       }
     >
       <div className="px-5 pt-3 pb-4">
+        {confirmInfo && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-4 rounded-[14px] bg-[var(--fill-3)] px-4 py-3 text-center"
+          >
+            <p className="ios-subhead text-[var(--label-2)] leading-relaxed">
+              请在电脑「{confirmInfo.deviceName}」的终端核对安全码，一致后输入 y 确认
+            </p>
+            <p className="mt-2 font-[family-name:var(--font-mono)] text-[20px] font-semibold tracking-[0.08em] text-[var(--label)]">
+              {confirmInfo.safetyCode}
+            </p>
+            <p className="mt-1 ios-caption text-[var(--label-3)]">
+              扫描二维码配对可跳过这一步
+            </p>
+          </div>
+        )}
         <p className="ios-subhead text-[var(--label-2)] text-center leading-relaxed">
           在电脑终端运行{" "}
           <code className="px-1.5 py-0.5 rounded-[6px] bg-[var(--fill-3)] text-[var(--label)] font-[family-name:var(--font-mono)] text-[13px]">

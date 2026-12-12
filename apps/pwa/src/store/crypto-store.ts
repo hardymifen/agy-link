@@ -2,9 +2,9 @@ import {
   computeSafetyCode,
   deriveSessionKey,
   generateIdentityKeyPair,
+  importPrivateKey,
   type ExecPolicy,
   type PlatformKind,
-  type SerializedKeyPair,
   type ThoughtLevel
 } from "@agy-link/protocol";
 
@@ -22,7 +22,12 @@ export type ThemeMode = "system" | "light" | "dark";
 export interface ClientProfile {
   clientId: string;
   clientName: string;
-  identityKeyPair: SerializedKeyPair;
+  identityKeyPair: { publicJwk: JsonWebKey };
+  /**
+   * The identity private key. Normally a non-extractable CryptoKey kept in IndexedDB, so page
+   * scripts (and anything injected into the page) can use it but never read it out.
+   */
+  privateKey: CryptoKey;
 }
 
 export interface DefaultModelPrefs {
@@ -42,29 +47,190 @@ function randomUuid(): string {
   if (globalThis.crypto?.randomUUID) {
     return globalThis.crypto.randomUUID();
   }
-  return "cli-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const buf = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(buf);
+  return "cli-" + Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export async function loadOrCreateClientProfile(): Promise<ClientProfile> {
-  const raw = localStorage.getItem(PROFILE_KEY);
-  if (raw) {
-    try {
-      return JSON.parse(raw) as ClientProfile;
-    } catch {
-      // regenerate
+const KEY_DB = "agy-link-keys";
+const KEY_STORE = "kv";
+const IDENTITY_RECORD = "identity-v1";
+
+interface StoredIdentity {
+  clientId: string;
+  clientName: string;
+  publicJwk: JsonWebKey;
+  privateKey: CryptoKey;
+}
+
+function openKeyDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("IndexedDB unavailable"));
+      return;
     }
+    const req = indexedDB.open(KEY_DB, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(KEY_STORE)) {
+        req.result.createObjectStore(KEY_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("IndexedDB open failed"));
+    req.onblocked = () => reject(new Error("IndexedDB blocked"));
+  });
+}
+
+async function idbGetIdentity(): Promise<StoredIdentity | null> {
+  const db = await openKeyDb();
+  try {
+    return await new Promise<StoredIdentity | null>((resolve, reject) => {
+      const req = db.transaction(KEY_STORE, "readonly").objectStore(KEY_STORE).get(IDENTITY_RECORD);
+      req.onsuccess = () => resolve((req.result as StoredIdentity | undefined) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
   }
-  const identityKeyPair = await generateIdentityKeyPair();
+}
+
+async function idbPutIdentity(rec: StoredIdentity): Promise<void> {
+  const db = await openKeyDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(KEY_STORE, "readwrite");
+      tx.objectStore(KEY_STORE).put(rec, IDENTITY_RECORD);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB write aborted"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function defaultClientName(): string {
   const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
   const isAndroid = /Android/i.test(navigator.userAgent);
-  const clientName = isIOS ? "iPhone / iPad" : isAndroid ? "Android Phone" : "Mobile Browser";
-  const profile: ClientProfile = {
-    clientId: randomUuid(),
-    clientName,
-    identityKeyPair
+  return isIOS ? "iPhone / iPad" : isAndroid ? "Android Phone" : "Mobile Browser";
+}
+
+interface LegacyProfile {
+  clientId?: string;
+  clientName?: string;
+  identityKeyPair?: { publicJwk?: JsonWebKey; privateJwk?: JsonWebKey };
+}
+
+function readLegacyProfile(): LegacyProfile | null {
+  const raw = localStorage.getItem(PROFILE_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as LegacyProfile;
+  } catch {
+    return null;
+  }
+}
+
+/** localStorage keeps only the public half, for code that needs the id before IndexedDB opens. */
+function writePublicMarker(rec: { clientId: string; clientName: string; publicJwk: JsonWebKey }): void {
+  localStorage.setItem(
+    PROFILE_KEY,
+    JSON.stringify({
+      clientId: rec.clientId,
+      clientName: rec.clientName,
+      identityKeyPair: { publicJwk: rec.publicJwk }
+    })
+  );
+}
+
+function toProfile(rec: StoredIdentity): ClientProfile {
+  return {
+    clientId: rec.clientId,
+    clientName: rec.clientName,
+    identityKeyPair: { publicJwk: rec.publicJwk },
+    privateKey: rec.privateKey
   };
-  localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
-  return profile;
+}
+
+/**
+ * Loads this browser's identity, creating it on first run.
+ *
+ * Earlier builds kept the private key as an exportable JWK in localStorage, readable by any
+ * script on the page. It is now imported once as a non-extractable CryptoKey, stored in
+ * IndexedDB, and the JWK is erased. Pairings survive the migration because the key itself
+ * does not change.
+ */
+export async function loadOrCreateClientProfile(): Promise<ClientProfile> {
+  let stored: StoredIdentity | null = null;
+  let idbUsable = true;
+  try {
+    stored = await idbGetIdentity();
+  } catch {
+    idbUsable = false;
+  }
+  if (stored?.privateKey && stored.clientId) {
+    return toProfile(stored);
+  }
+
+  const legacy = readLegacyProfile();
+  const legacyJwk = legacy?.identityKeyPair?.privateJwk;
+  const legacyPub = legacy?.identityKeyPair?.publicJwk;
+  if (legacy?.clientId && legacyJwk && legacyPub) {
+    const rec: StoredIdentity = {
+      clientId: legacy.clientId,
+      clientName: legacy.clientName || defaultClientName(),
+      publicJwk: legacyPub,
+      privateKey: await importPrivateKey(legacyJwk, false)
+    };
+    if (idbUsable) {
+      try {
+        await idbPutIdentity(rec);
+        writePublicMarker(rec);
+      } catch {
+        // Could not persist the CryptoKey (e.g. storage disabled): keep the legacy record so
+        // the identity is not lost; the key is still used through the non-extractable handle.
+      }
+    }
+    return toProfile(rec);
+  }
+
+  if (legacy?.clientId && !legacyJwk) {
+    // The marker survived but the key store did not: the old identity cannot be recovered,
+    // so existing pairings are unusable and the user has to pair again.
+    console.warn("[agy-link] identity key store was cleared; devices must be paired again");
+    localStorage.removeItem(DEVICES_KEY);
+    localStorage.removeItem(ACTIVE_DEVICE_KEY);
+  }
+
+  const fresh = await generateIdentityKeyPair();
+  const rec: StoredIdentity = {
+    clientId: randomUuid(),
+    clientName: defaultClientName(),
+    publicJwk: fresh.publicJwk,
+    privateKey: await importPrivateKey(fresh.privateJwk, false)
+  };
+  let persisted = false;
+  if (idbUsable) {
+    try {
+      await idbPutIdentity(rec);
+      writePublicMarker(rec);
+      persisted = true;
+    } catch {
+      persisted = false;
+    }
+  }
+  if (!persisted) {
+    // Last resort for browsers without usable IndexedDB: the legacy layout.
+    localStorage.setItem(
+      PROFILE_KEY,
+      JSON.stringify({
+        clientId: rec.clientId,
+        clientName: rec.clientName,
+        identityKeyPair: fresh
+      })
+    );
+  }
+  return toProfile(rec);
 }
 
 export function loadPairedDevices(): PairedDevice[] {
@@ -134,10 +300,7 @@ export async function getDeviceAesKey(
 ): Promise<CryptoKey> {
   const cached = keyCache.get(device.deviceId);
   if (cached) return cached;
-  const key = await deriveSessionKey(
-    profile.identityKeyPair.privateJwk,
-    device.publicJwk
-  );
+  const key = await deriveSessionKey(profile.privateKey, device.publicJwk);
   keyCache.set(device.deviceId, key);
   return key;
 }
@@ -147,12 +310,64 @@ export function clearDeviceKeyCache(deviceId?: string): void {
   else keyCache.clear();
 }
 
-export async function hashPin(pin: string): Promise<string> {
-  const data = new TextEncoder().encode("agy-pin:" + pin);
-  const buf = await crypto.subtle.digest("SHA-256", data);
+const PIN_ITERATIONS = 200_000;
+
+function toHex(buf: ArrayBuffer): string {
   return Array.from(new Uint8Array(buf))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+async function pbkdf2Pin(pin: string, saltHex: string, iterations: number): Promise<string> {
+  const salt = new Uint8Array(saltHex.match(/.{2}/g)?.map((h) => parseInt(h, 16)) ?? []);
+  const base = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode("agy-pin:" + pin),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+    base,
+    256
+  );
+  return toHex(bits);
+}
+
+/**
+ * Salted, slow hash of the local PIN: `pbkdf2$<iterations>$<salt>$<hash>`.
+ * The PIN is a screen lock for a lent phone, not encryption, but a stored hash should still
+ * not be reversible by trying one million candidates in a few milliseconds.
+ */
+export async function hashPin(pin: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const saltHex = toHex(salt.buffer);
+  return `pbkdf2$${PIN_ITERATIONS}$${saltHex}$${await pbkdf2Pin(pin, saltHex, PIN_ITERATIONS)}`;
+}
+
+/** Checks a PIN against the saved hash, upgrading hashes written by older builds. */
+export async function verifyPin(pin: string): Promise<boolean> {
+  const saved = getSavedPinHash();
+  if (!saved) return false;
+  if (saved.startsWith("pbkdf2$")) {
+    const [, iterRaw, saltHex, expected] = saved.split("$");
+    const iterations = Number(iterRaw);
+    if (!Number.isFinite(iterations) || iterations < 1 || !saltHex || !expected) return false;
+    const actual = await pbkdf2Pin(pin, saltHex, iterations);
+    if (actual.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < actual.length; i++) diff |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
+    return diff === 0;
+  }
+  // Legacy: unsalted SHA-256.
+  const legacy = toHex(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode("agy-pin:" + pin))
+  );
+  if (legacy !== saved) return false;
+  savePinHash(await hashPin(pin));
+  return true;
 }
 
 export function getSavedPinHash(): string | null {

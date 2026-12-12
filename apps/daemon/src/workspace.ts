@@ -26,7 +26,22 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   ".agy-link",
   "keychains",
   ".kube",
-  ".docker"
+  ".docker",
+  ".azure",
+  ".gcloud",
+  "gcloud",
+  ".password-store",
+  ".1password",
+  ".config/gh",
+  ".terraform.d",
+  // browser profiles: cookies, saved logins, session tokens
+  "user data",
+  "google/chrome",
+  "microsoft/edge",
+  "bravesoftware",
+  ".mozilla",
+  "firefox/profiles",
+  "login data"
 ]);
 
 const SENSITIVE_BASENAMES = new Set([
@@ -37,6 +52,23 @@ const SENSITIVE_BASENAMES = new Set([
   ".git-credentials",
   ".npmrc",
   ".netrc",
+  "_netrc",
+  ".envrc",
+  ".pgpass",
+  ".my.cnf",
+  ".htpasswd",
+  ".pypirc",
+  ".yarnrc.yml",
+  "hosts.yml",
+  "kubeconfig",
+  "terraform.tfstate",
+  "terraform.tfvars",
+  "secrets.json",
+  "secrets.yaml",
+  "secrets.yml",
+  "cookies",
+  "cookies.sqlite",
+  "login data",
   "daemon.lock.json",
   "id_rsa",
   "id_ed25519",
@@ -51,6 +83,12 @@ const SENSITIVE_EXTENSIONS = new Set([
   ".p12",
   ".pfx",
   ".keystore",
+  ".jks",
+  ".ppk",
+  ".asc",
+  ".gpg",
+  ".ovpn",
+  ".tfstate",
   ".kdbx"
 ]);
 
@@ -98,13 +136,19 @@ const CODE_LANGUAGE_MAP: Record<string, string> = {
 };
 
 export function isSensitivePath(targetPath: string): boolean {
-  const parts = targetPath.split(/[\\/]+/);
-  for (const part of parts) {
-    if (SENSITIVE_DIR_SEGMENTS.has(part.toLowerCase())) return true;
+  const parts = targetPath
+    .split(/[\\/]+/)
+    .map((p) => p.toLowerCase())
+    .filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    if (SENSITIVE_DIR_SEGMENTS.has(parts[i])) return true;
+    if (i > 0 && SENSITIVE_DIR_SEGMENTS.has(`${parts[i - 1]}/${parts[i]}`)) return true;
   }
   const base = path.basename(targetPath).toLowerCase();
   if (SENSITIVE_BASENAMES.has(base)) return true;
-  if (base.startsWith(".env.")) return true;
+  // .env, .env.local, .env-prod, .env_backup ... but not .envoy or .environment.ts
+  if (/^\.env([._-].*)?$/.test(base)) return true;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)(\..*)?$/.test(base) && !base.endsWith(".pub")) return true;
   const ext = path.extname(base);
   if (SENSITIVE_EXTENSIONS.has(ext)) return true;
   return false;

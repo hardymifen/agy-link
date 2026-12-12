@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, type MouseEvent } from "react";
+import { memo, useEffect, useMemo, useRef, type MouseEvent } from "react";
 import { Marked, Renderer, type Tokens } from "marked";
 import DOMPurify from "dompurify";
 import { hljs } from "../utils/highlight";
@@ -156,15 +156,20 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
   });
 }
 
-export function MarkdownView({
-  content,
-  baseFilePath,
-  onOpenFile
-}: {
+interface MarkdownViewProps {
   content: string;
   baseFilePath?: string;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
-}) {
+}
+
+/**
+ * Memoised: the parent re-renders on every keystroke and every streamed chunk, and without
+ * this every message of a long conversation was rendered again each time. It relies on the
+ * app passing a stable `onOpenFile`.
+ */
+export const MarkdownView = memo(MarkdownViewImpl);
+
+function MarkdownViewImpl({ content, baseFilePath, onOpenFile }: MarkdownViewProps) {
   const ref = useRef<HTMLDivElement>(null);
 
   const html = useMemo(

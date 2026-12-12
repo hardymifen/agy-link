@@ -18,7 +18,7 @@ test("ECDH + HKDF + AES-GCM roundtrip across two peers", async () => {
   const safetyA = await computeSafetyCode(desktop.publicJwk, phone.publicJwk);
   const safetyB = await computeSafetyCode(phone.publicJwk, desktop.publicJwk);
   assert.equal(safetyA, safetyB);
-  assert.match(safetyA, /^[0-9A-F]{4}-[0-9A-F]{4}$/);
+  assert.match(safetyA, /^[0-9A-F]{5}-[0-9A-F]{5}-[0-9A-F]{5}$/);
 
   const aad = "agy-link:dev1:cli1";
   const secretMsg = { kind: "rpc.req", reqId: "1", method: "session.prompt", params: { text: "你好 Antigravity" } };

@@ -20,23 +20,87 @@ function readLock(): DaemonLockInfo | null {
   }
 }
 
-function relayWsToHttpPairUrl(relayUrl: string, code: string): string {
+import readline from "node:readline";
+import type { PairStatus } from "./daemon-runtime.js";
+
+interface PairTicket {
+  code: string;
+  secret?: string;
+  keyFingerprint?: string;
+}
+
+function relayWsToHttpPairUrl(relayUrl: string, ticket: PairTicket): string {
   const u = new URL(relayUrl);
   u.protocol = u.protocol === "wss:" ? "https:" : "http:";
   u.pathname = u.pathname.replace(/\/ws$/, "/");
-  u.searchParams.set("pair", code);
+  u.searchParams.set("pair", ticket.code);
+  // The fragment never reaches the relay. It carries a one-time secret and this computer's
+  // key fingerprint, which is what lets a scanned QR code pair without a manual check.
+  if (ticket.secret && ticket.keyFingerprint) {
+    u.hash = `ps=${ticket.secret}&fp=${ticket.keyFingerprint}`;
+  }
   return u.toString();
 }
 
-function printPairQr(code: string, relayUrl: string, deviceName: string): void {
-  const pairUrl = relayWsToHttpPairUrl(relayUrl, code);
+function printPairQr(ticket: PairTicket, relayUrl: string, deviceName: string): void {
+  const pairUrl = relayWsToHttpPairUrl(relayUrl, ticket);
   console.log("\n==========================================");
   console.log(`设备名称 : ${deviceName}`);
-  console.log(`6 位配对码: ${code} (5 分钟内有效)`);
-  console.log(`配对链接 : ${pairUrl}`);
+  console.log(`6 位配对码: ${ticket.code} (5 分钟内有效)`);
   console.log("==========================================\n");
   qrcode.generate(pairUrl, { small: true });
-  console.log("\n用手机浏览器或 AgyLink PWA 扫码 / 输入配对码即可建立端到端加密连接。\n");
+  console.log("\n推荐：用手机扫描上方二维码，扫码后直接完成端到端加密配对。");
+  console.log("也可在 PWA 中手动输入 6 位配对码，此时需要在本终端核对安全码并确认。");
+  console.log("（二维码含一次性密钥，请勿截图外传。）\n");
+}
+
+function askYesNo(question: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(question, (answer) => {
+      rl.close();
+      resolve(/^\s*(y|yes|是)\s*$/i.test(answer));
+    });
+  });
+}
+
+/** Follows one pairing attempt until it is finished, asking for confirmation when needed. */
+async function watchPairing(
+  getStatus: () => Promise<PairStatus>,
+  confirm: (accept: boolean) => Promise<void>
+): Promise<void> {
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 800));
+    let st: PairStatus;
+    try {
+      st = await getStatus();
+    } catch {
+      console.log("守护进程已停止，配对结束。");
+      return;
+    }
+    if (st.state === "waiting") continue;
+    if (st.state === "confirm") {
+      console.log(`\n手机「${st.clientName}」请求配对（手动输入配对码）。`);
+      console.log(`安全码: ${st.safetyCode}`);
+      if (!process.stdin.isTTY) {
+        console.log("当前终端不可交互，无法确认。请改用扫码配对，或在可交互终端运行 `agy-link pair`。");
+        await confirm(false);
+        return;
+      }
+      const ok = await askYesNo("手机上显示的安全码与上面完全一致吗？[y/N] ");
+      await confirm(ok);
+      console.log(ok ? "已确认，配对完成。" : "已拒绝该配对请求。");
+      return;
+    }
+    if (st.state === "paired") {
+      console.log(`已与「${st.clientName ?? "手机"}」完成配对。`);
+    } else if (st.state === "rejected") {
+      console.log("配对请求未通过校验，已拒绝。请重新生成配对码。");
+    } else if (st.state === "expired") {
+      console.log("配对码已过期。");
+    }
+    return;
+  }
 }
 
 async function cmdStart(args: string[]): Promise<void> {
@@ -52,7 +116,13 @@ async function cmdStart(args: string[]): Promise<void> {
     setTimeout(async () => {
       try {
         const pair = await runtime.requestPairingCode();
-        printPairQr(pair.code, info.relayUrl, info.deviceName);
+        printPairQr(pair, info.relayUrl, info.deviceName);
+        await watchPairing(
+          async () => runtime.getPairStatus(),
+          async (accept) => {
+            runtime.confirmPendingPair(accept);
+          }
+        );
       } catch (err) {
         console.warn(
           "[agy-link] auto-pair failed:",
@@ -86,6 +156,8 @@ async function cmdPair(): Promise<void> {
   const data = (await res.json()) as {
     ok: boolean;
     code?: string;
+    secret?: string;
+    keyFingerprint?: string;
     relayUrl?: string;
     deviceName?: string;
     error?: string;
@@ -95,9 +167,22 @@ async function cmdPair(): Promise<void> {
     process.exit(1);
   }
   printPairQr(
-    data.code,
+    { code: data.code, secret: data.secret, keyFingerprint: data.keyFingerprint },
     data.relayUrl ?? lock.relayUrl,
     data.deviceName ?? "Desktop"
+  );
+  const headers = { Authorization: `Bearer ${lock.token}` };
+  await watchPairing(
+    async () => {
+      const r = await fetch(`http://127.0.0.1:${lock.port}/pair/status`, { headers });
+      return ((await r.json()) as { status: PairStatus }).status;
+    },
+    async (accept) => {
+      await fetch(`http://127.0.0.1:${lock.port}/pair/confirm?accept=${accept ? "1" : "0"}`, {
+        method: "POST",
+        headers
+      });
+    }
   );
 }
 

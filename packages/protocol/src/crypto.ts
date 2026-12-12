@@ -9,10 +9,20 @@ export interface SerializedKeyPair {
 }
 
 export interface EncryptedEnvelope {
-  v: 1;
+  /** 1 = legacy static-key frame (no longer accepted), 2 = session/handshake frame. */
+  v: 1 | 2;
   iv: string; // base64 (12 bytes)
   ct: string; // base64 (ciphertext + 16-byte GCM tag)
+  /** v2 only: "hs" handshake frame (static key) or "d" data frame (session key). */
+  k?: "hs" | "d";
+  /** v2 data frames: session id chosen by the phone. */
+  s?: string;
+  /** v2 data frames: per-direction message counter, bound into the AAD. */
+  n?: number;
 }
+
+/** A private identity key: a (non-extractable) CryptoKey, or the legacy exported JWK. */
+export type PrivateKeyLike = CryptoKey | JsonWebKey;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -79,19 +89,46 @@ export async function generateIdentityKeyPair(): Promise<SerializedKeyPair> {
   return { publicJwk: cleanPub, privateJwk };
 }
 
-export async function deriveSessionKey(
-  myPrivateJwk: JsonWebKey,
-  peerPublicJwk: JsonWebKey,
-  contextInfo = "agy-link-e2ee-v1"
+function isCryptoKey(v: PrivateKeyLike): v is CryptoKey {
+  return typeof (v as CryptoKey).type === "string" && "algorithm" in (v as object);
+}
+
+/** Import an ECDH P-256 private JWK. Non-extractable unless asked otherwise. */
+export async function importPrivateKey(
+  privateJwk: JsonWebKey,
+  extractable = false
 ): Promise<CryptoKey> {
-  const subtle = getSubtle();
-  const privateKey = await subtle.importKey(
+  return getSubtle().importKey(
     "jwk",
-    myPrivateJwk,
+    privateJwk,
     { name: "ECDH", namedCurve: "P-256" },
-    false,
+    extractable,
     ["deriveBits"]
   );
+}
+
+function assertP256Public(jwk: JsonWebKey): void {
+  if (
+    !jwk ||
+    jwk.kty !== "EC" ||
+    jwk.crv !== "P-256" ||
+    typeof jwk.x !== "string" ||
+    typeof jwk.y !== "string" ||
+    jwk.x.length > 64 ||
+    jwk.y.length > 64
+  ) {
+    throw new Error("Invalid P-256 public key");
+  }
+}
+
+/** Raw ECDH shared secret (256 bits). WebCrypto validates that the peer point is on the curve. */
+export async function ecdhSharedBits(
+  myPrivate: PrivateKeyLike,
+  peerPublicJwk: JsonWebKey
+): Promise<ArrayBuffer> {
+  const subtle = getSubtle();
+  assertP256Public(peerPublicJwk);
+  const privateKey = isCryptoKey(myPrivate) ? myPrivate : await importPrivateKey(myPrivate);
   const peerPublicKey = await subtle.importKey(
     "jwk",
     {
@@ -105,12 +142,122 @@ export async function deriveSessionKey(
     false,
     []
   );
+  return subtle.deriveBits({ name: "ECDH", public: peerPublicKey }, privateKey, 256);
+}
 
-  const sharedBits = await subtle.deriveBits(
-    { name: "ECDH", public: peerPublicKey },
-    privateKey,
-    256
+/** Fresh ECDH key pair for one session; the private half never leaves WebCrypto. */
+export async function generateEphemeralKeyPair(): Promise<{
+  publicJwk: JsonWebKey;
+  privateKey: CryptoKey;
+}> {
+  const subtle = getSubtle();
+  const kp = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, [
+    "deriveBits"
+  ]);
+  const pub = await subtle.exportKey("jwk", kp.publicKey);
+  return {
+    publicJwk: { kty: pub.kty, crv: pub.crv, x: pub.x, y: pub.y, ext: true },
+    privateKey: kp.privateKey
+  };
+}
+
+export function randomToken(bytes = 16): string {
+  const buf = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(buf);
+  return bytesToBase64(buf).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Stable short identifier of a public key (first 16 bytes of SHA-256, base64url). */
+export async function publicKeyThumbprint(jwk: JsonWebKey): Promise<string> {
+  const digest = new Uint8Array(
+    await getSubtle().digest("SHA-256", textEncoder.encode(canonicalJwkString(jwk)))
   );
+  return bytesToBase64(digest.slice(0, 16))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+async function hmacFromSecret(
+  secret: ArrayBuffer,
+  salt: string,
+  info: string,
+  message: string
+): Promise<string> {
+  const subtle = getSubtle();
+  const hkdfKey = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+  const macKey = await subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: toArrayBuffer(textEncoder.encode(salt)),
+      info: toArrayBuffer(textEncoder.encode(info))
+    },
+    hkdfKey,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign"]
+  );
+  const sig = await subtle.sign("HMAC", macKey, toArrayBuffer(textEncoder.encode(message)));
+  return bytesToBase64(new Uint8Array(sig));
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Proof sent by the phone with `pair.claim`. It can only be computed by somebody who holds
+ * the phone's private key AND knows the pairing code (plus the QR secret when the QR was
+ * scanned). The relay never sees the QR secret, so it cannot mint a proof for its own key.
+ */
+export async function computePairProof(
+  myPrivate: PrivateKeyLike,
+  peerPublicJwk: JsonWebKey,
+  input: {
+    code: string;
+    secret: string;
+    clientId: string;
+    clientPublicJwk: JsonWebKey;
+    devicePublicJwk: JsonWebKey;
+  }
+): Promise<string> {
+  const shared = await ecdhSharedBits(myPrivate, peerPublicJwk);
+  return hmacFromSecret(
+    shared,
+    "agy-link-pair-v2",
+    `${input.code}|${input.secret}`,
+    `${input.clientId}|${canonicalJwkString(input.clientPublicJwk)}|${canonicalJwkString(
+      input.devicePublicJwk
+    )}`
+  );
+}
+
+/**
+ * Proof of possession of an identity key towards the relay: the relay sends a one-off ECDH
+ * public key and nonce, the peer answers with an HMAC keyed by the shared secret.
+ */
+export async function computeHelloProof(
+  myPrivate: PrivateKeyLike,
+  challengePublicJwk: JsonWebKey,
+  nonce: string,
+  role: "daemon" | "client",
+  id: string
+): Promise<string> {
+  const shared = await ecdhSharedBits(myPrivate, challengePublicJwk);
+  return hmacFromSecret(shared, "agy-link-hello-v1", nonce, `${role}|${id}`);
+}
+
+export async function deriveSessionKey(
+  myPrivate: PrivateKeyLike,
+  peerPublicJwk: JsonWebKey,
+  contextInfo = "agy-link-e2ee-v1"
+): Promise<CryptoKey> {
+  const subtle = getSubtle();
+  const sharedBits = await ecdhSharedBits(myPrivate, peerPublicJwk);
 
   const hkdfKey = await subtle.importKey("raw", sharedBits, "HKDF", false, [
     "deriveKey"
@@ -145,16 +292,19 @@ export async function computeSafetyCode(
   const pair = [canonicalJwkString(pubA), canonicalJwkString(pubB)].sort();
   const input = textEncoder.encode(`agy-link-safety:${pair[0]}|${pair[1]}`);
   const digest = new Uint8Array(await subtle.digest("SHA-256", input));
-  const hex = Array.from(digest.slice(0, 4))
+  // 60 bits: long enough that a relay cannot grind a second key pair to the same code.
+  const hex = Array.from(digest.slice(0, 8))
     .map((b) => b.toString(16).padStart(2, "0").toUpperCase())
-    .join("");
-  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
+    .join("")
+    .slice(0, 15);
+  return `${hex.slice(0, 5)}-${hex.slice(5, 10)}-${hex.slice(10, 15)}`;
 }
 
 export async function encryptEnvelope(
   aesKey: CryptoKey,
   payload: unknown,
-  aad = ""
+  aad = "",
+  version: 1 | 2 = 1
 ): Promise<EncryptedEnvelope> {
   const subtle = getSubtle();
   const iv = new Uint8Array(12);
@@ -172,7 +322,7 @@ export async function encryptEnvelope(
     toArrayBuffer(plaintext)
   );
   return {
-    v: 1,
+    v: version,
     iv: bytesToBase64(iv),
     ct: bytesToBase64(new Uint8Array(cipherBuffer))
   };
@@ -183,7 +333,14 @@ export async function decryptEnvelope<T = unknown>(
   envelope: EncryptedEnvelope,
   aad = ""
 ): Promise<T> {
-  if (!envelope || envelope.v !== 1 || !envelope.iv || !envelope.ct) {
+  if (
+    !envelope ||
+    (envelope.v !== 1 && envelope.v !== 2) ||
+    typeof envelope.iv !== "string" ||
+    typeof envelope.ct !== "string" ||
+    !envelope.iv ||
+    !envelope.ct
+  ) {
     throw new Error("Invalid encrypted envelope format");
   }
   const subtle = getSubtle();

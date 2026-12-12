@@ -10,6 +10,14 @@ services:
       # - BASE_PATH=/agy
       - PAIR_TTL_MS=300000
       - MAX_PAYLOAD_BYTES=15728640
+      # 本服务只监听 127.0.0.1，由同机反向代理转发，所以信任代理传来的 X-Forwarded-For，
+      # 用真实来源 IP 做限流。若把端口直接暴露到公网，必须改为 0。
+      - TRUST_PROXY=1
+      # 允许发起 WebSocket 的页面来源（逗号分隔）。留空 = 仅允许与中继同域名的页面。
+      # - ALLOWED_ORIGINS=https://agy.yourdomain.cn
+      # - MAX_CONNECTIONS=2000
+      # - MAX_CONNECTIONS_PER_IP=40
+      # - PAIR_LOOKUPS_PER_MINUTE=12
     ports:
       - "127.0.0.1:8796:8796"
 

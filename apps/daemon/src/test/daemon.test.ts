@@ -40,12 +40,74 @@ import {
   mergeLiveTurnSnapshot
 } from "../daemon-runtime.js";
 import {
-  buildRoutedAad,
-  decryptEnvelope,
+  SecureSession,
+  computePairProof,
   deriveSessionKey,
-  encryptEnvelope,
+  generateEphemeralKeyPair,
+  openHandshake,
+  randomToken,
+  sealHandshake,
+  type EncryptedEnvelope,
   generateIdentityKeyPair
 } from "@agy-link/protocol";
+
+/**
+ * Performs the phone side of the session handshake against a runtime that is not connected
+ * to a relay, by feeding frames straight into `handleWsMessage` and capturing its replies.
+ */
+async function openTestSession(
+  priv: unknown,
+  deviceId: string,
+  clientId: string,
+  clientKp: { publicJwk: JsonWebKey; privateJwk: JsonWebKey }
+) {
+  const rt = priv as {
+    identity: { identityKeyPair: { publicJwk: JsonWebKey } };
+    handleWsMessage: (text: string) => Promise<void>;
+    sendRoutedEnvelope: (clientId: string, envelope: EncryptedEnvelope) => boolean;
+  };
+  const staticKey = await deriveSessionKey(
+    clientKp.privateJwk,
+    rt.identity.identityKeyPair.publicJwk
+  );
+  const outbox: EncryptedEnvelope[] = [];
+  rt.sendRoutedEnvelope = (_cid, envelope) => {
+    outbox.push(envelope);
+    return true;
+  };
+  const wrap = (envelope: EncryptedEnvelope) =>
+    JSON.stringify({
+      kind: "routed",
+      fromRole: "client",
+      fromId: clientId,
+      toRole: "daemon",
+      toId: deviceId,
+      envelope
+    });
+  const sid = randomToken(16);
+  const eph = await generateEphemeralKeyPair();
+  await rt.handleWsMessage(
+    wrap(await sealHandshake(staticKey, { t: "hello", sid, eph: eph.publicJwk }, deviceId, clientId, "c2d"))
+  );
+  const ackEnv = outbox.find((e) => e.k === "hs");
+  if (!ackEnv) throw new Error("daemon did not answer the handshake");
+  const ack = await openHandshake(staticKey, ackEnv, deviceId, clientId, "d2c");
+  if (ack.t !== "ack" || ack.sid !== sid) throw new Error("unexpected handshake reply");
+  const session = await SecureSession.establish({
+    role: "client",
+    sid,
+    deviceId,
+    clientId,
+    myEphemeralPrivate: eph.privateKey,
+    peerEphemeralPublic: ack.eph
+  });
+  return {
+    session,
+    outbox,
+    staticKey,
+    frame: async (payload: unknown) => wrap(await session.seal(payload))
+  };
+}
 
 test("WorkspaceService blocks path traversal and sensitive credential files", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ws-test-"));
@@ -1350,32 +1412,15 @@ test("DaemonRuntime deduplicates retried encrypted session.prompt RPCs with iden
       sentFrames.push(payload);
     };
 
-    const clientAes = await deriveSessionKey(
-      clientKp.privateJwk,
-      priv.identity.identityKeyPair.publicJwk
-    );
-    const aad = buildRoutedAad(info.deviceId, clientId);
+    const link = await openTestSession(priv, info.deviceId, clientId, clientKp);
 
-    const makeFrame = async (reqId: string, text: string) => {
-      const env = await encryptEnvelope(
-        clientAes,
-        {
-          kind: "rpc.req",
-          reqId,
-          method: "session.prompt",
-          params: { sessionId: sid, text, cwd: projDir }
-        },
-        aad
-      );
-      return JSON.stringify({
-        kind: "routed",
-        fromRole: "client",
-        fromId: clientId,
-        toRole: "daemon",
-        toId: info.deviceId,
-        envelope: env
+    const makeFrame = async (reqId: string, text: string) =>
+      link.frame({
+        kind: "rpc.req",
+        reqId,
+        method: "session.prompt",
+        params: { sessionId: sid, text, cwd: projDir }
       });
-    };
 
     // Simulate mobile client sending req-dup-1, socket dropping right before res arrives,
     // and client replaying the exact same reqId after reconnect with a fresh AES-GCM IV
@@ -1401,8 +1446,26 @@ test("DaemonRuntime deduplicates retried encrypted session.prompt RPCs with iden
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(sentPrompts.length, 2);
 
-    // Keep unused import check satisfied cleanly
-    assert.equal(typeof decryptEnvelope, "function");
+    // A captured frame replayed by the relay is dropped before it reaches the RPC layer,
+    // even after the reqId de-duplication window would have forgotten it.
+    const framesBefore = sentFrames.length;
+    await priv.handleWsMessage(frame2);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sentPrompts.length, 2);
+    assert.equal(sentFrames.length, framesBefore);
+
+    // Frames in the pre-session format are ignored outright.
+    await priv.handleWsMessage(
+      JSON.stringify({
+        kind: "routed",
+        fromRole: "client",
+        fromId: clientId,
+        toRole: "daemon",
+        toId: info.deviceId,
+        envelope: { v: 1, iv: "AAAAAAAAAAAAAAAA", ct: "AAAA" }
+      })
+    );
+    assert.equal(sentPrompts.length, 2);
   } finally {
     await runtime.stop();
     if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;
@@ -1908,34 +1971,21 @@ test("DaemonRuntime enforces Codex /btw read-only execPolicy and blocks revoked 
       pairedAt: new Date().toISOString()
     });
     assert.ok(await priv.getClientAesKey(clientId));
+    const link = await openTestSession(priv, info.deviceId, clientId, clientKp);
     priv.revokeClientAuth(clientId);
     assert.equal(await priv.getClientAesKey(clientId), null);
 
-    // Even a previously encrypted frame from revoked clientId must not dispatch RPCs
+    // Even a frame of a session that was valid before the revoke must not dispatch RPCs,
+    // and the revoked phone cannot open a new session either.
     const sent: unknown[] = [];
     priv.sendEncryptedToClient = async (_cid, payload) => {
       sent.push(payload);
     };
-    const aes = await deriveSessionKey(
-      clientKp.privateJwk,
-      priv.identity.identityKeyPair.publicJwk
-    );
-    const env = await encryptEnvelope(
-      aes,
-      { kind: "rpc.req", reqId: "r-revoked", method: "session.list", params: {} },
-      buildRoutedAad(info.deviceId, clientId)
-    );
     await priv.handleWsMessage(
-      JSON.stringify({
-        kind: "routed",
-        fromRole: "client",
-        fromId: clientId,
-        toRole: "daemon",
-        toId: info.deviceId,
-        envelope: env
-      })
+      await link.frame({ kind: "rpc.req", reqId: "r-revoked", method: "session.list", params: {} })
     );
     assert.equal(sent.length, 0);
+    await assert.rejects(() => openTestSession(priv, info.deviceId, clientId, clientKp));
 
     // Verify Codex /btw forces execPolicy = "plan" and refuses escalation via session.setConfig
     priv.codexBridge.detectStatus = () => ({ available: true }) as { available: boolean };
@@ -2395,6 +2445,153 @@ test("BrainWatcher.getConversationOverview correlates parent transcript subagent
     assert.equal(ov.subagents[1]?.running, false);
     assert.equal(watcher.getActiveSubagentCount(parentId, true), 1);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("daemon only pairs inside an open window and with a proof bound to the pairing code", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pair-proof-"));
+  const runtime = new DaemonRuntime(path.join(tmp, "home"));
+  try {
+    await runtime.start({ disableAcp: true });
+    const priv = runtime as unknown as {
+      identity: {
+        identityKeyPair: { publicJwk: JsonWebKey };
+        pairedClients: Array<{ clientId: string }>;
+      };
+      pairWindow: { code: string; secret: string; expiresAt: number; pending?: unknown } | null;
+      handleWsMessage: (text: string) => Promise<void>;
+    };
+    const devicePub = priv.identity.identityKeyPair.publicJwk;
+    const phone = await generateIdentityKeyPair();
+    const accepted = (clientId: string, kp: { publicJwk: JsonWebKey }, proof?: string, code = "123456") =>
+      JSON.stringify({
+        kind: "control",
+        type: "pair.accepted",
+        code,
+        clientId,
+        clientName: "iPhone",
+        publicJwk: kp.publicJwk,
+        proof
+      });
+    const proofFor = (
+      kp: { publicJwk: JsonWebKey; privateJwk: JsonWebKey },
+      clientId: string,
+      secret: string,
+      code = "123456"
+    ) =>
+      computePairProof(kp.privateJwk, devicePub, {
+        code,
+        secret,
+        clientId,
+        clientPublicJwk: kp.publicJwk,
+        devicePublicJwk: devicePub
+      });
+    const open = () => {
+      priv.pairWindow = { code: "123456", secret: "qr-secret-0000000", expiresAt: Date.now() + 60_000 };
+    };
+    const paired = () => priv.identity.pairedClients.map((c) => c.clientId);
+
+    // 1. No window open: a relay cannot introduce a phone on its own.
+    await priv.handleWsMessage(accepted("c-injected", phone, await proofFor(phone, "c-injected", "")));
+    assert.deepEqual(paired(), []);
+
+    // 2. Window open but no / wrong proof: rejected, and the window is spent.
+    open();
+    await priv.handleWsMessage(accepted("c-noproof", phone));
+    assert.deepEqual(paired(), []);
+    open();
+    await priv.handleWsMessage(accepted("c-bad", phone, await proofFor(phone, "c-bad", "", "000000")));
+    assert.deepEqual(paired(), []);
+    assert.equal(priv.pairWindow, null);
+    assert.equal(runtime.getPairStatus().state, "rejected");
+
+    // 3. A relay that swaps in its own key cannot reuse the phone's proof.
+    open();
+    const mallory = await generateIdentityKeyPair();
+    await priv.handleWsMessage(accepted("c-mitm", mallory, await proofFor(phone, "c-mitm", "qr-secret-0000000")));
+    assert.deepEqual(paired(), []);
+
+    // 4. Typed code: valid proof without the QR secret waits for confirmation on the computer.
+    open();
+    await priv.handleWsMessage(accepted("c-typed", phone, await proofFor(phone, "c-typed", "")));
+    assert.deepEqual(paired(), []);
+    const st = runtime.getPairStatus();
+    assert.equal(st.state, "confirm");
+    assert.match((st as { safetyCode: string }).safetyCode, /^[0-9A-F]{5}-[0-9A-F]{5}-[0-9A-F]{5}$/);
+    assert.equal(runtime.confirmPendingPair(false), true);
+    assert.deepEqual(paired(), []);
+
+    open();
+    await priv.handleWsMessage(accepted("c-typed", phone, await proofFor(phone, "c-typed", "")));
+    assert.equal(runtime.confirmPendingPair(true), true);
+    assert.deepEqual(paired(), ["c-typed"]);
+    assert.equal(runtime.confirmPendingPair(true), false);
+
+    // 5. Scanned QR: the proof includes the secret, so the phone is paired immediately.
+    open();
+    const phone2 = await generateIdentityKeyPair();
+    await priv.handleWsMessage(accepted("c-qr", phone2, await proofFor(phone2, "c-qr", "qr-secret-0000000")));
+    assert.deepEqual(paired(), ["c-typed", "c-qr"]);
+    assert.equal(runtime.getPairStatus().state, "paired");
+
+    // 6. An expired window does not pair.
+    priv.pairWindow = { code: "123456", secret: "qr-secret-0000000", expiresAt: Date.now() - 1 };
+    const phone3 = await generateIdentityKeyPair();
+    await priv.handleWsMessage(accepted("c-late", phone3, await proofFor(phone3, "c-late", "qr-secret-0000000")));
+    assert.deepEqual(paired(), ["c-typed", "c-qr"]);
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a restarted daemon asks the phone to redo the handshake instead of accepting old frames", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sess-reset-"));
+  const homeDir = path.join(tmp, "home");
+  const clientKp = await generateIdentityKeyPair();
+  const clientId = "phone-reset";
+  let runtime = new DaemonRuntime(homeDir);
+  try {
+    const info = await runtime.start({ disableAcp: true });
+    const pair = (rt: DaemonRuntime) =>
+      (rt as unknown as { identity: { pairedClients: unknown[] } }).identity.pairedClients.push({
+        clientId,
+        clientName: "iPhone",
+        publicJwk: clientKp.publicJwk,
+        pairedAt: new Date().toISOString()
+      });
+    pair(runtime);
+    const first = await openTestSession(runtime, info.deviceId, clientId, clientKp);
+    const stale = await first.frame({ kind: "rpc.req", reqId: "r1", method: "device.ping", params: {} });
+    await runtime.stop();
+
+    runtime = new DaemonRuntime(homeDir);
+    await runtime.start({ disableAcp: true });
+    pair(runtime);
+    const outbox: EncryptedEnvelope[] = [];
+    const calls: string[] = [];
+    const priv = runtime as unknown as {
+      sendRoutedEnvelope: (cid: string, env: EncryptedEnvelope) => boolean;
+      dispatchRpc: (method: string) => Promise<unknown>;
+      handleWsMessage: (text: string) => Promise<void>;
+    };
+    priv.sendRoutedEnvelope = (_cid, env) => {
+      outbox.push(env);
+      return true;
+    };
+    priv.dispatchRpc = async (method) => {
+      calls.push(method);
+      return {};
+    };
+    await priv.handleWsMessage(stale);
+    assert.deepEqual(calls, []);
+    assert.equal(outbox.length, 1);
+    const reset = await openHandshake(first.staticKey, outbox[0], info.deviceId, clientId, "d2c");
+    assert.equal(reset.t, "reset");
+    assert.equal(reset.sid, first.session.sid);
+  } finally {
+    await runtime.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

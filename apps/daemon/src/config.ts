@@ -74,12 +74,40 @@ function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
+/** Write-then-rename, so a crash mid-write cannot leave a truncated identity or config file. */
 function writePrivateJson(filePath: string, data: unknown): void {
   ensureDir(path.dirname(filePath));
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), {
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), {
     encoding: "utf8",
     mode: 0o600
   });
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function readJsonFile<T>(filePath: string, what: string): T {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    throw new Error(`无法读取${what} ${filePath}: ${err instanceof Error ? err.message : err}`);
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(
+      `${what} ${filePath} 不是合法的 JSON（可能已损坏）。请修复该文件，或将其移走后重新启动以生成新文件。`
+    );
+  }
 }
 
 export async function loadOrCreateDeviceIdentity(
@@ -87,7 +115,11 @@ export async function loadOrCreateDeviceIdentity(
 ): Promise<DeviceIdentityFile> {
   const filePath = path.join(homeDir, "device.json");
   if (fs.existsSync(filePath)) {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as DeviceIdentityFile;
+    const parsed = readJsonFile<DeviceIdentityFile>(filePath, "设备身份文件");
+    if (!parsed.deviceId || !parsed.identityKeyPair?.privateJwk || !parsed.identityKeyPair?.publicJwk) {
+      throw new Error(`设备身份文件 ${filePath} 缺少必要字段，请移走后重新启动并重新配对。`);
+    }
+    if (!Array.isArray(parsed.pairedClients)) parsed.pairedClients = [];
     if (process.env.AGY_LINK_DEVICE_NAME) {
       parsed.deviceName = process.env.AGY_LINK_DEVICE_NAME;
     }
@@ -116,16 +148,21 @@ export function loadOrCreateDaemonConfig(
   homeDir = getAgyLinkHome()
 ): DaemonConfigFile {
   const filePath = path.join(homeDir, "config.json");
-  const defaultRoots = [process.cwd(), os.homedir()]
-    .map((p) => path.resolve(p))
-    .filter((v, idx, arr) => arr.indexOf(v) === idx && fs.existsSync(v));
+  // Only the folder the daemon was started in is browsable by default. The whole home
+  // directory used to be included, which exposed far more than a project needs; add further
+  // roots to `workspaceRoots` in config.json deliberately.
+  const cwd = path.resolve(process.cwd());
+  const home = path.resolve(os.homedir());
+  const isFsRoot = cwd === path.parse(cwd).root;
+  const defaultRoots = cwd !== home && !isFsRoot && fs.existsSync(cwd) ? [cwd] : [];
 
   const defaults: DaemonConfigFile = {
     relayUrl: process.env.AGY_LINK_RELAY_URL || "ws://127.0.0.1:8796/ws",
     agyBin: detectAgyBinary(),
     workspaceRoots: defaultRoots,
     defaultCwd: defaultRoots[0] || os.homedir(),
-    defaultExecPolicy: "auto",
+    // New installs ask before running tools; switch to "auto" in config.json or from the phone.
+    defaultExecPolicy: "ask",
     notifier: {
       enabled: false,
       notifyOnDone: true,
@@ -139,7 +176,7 @@ export function loadOrCreateDaemonConfig(
   };
 
   if (fs.existsSync(filePath)) {
-    const saved = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<DaemonConfigFile>;
+    const saved = readJsonFile<Partial<DaemonConfigFile>>(filePath, "配置文件");
     const merged: DaemonConfigFile = {
       ...defaults,
       ...saved,

@@ -7,12 +7,19 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import WebSocket from "ws";
 import {
-  buildRoutedAad,
+  SecureSession,
+  computeHelloProof,
+  computePairProof,
   computeSafetyCode,
-  decryptEnvelope,
+  constantTimeEqual,
   deriveSessionKey,
-  encryptEnvelope,
+  generateEphemeralKeyPair,
+  openHandshake,
+  publicKeyThumbprint,
+  randomToken,
+  sealHandshake,
   RpcRequestPayloadSchema,
+  type EncryptedEnvelope,
   type DeviceInfo,
   type ExecPolicy,
   type ModelOption,
@@ -35,7 +42,7 @@ import {
   type DaemonConfigFile,
   type DeviceIdentityFile
 } from "./config.js";
-import { AcpBridge, decodeCwd } from "./acp-bridge.js";
+import { AcpBridge, decodeCwd, type AcpSessionInfo } from "./acp-bridge.js";
 import {
   BrainWatcher,
   UUID_RE,
@@ -87,6 +94,33 @@ const RPC_DEDUP_METHODS = new Set([
 ]);
 const RPC_DEDUP_TTL_MS = 30_000;
 const RPC_DEDUP_MAX_SIZE = 256;
+
+interface PairWindow {
+  code: string;
+  /** Random secret carried only in the QR code; the relay never sees it. */
+  secret: string;
+  expiresAt: number;
+  /** A phone that typed the code and now waits for the user to compare safety codes on the PC. */
+  pending?: {
+    clientId: string;
+    clientName: string;
+    publicJwk: JsonWebKey;
+    safetyCode: string;
+  };
+}
+
+export type PairStatus =
+  | { state: "none" }
+  | { state: "waiting"; expiresAt: number }
+  | { state: "confirm"; clientName: string; safetyCode: string; expiresAt: number }
+  | { state: "paired" | "rejected" | "expired"; clientName?: string };
+
+const MAX_SESSIONS_PER_CLIENT = 4;
+const SESSIONS_CHANGED_MIN_INTERVAL_MS = 300;
+/** How long `session.list` waits for the ACP process before answering from what it has. */
+const ACP_LIST_WAIT_MS = 1200;
+const ACP_LIST_FRESH_MS = 1500;
+const SESSION_IDLE_MS = 12 * 60 * 60 * 1000;
 
 export interface DaemonLockInfo {
   pid: number;
@@ -446,6 +480,23 @@ export class DaemonRuntime {
     string,
     { resolve: (info: { code: string; expiresAt: number }) => void; reject: (e: Error) => void }
   >();
+  /** Secure sessions per paired phone (see protocol/session.ts). */
+  private clientSessions = new Map<
+    string,
+    {
+      current: SecureSession | null;
+      bySid: Map<string, SecureSession>;
+      /** False after the relay reported the phone as disconnected; set again by its next frame. */
+      online: boolean;
+      lastResetSentAt: number;
+    }
+  >();
+  private warnedLegacyClients = new Set<string>();
+  private helloFallbackTimer: NodeJS.Timeout | null = null;
+  /** The one pairing attempt that is currently allowed, if any. */
+  private pairWindow: PairWindow | null = null;
+  private lastPairOutcome: { state: "paired" | "rejected" | "expired"; clientName?: string; at: number } | null =
+    null;
 
   constructor(homeDir = getAgyLinkHome()) {
     this.homeDir = path.resolve(homeDir);
@@ -714,6 +765,16 @@ export class DaemonRuntime {
     this.internalDesktopWatches.clear();
     this.sendQueues.clear();
     this.clientAuthGen.clear();
+    this.clientSessions.clear();
+    this.pairWindow = null;
+    if (this.sessionsChangedTimer) {
+      clearTimeout(this.sessionsChangedTimer);
+      this.sessionsChangedTimer = null;
+    }
+    if (this.helloFallbackTimer) {
+      clearTimeout(this.helloFallbackTimer);
+      this.helloFallbackTimer = null;
+    }
     this.sideErrorTurns.clear();
     this.notifiedDesktopDoneKeys.clear();
     this.brainWatcher?.unwatchAll();
@@ -751,8 +812,12 @@ export class DaemonRuntime {
   private startAdminServer(): Promise<number> {
     const token = crypto.randomBytes(24).toString("hex");
     this.adminServer = http.createServer(async (req, res) => {
-      const auth = req.headers.authorization;
-      if (auth !== `Bearer ${token}`) {
+      const auth = req.headers.authorization ?? "";
+      const expected = `Bearer ${token}`;
+      if (
+        auth.length !== expected.length ||
+        !crypto.timingSafeEqual(Buffer.from(auth), Buffer.from(expected))
+      ) {
         res.writeHead(401, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Unauthorized" }));
         return;
@@ -780,6 +845,20 @@ export class DaemonRuntime {
             })
           );
         }
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/pair/status") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, status: this.getPairStatus() }));
+        return;
+      }
+
+      if (req.method === "POST" && req.url?.startsWith("/pair/confirm")) {
+        const accept = new URL(req.url, "http://127.0.0.1").searchParams.get("accept") === "1";
+        const done = this.confirmPendingPair(accept);
+        res.writeHead(done ? 200 : 409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: done, status: this.getPairStatus() }));
         return;
       }
 
@@ -837,11 +916,149 @@ export class DaemonRuntime {
     });
   }
 
-  async requestPairingCode(): Promise<{ code: string; expiresAt: number }> {
+  getPairStatus(): PairStatus {
+    const w = this.pairWindow;
+    if (w && w.expiresAt <= Date.now()) {
+      this.pairWindow = null;
+      this.lastPairOutcome = { state: "expired", at: Date.now() };
+    }
+    const cur = this.pairWindow;
+    if (cur?.pending) {
+      return {
+        state: "confirm",
+        clientName: cur.pending.clientName,
+        safetyCode: cur.pending.safetyCode,
+        expiresAt: cur.expiresAt
+      };
+    }
+    if (cur) return { state: "waiting", expiresAt: cur.expiresAt };
+    if (this.lastPairOutcome && Date.now() - this.lastPairOutcome.at < 10 * 60_000) {
+      return { state: this.lastPairOutcome.state, clientName: this.lastPairOutcome.clientName };
+    }
+    return { state: "none" };
+  }
+
+  /** Accept or refuse the phone that typed the pairing code. Returns false when nothing is pending. */
+  confirmPendingPair(accept: boolean): boolean {
+    const w = this.pairWindow;
+    if (!w?.pending || w.expiresAt <= Date.now()) return false;
+    const p = w.pending;
+    this.pairWindow = null;
+    if (!accept) {
+      this.lastPairOutcome = { state: "rejected", clientName: p.clientName, at: Date.now() };
+      console.log(`[agy-link-daemon] pairing with "${p.clientName}" was refused on this computer`);
+      return true;
+    }
+    this.commitPairedClient(p.clientId, p.clientName, p.publicJwk, p.safetyCode);
+    return true;
+  }
+
+  private commitPairedClient(
+    clientId: string,
+    clientName: string,
+    publicJwk: JsonWebKey,
+    safetyCode: string
+  ): void {
+    this.revokeClientAuth(clientId, false);
+    this.identity.pairedClients.push({
+      clientId,
+      clientName,
+      publicJwk,
+      pairedAt: new Date().toISOString()
+    });
+    saveDeviceIdentity(this.identity, this.homeDir);
+    this.lastPairOutcome = { state: "paired", clientName, at: Date.now() };
+    console.log(
+      `[agy-link-daemon] paired new mobile client "${clientName}" (${clientId}) · Safety Code: ${safetyCode}`
+    );
+  }
+
+  /**
+   * The relay is not trusted to introduce phones. A `pair.accepted` is honoured only while a
+   * pairing window is open on this computer, and only with a proof that the sender holds the
+   * announced key and knows the pairing code:
+   *  - with the QR secret in the proof the phone is paired at once (the relay never saw it);
+   *  - with the typed code alone the relay could have swapped in its own key, so the phone
+   *    stays pending until the user compares the safety code on this computer and confirms.
+   */
+  private async handlePairAccepted(msg: Record<string, unknown>): Promise<void> {
+    const w = this.pairWindow;
+    const clientId = typeof msg.clientId === "string" ? msg.clientId.slice(0, 128) : "";
+    const clientName =
+      typeof msg.clientName === "string" && msg.clientName.trim()
+        ? msg.clientName.trim().slice(0, 64)
+        : "Mobile PWA";
+    const publicJwk = msg.publicJwk as JsonWebKey | undefined;
+    const proof = typeof msg.proof === "string" ? msg.proof : "";
+    if (!w || w.expiresAt <= Date.now() || w.pending) {
+      console.warn("[agy-link-daemon] ignored pairing request: no pairing window is open");
+      return;
+    }
+    if (!clientId || !publicJwk || !proof || (typeof msg.code === "string" && msg.code !== w.code)) {
+      console.warn("[agy-link-daemon] ignored pairing request without a valid proof");
+      return;
+    }
+    // The relay has spent the code by now, so whatever happens this window is over.
+    const base = {
+      code: w.code,
+      clientId,
+      clientPublicJwk: publicJwk,
+      devicePublicJwk: this.identity.identityKeyPair.publicJwk
+    };
+    let viaQr = false;
+    let viaCode = false;
+    let safety = "";
+    try {
+      const priv = this.identity.identityKeyPair.privateJwk;
+      const [withSecret, withCode] = await Promise.all([
+        computePairProof(priv, publicJwk, { ...base, secret: w.secret }),
+        computePairProof(priv, publicJwk, { ...base, secret: "" })
+      ]);
+      viaQr = constantTimeEqual(withSecret, proof);
+      viaCode = !viaQr && constantTimeEqual(withCode, proof);
+      safety = await computeSafetyCode(this.identity.identityKeyPair.publicJwk, publicJwk);
+    } catch {
+      viaQr = false;
+      viaCode = false;
+    }
+    if (this.pairWindow !== w) return;
+    if (viaQr) {
+      this.pairWindow = null;
+      this.commitPairedClient(clientId, clientName, publicJwk, safety);
+      return;
+    }
+    if (viaCode) {
+      w.pending = { clientId, clientName, publicJwk, safetyCode: safety };
+      console.log(
+        `[agy-link-daemon] "${clientName}" asks to pair with the typed code · Safety Code: ${safety}\n` +
+          "[agy-link-daemon] compare it with the phone and confirm in the terminal that ran `agy-link pair`"
+      );
+      return;
+    }
+    this.pairWindow = null;
+    this.lastPairOutcome = { state: "rejected", clientName, at: Date.now() };
+    console.warn("[agy-link-daemon] rejected pairing request: proof does not match the pairing code");
+  }
+
+  async requestPairingCode(): Promise<{
+    code: string;
+    expiresAt: number;
+    secret: string;
+    keyFingerprint: string;
+  }> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("尚未连接到中继服务器，请确认中继地址可达");
     }
-    const code = String(crypto.randomInt(100000, 999999));
+    const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+    const secret = randomToken(16);
+    const keyFingerprint = await publicKeyThumbprint(this.identity.identityKeyPair.publicJwk);
+    const registered = await this.registerPairingCode(code);
+    this.pairWindow = { code: registered.code, secret, expiresAt: registered.expiresAt };
+    this.lastPairOutcome = null;
+    return { ...registered, secret, keyFingerprint };
+  }
+
+  private registerPairingCode(code: string): Promise<{ code: string; expiresAt: number }> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingPairResolvers.delete(code);
@@ -888,17 +1105,16 @@ export class DaemonRuntime {
     ws.on("open", () => {
       this.reconnectAttempt = 0;
       console.log(`[agy-link-daemon] connected to ${this.config.relayUrl}`);
-      ws.send(
-        JSON.stringify({
-          kind: "control",
-          type: "daemon.hello",
-          deviceId: this.identity.deviceId,
-          deviceName: this.identity.deviceName,
-          platform: detectPlatform(),
-          publicJwk: this.identity.identityKeyPair.publicJwk,
-          version: "0.1.0"
-        })
-      );
+      // A pairing code does not survive a relay reconnect (the relay drops it with the socket).
+      if (this.pairWindow && !this.pairWindow.pending) this.pairWindow = null;
+      // The relay normally sends `hello.challenge` straight away and we answer with a proof.
+      // Fall back to a plain hello for relays that predate the challenge.
+      if (this.helloFallbackTimer) clearTimeout(this.helloFallbackTimer);
+      this.helloFallbackTimer = setTimeout(() => {
+        this.helloFallbackTimer = null;
+        this.sendDaemonHello(ws);
+      }, 1500);
+      this.helloFallbackTimer.unref();
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -927,6 +1143,22 @@ export class DaemonRuntime {
     });
   }
 
+  private sendDaemonHello(ws: WebSocket, proof?: string): void {
+    if (ws !== this.ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "daemon.hello",
+        deviceId: this.identity.deviceId,
+        deviceName: this.identity.deviceName,
+        platform: detectPlatform(),
+        publicJwk: this.identity.identityKeyPair.publicJwk,
+        version: "0.2.0",
+        proof
+      })
+    );
+  }
+
   private scheduleReconnect(): void {
     if (this.reconnectTimer || this.stopped) return;
     const delay =
@@ -950,6 +1182,7 @@ export class DaemonRuntime {
     }
     this.aesKeys.delete(clientId);
     this.sendQueues.delete(clientId);
+    this.clientSessions.delete(clientId);
     const subMap = this.clientBrainSubs.get(clientId);
     if (subMap) {
       this.clientBrainSubs.delete(clientId);
@@ -989,44 +1222,139 @@ export class DaemonRuntime {
     return key;
   }
 
+  /** Puts one sealed envelope on the wire. Kept separate so tests can observe it. */
+  private sendRoutedEnvelope(clientId: string, envelope: EncryptedEnvelope): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(
+      JSON.stringify({
+        kind: "routed",
+        fromRole: "daemon",
+        fromId: this.identity.deviceId,
+        toRole: "client",
+        toId: clientId,
+        envelope
+      })
+    );
+    return true;
+  }
+
+  /**
+   * Seals `payload` for one phone and sends it. Frames are only produced for phones that have
+   * an established session and are currently connected, so nothing is encrypted for phones
+   * that are away; they resynchronise when they come back.
+   */
   private sendEncryptedToClient(
     clientId: string,
-    payload: unknown
+    payload: unknown,
+    viaSid?: string
   ): Promise<void> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return Promise.resolve();
     const enqueuedGen = this.clientAuthGen.get(clientId) ?? 0;
     if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) {
       return Promise.resolve();
     }
+    const entry = this.clientSessions.get(clientId);
+    if (!entry || !entry.online) return Promise.resolve();
     const prevQueue = this.sendQueues.get(clientId) ?? Promise.resolve();
     const nextTask = prevQueue
       .catch(() => undefined)
       .then(async () => {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
         if ((this.clientAuthGen.get(clientId) ?? 0) !== enqueuedGen) return;
         if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) return;
-        const key = await this.getClientAesKey(clientId);
-        if (!key) return;
+        const live = this.clientSessions.get(clientId);
+        if (!live || !live.online) return;
+        const session = (viaSid ? live.bySid.get(viaSid) : undefined) ?? live.current;
+        if (!session) return;
+        const envelope = await session.seal(payload);
         if ((this.clientAuthGen.get(clientId) ?? 0) !== enqueuedGen) return;
         if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) return;
-        const aad = buildRoutedAad(this.identity.deviceId, clientId);
-        const envelope = await encryptEnvelope(key, payload, aad);
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-        if ((this.clientAuthGen.get(clientId) ?? 0) !== enqueuedGen) return;
-        if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) return;
-        this.ws.send(
-          JSON.stringify({
-            kind: "routed",
-            fromRole: "daemon",
-            fromId: this.identity.deviceId,
-            toRole: "client",
-            toId: clientId,
-            envelope
-          })
-        );
+        this.sendRoutedEnvelope(clientId, envelope);
       });
     this.sendQueues.set(clientId, nextTask);
     return nextTask;
+  }
+
+  /** Handshake frame from a paired phone: set up a fresh session and answer with our half. */
+  private async handleHandshakeFrame(
+    clientId: string,
+    staticKey: CryptoKey,
+    envelope: EncryptedEnvelope,
+    authGen: number
+  ): Promise<void> {
+    const frame = await openHandshake(
+      staticKey,
+      envelope,
+      this.identity.deviceId,
+      clientId,
+      "c2d"
+    );
+    if (frame.t !== "hello") return;
+    const eph = await generateEphemeralKeyPair();
+    const session = await SecureSession.establish({
+      role: "daemon",
+      sid: frame.sid,
+      deviceId: this.identity.deviceId,
+      clientId,
+      myEphemeralPrivate: eph.privateKey,
+      peerEphemeralPublic: frame.eph
+    });
+    if (
+      (this.clientAuthGen.get(clientId) ?? 0) !== authGen ||
+      !this.identity.pairedClients.some((c) => c.clientId === clientId)
+    ) {
+      return;
+    }
+    let entry = this.clientSessions.get(clientId);
+    if (!entry) {
+      entry = { current: null, bySid: new Map(), online: true, lastResetSentAt: 0 };
+      this.clientSessions.set(clientId, entry);
+    }
+    const now = Date.now();
+    for (const [sid, sess] of entry.bySid) {
+      if (now - sess.lastInboundAt > SESSION_IDLE_MS) entry.bySid.delete(sid);
+    }
+    while (entry.bySid.size >= MAX_SESSIONS_PER_CLIENT) {
+      const oldest = entry.bySid.keys().next().value;
+      if (oldest === undefined) break;
+      entry.bySid.delete(oldest);
+    }
+    entry.bySid.set(frame.sid, session);
+    // A replayed hello cannot take over delivery: it only becomes `current` once the phone
+    // proves it holds the matching ephemeral key by sending a data frame (see handleWsMessage),
+    // unless there is no usable session yet.
+    if (!entry.current) entry.current = session;
+    entry.online = true;
+    const ack = await sealHandshake(
+      staticKey,
+      { t: "ack", sid: frame.sid, eph: eph.publicJwk },
+      this.identity.deviceId,
+      clientId,
+      "d2c"
+    );
+    this.sendRoutedEnvelope(clientId, ack);
+  }
+
+  private async sendSessionReset(
+    clientId: string,
+    staticKey: CryptoKey,
+    sid: string
+  ): Promise<void> {
+    let entry = this.clientSessions.get(clientId);
+    if (!entry) {
+      entry = { current: null, bySid: new Map(), online: true, lastResetSentAt: 0 };
+      this.clientSessions.set(clientId, entry);
+    }
+    const now = Date.now();
+    if (now - entry.lastResetSentAt < 500) return;
+    entry.lastResetSentAt = now;
+    const reset = await sealHandshake(
+      staticKey,
+      { t: "reset", sid },
+      this.identity.deviceId,
+      clientId,
+      "d2c"
+    );
+    this.sendRoutedEnvelope(clientId, reset);
   }
 
   private updateLiveTurnFromSessionEvent(data: unknown): void {
@@ -1123,9 +1451,30 @@ export class DaemonRuntime {
     }
   }
 
+  private sessionsChangedTimer: NodeJS.Timeout | null = null;
+  private lastSessionsChangedAt = 0;
+
   private async broadcastEvent(event: string, data: unknown): Promise<void> {
     if (event === "session.event") {
       this.updateLiveTurnFromSessionEvent(data);
+    }
+    if (event === "sessions.changed") {
+      // Many code paths announce a list change within the same few milliseconds, and each
+      // announcement makes every phone fetch the list again. Send the first one at once and
+      // fold the rest of the burst into a single trailing notification.
+      const now = Date.now();
+      const wait = SESSIONS_CHANGED_MIN_INTERVAL_MS - (now - this.lastSessionsChangedAt);
+      if (wait > 0) {
+        if (!this.sessionsChangedTimer) {
+          this.sessionsChangedTimer = setTimeout(() => {
+            this.sessionsChangedTimer = null;
+            void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+          }, wait);
+          this.sessionsChangedTimer.unref();
+        }
+        return;
+      }
+      this.lastSessionsChangedAt = now;
     }
     const payload = { kind: "rpc.event", event, data };
     await Promise.all(
@@ -1160,26 +1509,45 @@ export class DaemonRuntime {
       }
 
       if (msg.type === "pair.accepted") {
-        const clientId = String(msg.clientId ?? "");
-        const clientName = String(msg.clientName ?? "Mobile PWA");
-        const publicJwk = msg.publicJwk as JsonWebKey;
-        if (clientId && publicJwk) {
-          this.revokeClientAuth(clientId, false);
-          this.identity.pairedClients.push({
-            clientId,
-            clientName,
-            publicJwk,
-            pairedAt: new Date().toISOString()
-          });
-          saveDeviceIdentity(this.identity, this.homeDir);
-          const safety = await computeSafetyCode(
-            this.identity.identityKeyPair.publicJwk,
-            publicJwk
+        await this.handlePairAccepted(msg);
+        return;
+      }
+
+      if (msg.type === "hello.challenge") {
+        const ws = this.ws;
+        const nonce = typeof msg.nonce === "string" ? msg.nonce : "";
+        const challengeKey = msg.publicJwk as JsonWebKey | undefined;
+        if (!ws || !nonce || !challengeKey) return;
+        try {
+          const proof = await computeHelloProof(
+            this.identity.identityKeyPair.privateJwk,
+            challengeKey,
+            nonce,
+            "daemon",
+            this.identity.deviceId
           );
-          console.log(
-            `[agy-link-daemon] paired new mobile client "${clientName}" (${clientId}) · Safety Code: ${safety}`
-          );
+          if (this.helloFallbackTimer) {
+            clearTimeout(this.helloFallbackTimer);
+            this.helloFallbackTimer = null;
+          }
+          this.sendDaemonHello(ws, proof);
+        } catch {
+          this.sendDaemonHello(ws);
         }
+        return;
+      }
+
+      if (msg.type === "peer.offline") {
+        const entry = this.clientSessions.get(String(msg.clientId ?? ""));
+        if (entry) entry.online = false;
+        return;
+      }
+
+      if (msg.type === "error" && msg.code === "IDENTITY_MISMATCH") {
+        console.error(
+          "[agy-link-daemon] the relay refused this device id: another key already claimed it. " +
+            "If you restored or copied ~/.agy-link, restart the relay or remove the duplicate daemon."
+        );
         return;
       }
       return;
@@ -1190,25 +1558,64 @@ export class DaemonRuntime {
     const authGenAtStart = this.clientAuthGen.get(fromId) ?? 0;
     const key = await this.getClientAesKey(fromId);
     if (!key) {
-      console.warn(`[agy-link-daemon] rejected message from unpaired client ${fromId}`);
+      // A phone waiting for its pairing to be confirmed keeps knocking; that is expected.
+      if (this.pairWindow?.pending?.clientId !== fromId) {
+        console.warn(`[agy-link-daemon] rejected message from unpaired client ${fromId}`);
+      }
+      return;
+    }
+
+    const envelope = msg.envelope as EncryptedEnvelope | undefined;
+    if (!envelope || typeof envelope !== "object") return;
+
+    if (envelope.v !== 2) {
+      if (!this.warnedLegacyClients.has(fromId)) {
+        this.warnedLegacyClients.add(fromId);
+        console.warn(
+          `[agy-link-daemon] ${fromId} uses the old unauthenticated frame format; update/reload the PWA`
+        );
+      }
+      return;
+    }
+
+    if (envelope.k === "hs") {
+      try {
+        await this.handleHandshakeFrame(fromId, key, envelope, authGenAtStart);
+      } catch (err) {
+        console.warn(
+          `[agy-link-daemon] bad handshake from ${fromId}:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+      return;
+    }
+
+    const sessEntry = this.clientSessions.get(fromId);
+    const session =
+      typeof envelope.s === "string" ? sessEntry?.bySid.get(envelope.s) : undefined;
+    if (!session || !sessEntry) {
+      // Unknown session (daemon restarted or the session was evicted): ask the phone to redo
+      // the handshake. The reset is sealed with the pairing key, so only we can produce it.
+      if (typeof envelope.s === "string" && envelope.s.length <= 64) {
+        await this.sendSessionReset(fromId, key, envelope.s).catch(() => undefined);
+      }
       return;
     }
 
     let decrypted: unknown;
     try {
-      const aad = buildRoutedAad(this.identity.deviceId, fromId);
-      decrypted = await decryptEnvelope(
-        key,
-        msg.envelope as Parameters<typeof decryptEnvelope>[1],
-        aad
-      );
+      decrypted = await session.open(envelope);
     } catch (err) {
       console.warn(
-        `[agy-link-daemon] failed to decrypt from ${fromId}:`,
+        `[agy-link-daemon] dropped frame from ${fromId}:`,
         err instanceof Error ? err.message : err
       );
       return;
     }
+    // The phone proved it owns this session, so events now go to it.
+    sessEntry.current = session;
+    sessEntry.online = true;
+    const viaSid = session.sid;
 
     if (
       (this.clientAuthGen.get(fromId) ?? 0) !== authGenAtStart ||
@@ -1230,12 +1637,16 @@ export class DaemonRuntime {
       ) {
         return;
       }
-      await this.sendEncryptedToClient(fromId, {
-        kind: "rpc.res",
-        reqId,
-        ok: true,
-        result
-      });
+      await this.sendEncryptedToClient(
+        fromId,
+        {
+          kind: "rpc.res",
+          reqId,
+          ok: true,
+          result
+        },
+        viaSid
+      );
     } catch (err) {
       if (
         (this.clientAuthGen.get(fromId) ?? 0) !== authGenAtStart ||
@@ -1243,16 +1654,66 @@ export class DaemonRuntime {
       ) {
         return;
       }
-      await this.sendEncryptedToClient(fromId, {
-        kind: "rpc.res",
-        reqId,
-        ok: false,
-        error: {
-          code: "RPC_ERROR",
-          message: err instanceof Error ? err.message : String(err)
-        }
-      });
+      await this.sendEncryptedToClient(
+        fromId,
+        {
+          kind: "rpc.res",
+          reqId,
+          ok: false,
+          error: {
+            code: "RPC_ERROR",
+            message: err instanceof Error ? err.message : String(err)
+          }
+        },
+        viaSid
+      );
     }
+  }
+
+  private acpListCache: { at: number; list: AcpSessionInfo[]; sig: string } | null = null;
+  private acpListInFlight: Promise<AcpSessionInfo[]> | null = null;
+  /** Set when some caller gave up waiting and answered from the cache. */
+  private acpListAnsweredStale = false;
+
+  /**
+   * The ACP process can take seconds to answer `session/list` (or has to be spawned first),
+   * and the phone's session list used to wait for it every time. Answer from the last known
+   * list when ACP is slow; when the real answer arrives and differs, phones are told to
+   * refresh. The desktop database, which is the primary source, is read regardless.
+   */
+  private async listAcpSessionsFast(): Promise<AcpSessionInfo[]> {
+    const cached = this.acpListCache;
+    if (cached && Date.now() - cached.at < ACP_LIST_FRESH_MS) return cached.list;
+    if (!this.acpListInFlight) {
+      this.acpListAnsweredStale = false;
+      const hadCache = Boolean(cached);
+      const prevSig = cached?.sig ?? "";
+      this.acpListInFlight = this.getAcpBridge("antigravity")
+        .listSessions()
+        .then((list) => {
+          const sig = list.map((s) => `${s.sessionId}:${s.updatedAt}:${s.title}`).join("|");
+          this.acpListCache = { at: Date.now(), list, sig };
+          return { list, changed: sig !== prevSig };
+        })
+        .catch(() => ({ list: this.acpListCache?.list ?? [], changed: false }))
+        .then((res) => {
+          this.acpListInFlight = null;
+          if (res.changed && this.acpListAnsweredStale && (hadCache || res.list.length > 0)) {
+            void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+          }
+          return res.list;
+        });
+    }
+    const inflight = this.acpListInFlight;
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), ACP_LIST_WAIT_MS);
+    });
+    const winner = await Promise.race([inflight, timedOut]);
+    if (timer) clearTimeout(timer);
+    if (winner) return winner;
+    this.acpListAnsweredStale = true;
+    return this.acpListCache?.list ?? [];
   }
 
   private dispatchRpcWithDedup(
@@ -1350,7 +1811,7 @@ export class DaemonRuntime {
                 new Promise<void>((resolve) => setTimeout(resolve, 800))
               ])
             : Promise.resolve(),
-          this.getAcpBridge("antigravity").listSessions().catch(() => [])
+          this.listAcpSessionsFast()
         ]);
         const acpList =
           acpSettled.status === "fulfilled"
@@ -1834,7 +2295,10 @@ export class DaemonRuntime {
             watchToken,
             snapshotRev,
             hasMoreHistory: ownSnap.hasMoreHistory,
-            oldestLineIdx: ownSnap.oldestLineIdx
+            oldestLineIdx: ownSnap.oldestLineIdx,
+            // When this snapshot was taken, on this computer's clock. Lets the phone tell
+            // whether a list entry's `updatedAt` is already covered by what it just loaded.
+            serverTime: Date.now()
           };
         };
 
@@ -1848,24 +2312,11 @@ export class DaemonRuntime {
             const st = await this.desktopBridge.getConversationState(sessionId);
             if (st.exists) {
               const effRunning = runningNow || this.isRunStateActive(st.runState);
-              const {
-                transcript,
-                watching,
-                watchToken,
-                snapshotRev,
-                hasMoreHistory,
-                oldestLineIdx
-              } = buildCursorTranscriptAndWatch(effRunning);
               return {
                 config: this.buildDesktopSessionConfig(sessionId),
-                transcript,
                 via: "desktop",
                 running: effRunning,
-                watching,
-                watchToken,
-                snapshotRev,
-                hasMoreHistory,
-                oldestLineIdx
+                ...buildCursorTranscriptAndWatch(effRunning)
               };
             }
           } catch {
@@ -1875,24 +2326,11 @@ export class DaemonRuntime {
         try {
           const { cfg } = await this.loadSessionSmart(sessionId, cwd);
           const syncedCfg = this.mergeConfigWithTranscriptTruth(sessionId, cfg);
-          const {
-            transcript,
-            watching,
-            watchToken,
-            snapshotRev,
-            hasMoreHistory,
-            oldestLineIdx
-          } = buildCursorTranscriptAndWatch(runningNow);
           return {
             config: syncedCfg,
-            transcript,
             via: "acp",
             running: runningNow,
-            watching,
-            watchToken,
-            snapshotRev,
-            hasMoreHistory,
-            oldestLineIdx
+            ...buildCursorTranscriptAndWatch(runningNow)
           };
         } catch (err) {
           const meta = this.metaStore.get(sessionId);
@@ -1901,24 +2339,11 @@ export class DaemonRuntime {
             isCodexModel(meta.lastModel) ||
             this.codexTranscripts.readItems(sessionId).length > 0
           ) {
-            const {
-              transcript,
-              watching,
-              watchToken,
-              snapshotRev,
-              hasMoreHistory,
-              oldestLineIdx
-            } = buildCursorTranscriptAndWatch(runningNow);
             return {
               config: this.buildDesktopSessionConfig(sessionId),
-              transcript,
               via: "codex",
               running: runningNow,
-              watching,
-              watchToken,
-              snapshotRev,
-              hasMoreHistory,
-              oldestLineIdx
+              ...buildCursorTranscriptAndWatch(runningNow)
             };
           }
           throw err;
@@ -2783,6 +3208,7 @@ export class DaemonRuntime {
           snapshotRev,
           hasMoreHistory: watchRes.hasMoreHistory,
           oldestLineIdx: watchRes.oldestLineIdx,
+          serverTime: Date.now(),
           cursor: {
             byteOffset: watchRes.byteOffset,
             lineCount: watchRes.lineCount

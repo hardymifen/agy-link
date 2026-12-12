@@ -5,6 +5,7 @@ import { WebSocketServer } from "ws";
 import { loadRelayConfig, type RelayConfig } from "./config.js";
 import { PairingRegistry } from "./pairing.js";
 import { RelayHub } from "./hub.js";
+import { RateLimiter } from "./rate-limit.js";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -29,6 +30,31 @@ export interface RelayServerHandle {
   pairing: PairingRegistry;
   config: RelayConfig;
   close: () => Promise<void>;
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": "frame-ancestors 'none'"
+};
+
+function clientIp(req: http.IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const fwd = req.headers["x-forwarded-for"];
+    const first = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(",")[0]?.trim();
+    if (first) return first.slice(0, 64);
+  }
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+async function statFile(p: string): Promise<fs.Stats | null> {
+  try {
+    const st = await fs.promises.stat(p);
+    return st.isFile() ? st : null;
+  } catch {
+    return null;
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -91,10 +117,30 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
   const pairing = new PairingRegistry(config.pairTtlMs);
   const hub = new RelayHub(pairing);
   hub.startHeartbeat();
+  const pairLookupLimiter = new RateLimiter(config.pairLookupsPerMinute, 60_000);
 
   const base = config.basePath; // "" or "/agy"
+  const distRoot = path.resolve(config.pwaDistDir);
 
   const server = http.createServer((req, res) => {
+    // Nothing a client sends may take the process down.
+    handleRequest(req, res).catch(() => {
+      if (!res.headersSent) {
+        sendJson(res, 400, { ok: false, error: "Bad request" });
+      } else {
+        res.destroy();
+      }
+    });
+  });
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 15_000;
+
+  async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD" });
+      res.end();
+      return;
+    }
     const reqUrl = new URL(req.url ?? "/", "http://localhost");
     let pathname = reqUrl.pathname;
 
@@ -116,23 +162,32 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
         ok: true,
         service: "agy-link-relay",
         version: "0.1.0",
-        basePath: base || "/",
-        onlineDaemons: hub.getOnlineDaemonCount()
+        basePath: base || "/"
       });
       return;
     }
 
-    // Pairing code lookup (returns public metadata + ECDH public JWK only)
+    // Pairing code lookup. Rate limited per IP so the 6-digit space cannot be swept.
     if (req.method === "GET" && pathname.startsWith("/api/pair/")) {
+      if (!pairLookupLimiter.take(clientIp(req, config.trustProxy))) {
+        res.setHeader("Retry-After", "60");
+        sendJson(res, 429, { ok: false, error: "尝试次数过多，请稍后再试" });
+        return;
+      }
       const code = decodeURIComponent(pathname.slice("/api/pair/".length));
+      if (!/^[0-9A-Za-z]{4,16}$/.test(code)) {
+        sendJson(res, 404, { ok: false, error: "配对码无效或已过期" });
+        return;
+      }
       const entry = pairing.peek(code);
       if (!entry) {
         sendJson(res, 404, { ok: false, error: "配对码无效或已过期" });
         return;
       }
+      // The public key lets the phone bind its pairing proof to this computer before it
+      // claims the code. The device id stays private until the claim succeeds.
       sendJson(res, 200, {
         ok: true,
-        deviceId: entry.deviceId,
         deviceName: entry.deviceName,
         platform: entry.platform,
         publicJwk: entry.publicJwk,
@@ -152,7 +207,6 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
     }
 
     // Serve static PWA dist files
-    const distRoot = path.resolve(config.pwaDistDir);
     if (!fs.existsSync(distRoot)) {
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("AgyLink Relay running. Build apps/pwa to serve the PWA frontend.");
@@ -164,8 +218,8 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
     const insideDist =
       candidate === distRoot || candidate.startsWith(distRoot + path.sep);
 
-    const serveHtml = (htmlPath: string) => {
-      let html = fs.readFileSync(htmlPath, "utf8");
+    const serveHtml = async (htmlPath: string) => {
+      let html = await fs.promises.readFile(htmlPath, "utf8");
       if (base) {
         html = html
           .replaceAll('href="./', `href="${base}/`)
@@ -184,15 +238,16 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store, no-cache, must-revalidate",
         Pragma: "no-cache",
-        "X-Content-Type-Options": "nosniff"
+        ...SECURITY_HEADERS
       });
-      res.end(html);
+      res.end(req.method === "HEAD" ? undefined : html);
     };
 
-    if (insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    const fileStat = insideDist ? await statFile(candidate) : null;
+    if (fileStat) {
       const ext = path.extname(candidate).toLowerCase();
       if (ext === ".html") {
-        serveHtml(candidate);
+        await serveHtml(candidate);
         return;
       }
       const mime = MIME_TYPES[ext] ?? "application/octet-stream";
@@ -205,6 +260,7 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
           : "no-cache";
       const headers: Record<string, string> = {
         "Content-Type": mime,
+        "Content-Length": String(fileStat.size),
         "Cache-Control": cache,
         "X-Content-Type-Options": "nosniff"
       };
@@ -212,19 +268,44 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
         headers.Pragma = "no-cache";
       }
       res.writeHead(200, headers);
-      fs.createReadStream(candidate).pipe(res);
+      if (req.method === "HEAD") {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(candidate);
+      stream.on("error", () => res.destroy());
+      stream.pipe(res);
       return;
     }
 
     // SPA fallback (only for non-asset, non-API routes)
     const indexHtml = path.join(distRoot, "index.html");
-    if (!pathname.startsWith("/api/") && fs.existsSync(indexHtml)) {
-      serveHtml(indexHtml);
+    if (
+      !pathname.startsWith("/api/") &&
+      !pathname.startsWith("/assets/") &&
+      (await statFile(indexHtml))
+    ) {
+      await serveHtml(indexHtml);
       return;
     }
 
     sendJson(res, 404, { error: "Not found" });
-  });
+  }
+
+  /** Browsers always send Origin; the daemon and CLI tools do not. */
+  const originAllowed = (req: http.IncomingMessage): boolean => {
+    const origin = req.headers.origin;
+    if (!origin) return true;
+    if (config.allowedOrigins.includes(origin)) return true;
+    try {
+      const originHost = new URL(origin).host;
+      const fwdHost = req.headers["x-forwarded-host"];
+      const hosts = [req.headers.host, Array.isArray(fwdHost) ? fwdHost[0] : fwdHost];
+      return hosts.some((h) => typeof h === "string" && h === originHost);
+    } catch {
+      return false;
+    }
+  };
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -233,14 +314,36 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
 
   const expectedWsPath = `${base}/ws`;
   server.on("upgrade", (req, socket, head) => {
-    const reqUrl = new URL(req.url ?? "/", "http://localhost");
-    if (reqUrl.pathname !== expectedWsPath && reqUrl.pathname !== "/ws") {
-      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+    const reject = (status: string) => {
+      socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
+    };
+    socket.on("error", () => socket.destroy());
+    let wsPath: string;
+    try {
+      wsPath = new URL(req.url ?? "/", "http://localhost").pathname;
+    } catch {
+      reject("400 Bad Request");
+      return;
+    }
+    if (wsPath !== expectedWsPath && wsPath !== "/ws") {
+      reject("404 Not Found");
+      return;
+    }
+    if (!originAllowed(req)) {
+      reject("403 Forbidden");
+      return;
+    }
+    const ip = clientIp(req, config.trustProxy);
+    if (
+      hub.getSocketCount() >= config.maxConnections ||
+      hub.countSocketsForIp(ip) >= config.maxConnectionsPerIp
+    ) {
+      reject("503 Service Unavailable");
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      hub.attachSocket(ws);
+      hub.attachSocket(ws, ip);
     });
   });
 

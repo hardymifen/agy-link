@@ -103,12 +103,14 @@ export class AcpBridge {
       }
     });
 
-    proc.on("exit", (code, signal) => {
-      this.proc = null;
-      this.initialized = false;
+    const onGone = (reason: string) => {
+      if (this.proc === proc) {
+        this.proc = null;
+        this.initialized = false;
+      }
       for (const [id, p] of this.pending.entries()) {
         clearTimeout(p.timer);
-        p.reject(new Error(`agy acp exited (${code ?? signal})`));
+        p.reject(new Error(reason));
         this.pending.delete(id);
       }
       for (const [reqId, perm] of this.pendingPermissions.entries()) {
@@ -116,7 +118,15 @@ export class AcpBridge {
         perm.resolveChoice(null);
         this.pendingPermissions.delete(reqId);
       }
+    };
+    proc.on("exit", (code, signal) => onGone(`agy acp exited (${code ?? signal})`));
+    // A failed spawn (for example `agy` is not installed or not on PATH) is reported as an
+    // "error" event, with no "exit". Unhandled, it used to take the whole daemon down.
+    proc.on("error", (err) => {
+      console.warn(`[agy-link-daemon] could not run "${bin}": ${err.message}`);
+      onGone(`无法启动 agy（${err.message}）。请确认已安装 Antigravity CLI，或在配置中设置 agyBin`);
     });
+    proc.stdin.on("error", () => undefined);
 
     await this.rawRpc("initialize", {
       protocolVersion: 1,
