@@ -25,6 +25,11 @@ const QUOTA_CACHE_TTL_MS = 60_000;
 const HALF_HOUR_MS = 30 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SCAN_WINDOW_DAYS = 31;
+/** How long a usage request waits for the log scan before answering with what is known. */
+const DEFAULT_SCAN_WAIT_MS = 2500;
+const READ_CHUNK_BYTES = 1024 * 1024;
+/** Lines longer than this (inlined images, pasted files) carry no usage figures and are skipped. */
+const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 interface HalfHourBucket {
   bucketStartMs: number;
@@ -51,12 +56,101 @@ interface ParsedCodexRateLimits {
   secondary?: ParsedRateWindow | null;
 }
 
+interface CodexParseState {
+  currentModel: string;
+  prevIn: number;
+  prevOut: number;
+  prevCached: number;
+}
+
 interface CachedFileStats {
+  kind: "brain" | "codex";
   mtimeMs: number;
   size: number;
-  buckets: HalfHourBucket[];
+  /** Bytes already parsed: these logs only grow, so a later scan continues from here. */
+  offset: number;
+  bucketMap: Map<string, HalfHourBucket>;
+  codexState?: CodexParseState;
   latestRateLimits?: ParsedCodexRateLimits | null;
   latestRateLimitsTs?: number;
+}
+
+/**
+ * Feeds every line of `filePath` from byte `startOffset` on that contains one of `markers` to
+ * `onLine`, and returns the offset after the last complete line.
+ *
+ * The file is read in chunks without blocking the thread and without ever holding it in one
+ * string: session logs reach gigabytes, far past what a single string can hold.
+ */
+export async function scanLogLines(
+  filePath: string,
+  startOffset: number,
+  markers: string[],
+  onLine: (line: string) => void
+): Promise<number> {
+  const markerBytes = markers.map((m) => Buffer.from(m, "utf8"));
+  const wanted = (line: Buffer) => markerBytes.some((m) => line.includes(m));
+  const fh = await fs.promises.open(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    let pos = startOffset;
+    let consumed = startOffset;
+    let carry: Buffer[] = [];
+    let carryLen = 0;
+    let skipping = false;
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, 0, READ_CHUNK_BYTES, pos);
+      if (bytesRead === 0) break;
+      const chunk = buf.subarray(0, bytesRead);
+      let from = 0;
+      for (;;) {
+        const nl = chunk.indexOf(10, from);
+        if (nl < 0) break;
+        if (!skipping) {
+          const piece = chunk.subarray(from, nl);
+          const line = carryLen > 0 ? Buffer.concat([...carry, piece]) : piece;
+          if (line.length <= MAX_LINE_BYTES && wanted(line)) onLine(line.toString("utf8"));
+        }
+        carry = [];
+        carryLen = 0;
+        skipping = false;
+        from = nl + 1;
+        consumed = pos + from;
+      }
+      if (from < bytesRead && !skipping) {
+        carryLen += bytesRead - from;
+        if (carryLen > MAX_LINE_BYTES) {
+          carry = [];
+          carryLen = 0;
+          skipping = true;
+        } else {
+          carry.push(Buffer.from(chunk.subarray(from)));
+        }
+      }
+      pos += bytesRead;
+    }
+    // A last line without a newline counts only when it is a whole record; otherwise it is
+    // still being written and the next scan picks it up.
+    if (carryLen > 0 && !skipping) {
+      const tail = Buffer.concat(carry);
+      const text = tail.toString("utf8").trimEnd();
+      if (text.endsWith("}") && wanted(tail)) {
+        let whole = true;
+        try {
+          JSON.parse(text);
+        } catch {
+          whole = false;
+        }
+        if (whole) {
+          onLine(text);
+          consumed = pos;
+        }
+      }
+    }
+    return consumed;
+  } finally {
+    await fh.close();
+  }
 }
 
 export interface UsageCollectorOptions {
@@ -66,6 +160,8 @@ export interface UsageCollectorOptions {
   getCodexStatus: () => CodexRuntimeStatus;
   codexHome?: string;
   execUsage?: (agyBin: string) => Promise<string>;
+  /** How long `getUsage` waits for the log scan; the scan itself always runs to the end. */
+  scanWaitMs?: number;
 }
 
 function clampFraction(val: number): number {
@@ -315,30 +411,29 @@ export function normalizeUsageModel(
   return { modelId: baseId, modelName: baseId };
 }
 
-function collectCodexSessionFiles(codexHome: string): string[] {
+async function collectCodexSessionFiles(codexHome: string): Promise<string[]> {
   const sessionsRoot = path.join(codexHome, "sessions");
-  if (!fs.existsSync(sessionsRoot)) return [];
   const results: string[] = [];
 
-  const walk = (dir: string, depth: number) => {
+  const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > 5) return;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of entries) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
-        walk(full, depth + 1);
+        await walk(full, depth + 1);
       } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
         results.push(full);
       }
     }
   };
 
-  walk(sessionsRoot, 0);
+  await walk(sessionsRoot, 0);
   return results;
 }
 
@@ -375,6 +470,7 @@ export class UsageCollector {
   private cachedAgyError: string | undefined;
   private inFlightQuota: Promise<void> | null = null;
   private readonly fileCache = new Map<string, CachedFileStats>();
+  private scanInFlight: Promise<void> | null = null;
 
   constructor(private readonly options: UsageCollectorOptions) {}
 
@@ -464,32 +560,29 @@ export class UsageCollector {
     await work;
   }
 
-  private parseBrainFile(
+  /** Parses what was appended to an Antigravity transcript since the cached offset. */
+  private async parseBrainFile(
     filePath: string,
-    mtimeMs: number,
-    knownModels: ModelOption[]
-  ): HalfHourBucket[] {
-    const bucketMap = new Map<string, HalfHourBucket>();
-    let raw = "";
-    try {
-      raw = fs.readFileSync(filePath, "utf8");
-    } catch {
-      return [];
-    }
+    st: { mtimeMs: number; size: number },
+    knownModels: ModelOption[],
+    previous: CachedFileStats | undefined
+  ): Promise<CachedFileStats> {
+    const resume = previous?.kind === "brain" && st.size >= previous.offset ? previous : undefined;
+    const bucketMap = resume ? resume.bucketMap : new Map<string, HalfHourBucket>();
+    const mtimeMs = st.mtimeMs;
 
-    for (const line of raw.split("\n")) {
-      if (!line.includes('"PLANNER_RESPONSE"')) continue;
+    const onLine = (line: string) => {
       let obj: Record<string, unknown>;
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
-        continue;
+        return;
       }
-      if (obj.type !== "PLANNER_RESPONSE") continue;
+      if (obj.type !== "PLANNER_RESPONSE") return;
       const inp = parseNumber(obj.input_tokens);
       const out = parseNumber(obj.output_tokens);
       const cached = parseNumber(obj.cache_read_tokens);
-      if (inp === 0 && out === 0 && cached === 0) continue;
+      if (inp === 0 && out === 0 && cached === 0) return;
 
       const tsMs = parseTimestampMs(obj.created_at ?? obj.timestamp, mtimeMs);
       const bucketStartMs = Math.floor(tsMs / HALF_HOUR_MS) * HALF_HOUR_MS;
@@ -516,51 +609,52 @@ export class UsageCollector {
           cachedReadTokens: cached
         });
       }
-    }
+    };
 
-    return Array.from(bucketMap.values());
+    let offset = resume?.offset ?? 0;
+    try {
+      offset = await scanLogLines(filePath, offset, ['"PLANNER_RESPONSE"'], onLine);
+    } catch {
+      // Unreadable right now: keep what was parsed and try again on the next change.
+    }
+    return { kind: "brain", mtimeMs: st.mtimeMs, size: st.size, offset, bucketMap };
   }
 
-  private parseCodexFile(
+  /** Parses what was appended to a Codex rollout log since the cached offset. */
+  private async parseCodexFile(
     filePath: string,
-    mtimeMs: number,
-    codexStatus: CodexRuntimeStatus
-  ): Pick<CachedFileStats, "buckets" | "latestRateLimits" | "latestRateLimitsTs"> {
-    const bucketMap = new Map<string, HalfHourBucket>();
-    let raw = "";
-    try {
-      raw = fs.readFileSync(filePath, "utf8");
-    } catch {
-      return { buckets: [] };
-    }
+    st: { mtimeMs: number; size: number },
+    codexStatus: CodexRuntimeStatus,
+    previous: CachedFileStats | undefined
+  ): Promise<CachedFileStats> {
+    const resume =
+      previous?.kind === "codex" && previous.codexState && st.size >= previous.offset
+        ? previous
+        : undefined;
+    const bucketMap = resume ? resume.bucketMap : new Map<string, HalfHourBucket>();
+    const state: CodexParseState = resume?.codexState ?? {
+      currentModel: codexStatus.configuredModel || "",
+      prevIn: 0,
+      prevOut: 0,
+      prevCached: 0
+    };
+    let latestRateLimits: ParsedCodexRateLimits | null = resume?.latestRateLimits ?? null;
+    let latestRateLimitsTs = resume?.latestRateLimitsTs ?? 0;
+    const mtimeMs = st.mtimeMs;
 
-    let currentModel = codexStatus.configuredModel || "";
-    let prevIn = 0;
-    let prevOut = 0;
-    let prevCached = 0;
-    let latestRateLimits: ParsedCodexRateLimits | null = null;
-    let latestRateLimitsTs = 0;
-
-    for (const line of raw.split("\n")) {
-      if (!line.trim()) continue;
-      const hasMetaOrTurn =
-        line.includes('"session_meta"') ||
-        line.includes('"turn_context"') ||
-        line.includes('"token_count"');
-      if (!hasMetaOrTurn) continue;
-
+    const onLine = (line: string) => {
       let obj: Record<string, unknown>;
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
-        continue;
+        return;
       }
 
       const topType = String(obj.type ?? "");
       const payload = (obj.payload ?? {}) as Record<string, unknown>;
       if (topType === "turn_context" && typeof payload.model === "string" && payload.model.trim()) {
-        currentModel = payload.model.trim();
-        continue;
+        state.currentModel = payload.model.trim();
+        return;
       }
 
       if (topType === "event_msg" && payload.type === "token_count") {
@@ -573,24 +667,25 @@ export class UsageCollector {
 
         const info = (payload.info ?? {}) as Record<string, unknown>;
         const tot = info.total_token_usage as Record<string, unknown> | undefined;
-        if (!tot || typeof tot !== "object") continue;
+        if (!tot || typeof tot !== "object") return;
 
         const curIn = parseNumber(tot.input_tokens);
         const curOut = parseNumber(tot.output_tokens);
         const curCached = parseNumber(tot.cached_input_tokens);
 
-        const dIn = curIn >= prevIn ? curIn - prevIn : curIn;
-        const dOut = curOut >= prevOut ? curOut - prevOut : curOut;
-        const dCached = curCached >= prevCached ? curCached - prevCached : curCached;
+        const dIn = curIn >= state.prevIn ? curIn - state.prevIn : curIn;
+        const dOut = curOut >= state.prevOut ? curOut - state.prevOut : curOut;
+        const dCached = curCached >= state.prevCached ? curCached - state.prevCached : curCached;
 
-        prevIn = curIn;
-        prevOut = curOut;
-        prevCached = curCached;
+        state.prevIn = curIn;
+        state.prevOut = curOut;
+        state.prevCached = curCached;
 
-        if (dIn === 0 && dOut === 0 && dCached === 0) continue;
+        if (dIn === 0 && dOut === 0 && dCached === 0) return;
 
         const uncachedIn = Math.max(0, dIn - dCached);
         const bucketStartMs = Math.floor(tsMs / HALF_HOUR_MS) * HALF_HOUR_MS;
+        const currentModel = state.currentModel;
         const modelLabel = currentModel ? `Codex (${currentModel})` : "Codex";
         const modelId = currentModel ? `${CODEX_MODEL_ID}:${currentModel}` : CODEX_MODEL_ID;
         const key = `${bucketStartMs}|codex|${modelId}`;
@@ -613,10 +708,26 @@ export class UsageCollector {
           });
         }
       }
-    }
+    };
 
+    let offset = resume?.offset ?? 0;
+    try {
+      offset = await scanLogLines(
+        filePath,
+        offset,
+        ['"session_meta"', '"turn_context"', '"token_count"'],
+        onLine
+      );
+    } catch {
+      // Unreadable right now: keep what was parsed and try again on the next change.
+    }
     return {
-      buckets: Array.from(bucketMap.values()),
+      kind: "codex",
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      offset,
+      bucketMap,
+      codexState: state,
       latestRateLimits,
       latestRateLimitsTs
     };
@@ -698,93 +809,92 @@ export class UsageCollector {
     };
   }
 
-  private collectLocalUsage(
-    nowMs: number,
-    knownModels: ModelOption[],
-    codexStatus: CodexRuntimeStatus
-  ): {
-    windows: ModelUsageReport["windows"];
-    latestCodexRateLimits: ParsedCodexRateLimits | null;
-  } {
-    const scanCutoffMs = nowMs - SCAN_WINDOW_DAYS * DAY_MS;
-    const seenPaths = new Set<string>();
-    const allBuckets: HalfHourBucket[] = [];
-    let latestCodexRateLimits: ParsedCodexRateLimits | null = null;
-    let latestCodexRateLimitsTs = -1;
+  /**
+   * Brings the per-file figures up to date. Only one scan runs at a time; callers share it.
+   * Nothing here blocks the thread: a multi-gigabyte log takes a while to read the first time,
+   * and the daemon keeps answering the phone meanwhile.
+   */
+  private scanLocalFiles(): Promise<void> {
+    if (this.scanInFlight) return this.scanInFlight;
+    const work = this.runScan()
+      .catch(() => undefined)
+      .finally(() => {
+        this.scanInFlight = null;
+      });
+    this.scanInFlight = work;
+    return work;
+  }
 
-    // 1. Scan Antigravity transcripts modified within 31 days
+  private async runScan(): Promise<void> {
+    const scanCutoffMs = Date.now() - SCAN_WINDOW_DAYS * DAY_MS;
+    const knownModels = this.options.getAvailableModels();
+    const codexStatus = this.options.getCodexStatus();
+    const seenPaths = new Set<string>();
+    const unchanged = (cached: CachedFileStats | undefined, st: fs.Stats) =>
+      Boolean(cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size);
+
+    // 1. Antigravity transcripts modified within 31 days
     const brainDir = this.options.getBrainDir();
-    if (brainDir && fs.existsSync(brainDir)) {
-      let dirs: fs.Dirent[] = [];
+    let dirs: fs.Dirent[] = [];
+    if (brainDir) {
       try {
-        dirs = fs.readdirSync(brainDir, { withFileTypes: true });
+        dirs = await fs.promises.readdir(brainDir, { withFileTypes: true });
       } catch {
         dirs = [];
       }
-      for (const ent of dirs) {
-        if (!ent.isDirectory() || !UUID_RE.test(ent.name)) continue;
-        const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-        let st: fs.Stats;
-        try {
-          st = fs.statSync(tPath);
-        } catch {
-          continue;
-        }
-        if (st.mtimeMs < scanCutoffMs) continue;
-        seenPaths.add(tPath);
-        const cached = this.fileCache.get(tPath);
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-          allBuckets.push(...cached.buckets);
-        } else {
-          const parsedBuckets = this.parseBrainFile(tPath, st.mtimeMs, knownModels);
-          this.fileCache.set(tPath, {
-            mtimeMs: st.mtimeMs,
-            size: st.size,
-            buckets: parsedBuckets
-          });
-          allBuckets.push(...parsedBuckets);
-        }
-      }
     }
-
-    // 2. Scan Codex rollout JSONLs modified within 31 days (plus newest for rate_limits)
-    const codexHome = this.getCodexHome();
-    const codexFiles = collectCodexSessionFiles(codexHome);
-    for (const cPath of codexFiles) {
+    for (const ent of dirs) {
+      if (!ent.isDirectory() || !UUID_RE.test(ent.name)) continue;
+      const tPath = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
       let st: fs.Stats;
       try {
-        st = fs.statSync(cPath);
+        st = await fs.promises.stat(tPath);
+      } catch {
+        continue;
+      }
+      if (st.mtimeMs < scanCutoffMs) continue;
+      seenPaths.add(tPath);
+      const cached = this.fileCache.get(tPath);
+      if (unchanged(cached, st)) continue;
+      this.fileCache.set(tPath, await this.parseBrainFile(tPath, st, knownModels, cached));
+    }
+
+    // 2. Codex rollout logs modified within 31 days
+    for (const cPath of await collectCodexSessionFiles(this.getCodexHome())) {
+      let st: fs.Stats;
+      try {
+        st = await fs.promises.stat(cPath);
       } catch {
         continue;
       }
       if (st.mtimeMs < scanCutoffMs) continue;
       seenPaths.add(cPath);
       const cached = this.fileCache.get(cPath);
-      let entry: CachedFileStats;
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        entry = cached;
-      } else {
-        const parsed = this.parseCodexFile(cPath, st.mtimeMs, codexStatus);
-        entry = {
-          mtimeMs: st.mtimeMs,
-          size: st.size,
-          buckets: parsed.buckets,
-          latestRateLimits: parsed.latestRateLimits,
-          latestRateLimitsTs: parsed.latestRateLimitsTs
-        };
-        this.fileCache.set(cPath, entry);
-      }
-      allBuckets.push(...entry.buckets);
-      if (entry.latestRateLimits && (entry.latestRateLimitsTs ?? 0) > latestCodexRateLimitsTs) {
-        latestCodexRateLimits = entry.latestRateLimits;
-        latestCodexRateLimitsTs = entry.latestRateLimitsTs ?? 0;
-      }
+      if (unchanged(cached, st)) continue;
+      this.fileCache.set(cPath, await this.parseCodexFile(cPath, st, codexStatus, cached));
     }
 
-    // Prune deleted/stale files from cache
+    // Forget files that were deleted or fell out of the window
     for (const key of this.fileCache.keys()) {
       if (!seenPaths.has(key)) {
         this.fileCache.delete(key);
+      }
+    }
+  }
+
+  /** Sums up what the scans have gathered so far. Cheap, and safe to call at any time. */
+  private summarizeLocalUsage(nowMs: number): {
+    windows: ModelUsageReport["windows"];
+    latestCodexRateLimits: ParsedCodexRateLimits | null;
+  } {
+    const allBuckets: HalfHourBucket[] = [];
+    let latestCodexRateLimits: ParsedCodexRateLimits | null = null;
+    let latestCodexRateLimitsTs = -1;
+    for (const entry of this.fileCache.values()) {
+      for (const b of entry.bucketMap.values()) allBuckets.push(b);
+      if (entry.latestRateLimits && (entry.latestRateLimitsTs ?? 0) > latestCodexRateLimitsTs) {
+        latestCodexRateLimits = entry.latestRateLimits;
+        latestCodexRateLimitsTs = entry.latestRateLimitsTs ?? 0;
       }
     }
 
@@ -849,19 +959,32 @@ export class UsageCollector {
     };
   }
 
+  /** Resolves when the log scan that is running (or a new one) has finished. For tests. */
+  async whenScanned(): Promise<void> {
+    await this.scanLocalFiles();
+  }
+
   async getUsage(force = false): Promise<ModelUsageReport> {
     await this.refreshAntigravityQuota(force);
 
+    // The scan always runs to the end; this request only waits a moment for it, and
+    // otherwise answers with the figures gathered so far.
+    const waitMs = this.options.scanWaitMs ?? DEFAULT_SCAN_WAIT_MS;
+    let waitTimer: NodeJS.Timeout | undefined;
+    const scanFinished = await Promise.race([
+      this.scanLocalFiles().then(() => true),
+      new Promise<boolean>((resolve) => {
+        waitTimer = setTimeout(() => resolve(false), waitMs);
+        waitTimer.unref?.();
+      })
+    ]);
+    if (waitTimer) clearTimeout(waitTimer);
+
     const nowMs = Date.now();
-    const knownModels = this.options.getAvailableModels();
     const codexStatus = this.options.getCodexStatus();
     const codexHome = this.getCodexHome();
 
-    const { windows, latestCodexRateLimits } = this.collectLocalUsage(
-      nowMs,
-      knownModels,
-      codexStatus
-    );
+    const { windows, latestCodexRateLimits } = this.summarizeLocalUsage(nowMs);
 
     const quotaGroups: ModelQuotaGroup[] = [...this.cachedAgyGroups];
     const codexGroup = this.buildCodexQuotaGroup(
@@ -878,6 +1001,7 @@ export class UsageCollector {
       quotaGroups,
       ...(this.cachedAgyNote ? { quotaNote: this.cachedAgyNote } : {}),
       ...(this.cachedAgyError ? { quotaError: this.cachedAgyError } : {}),
+      ...(scanFinished ? {} : { localScanPending: true }),
       windows
     };
   }

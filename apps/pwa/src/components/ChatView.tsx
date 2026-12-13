@@ -801,7 +801,7 @@ export function ChatView({
     if (!ta) return;
     ta.style.height = "auto";
     // ~6 lines at 17px / 22px line-height + vertical padding
-    ta.style.height = `${Math.min(ta.scrollHeight, 146)}px`;
+    ta.style.height = `${Math.min(ta.scrollHeight, 168)}px`;
   }, [text]);
 
   const runningSubagents = useMemo(
@@ -2312,13 +2312,13 @@ export function ChatView({
                     </div>
                   )}
                   {parsedSkills.cleanProse && (
-                    <div className="max-w-[80%] rounded-[20px] rounded-br-[6px] px-3.5 py-[7px] bg-[var(--ios-blue-fill)] text-white text-[17px] leading-[22px] whitespace-pre-wrap break-words select-text">
+                    <div className="max-w-[85%] rounded-[18px] rounded-br-[6px] px-3.5 py-2 bg-[var(--accent-soft)] text-[var(--label)] text-[15.5px] leading-[1.6] whitespace-pre-wrap break-words select-text">
                       {parsedSkills.segments.map((seg, si) =>
                         seg.type === "skill" ? (
                           <InlineSkillPill
                             key={`${seg.command.name}-${si}`}
                             command={seg.command}
-                            variant="on-blue"
+                            variant="neutral"
                             onInspect={setInspectingSkill}
                           />
                         ) : (
@@ -3601,7 +3601,7 @@ export function ChatView({
               )}
 
               {(activeDevice || draftParsedSkills.invoked.length > 0) && (
-                <div className="flex flex-wrap items-center gap-1.5 pb-1.5 pl-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 pb-2">
                   {activeDevice && (
                     <button
                       type="button"
@@ -3618,15 +3618,20 @@ export function ChatView({
                       }}
                       aria-expanded={modelPopoverOpen}
                       aria-label={`切换模型或执行权限，当前：${subtitleModel}`}
-                      className={`ios-press h-[26px] pl-2 pr-2 rounded-full text-[12.5px] font-medium text-[var(--label)] inline-flex items-center gap-1 max-w-full disabled:opacity-45 transition-colors ${
+                      className={`ios-press h-8 pl-2.5 pr-2 rounded-full text-[13px] font-medium text-[var(--label)] inline-flex items-center gap-1 max-w-full disabled:opacity-45 transition-colors ${
                         modelPopoverOpen ? "bg-[var(--fill-2)]" : "bg-[var(--fill-3)]"
                       }`}
                     >
                       <Sparkles className="w-3.5 h-3.5 text-[var(--ios-blue)] shrink-0" strokeWidth={2.1} />
                       <span className="truncate">{subtitleModel}</span>
-                      {effectivePolicy !== "auto" && (
-                        <span className="text-[var(--label-2)] shrink-0">· {policyLabel}</span>
-                      )}
+                      {/* Which permission mode is on is always in view, "auto" included. */}
+                      <span
+                        className={`shrink-0 ${
+                          effectivePolicy === "auto" ? "text-[var(--label-2)]" : "text-[var(--ios-orange)]"
+                        }`}
+                      >
+                        · {policyLabel}
+                      </span>
                       <ChevronDown
                         className={`w-3.5 h-3.5 text-[var(--label-3)] shrink-0 transition-transform duration-150 ${
                           modelPopoverOpen ? "rotate-180" : ""
@@ -3645,7 +3650,7 @@ export function ChatView({
                             ? `当前上下文窗口：${formatCompactTokens(sessionConfig.contextUsage.used)} / ${formatCompactTokens(sessionConfig.contextUsage.size)}`
                             : `当前上下文用量：${formatCompactTokens(sessionConfig.contextUsage.used)}`
                         }
-                        className="h-[26px] px-2 rounded-full bg-[var(--fill-4)] text-[11.5px] tabular-nums text-[var(--label-2)] inline-flex items-center shrink-0"
+                        className="h-8 px-2.5 rounded-full bg-[var(--fill-4)] text-[12.5px] tabular-nums text-[var(--label-2)] inline-flex items-center shrink-0"
                       >
                         {typeof sessionConfig.contextUsage.size === "number" &&
                         sessionConfig.contextUsage.size > 0
@@ -3671,7 +3676,7 @@ export function ChatView({
                 }}
               />
               {images.length > 0 && (
-                <div className="flex gap-2 overflow-x-auto no-scrollbar pb-2 pt-1 pl-11">
+                <div className="flex gap-2 overflow-x-auto no-scrollbar pb-2 pt-1 pl-12">
                   {images.map((img, i) => (
                     <div key={i} className="relative shrink-0">
                       <img
@@ -3693,7 +3698,7 @@ export function ChatView({
               )}
 
               {attachments.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 pb-1.5 pt-0.5 pl-11">
+                <div className="flex flex-wrap gap-1.5 pb-2 pt-0.5 pl-12">
                   {attachments.map((att) => (
                     <span
                       key={att.name}
@@ -3751,7 +3756,7 @@ export function ChatView({
                   }}
                   aria-label={attachOpen ? "收起附件面板" : "添加图片、引用文件或快捷指令"}
                   aria-expanded={attachOpen}
-                  className="ios-press w-[34px] h-[34px] mb-[1px] rounded-full bg-[var(--fill-3)] text-[var(--label-2)] flex items-center justify-center shrink-0"
+                  className="ios-press w-10 h-10 rounded-full bg-[var(--fill-3)] text-[var(--label-2)] flex items-center justify-center shrink-0"
                 >
                   <Plus
                     className={`w-5 h-5 transition-transform duration-200 ${
@@ -3761,7 +3766,7 @@ export function ChatView({
                   />
                 </button>
 
-                <div className="flex-1 min-w-0 rounded-[22px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--separator)] flex items-end">
+                <div className="flex-1 min-w-0 rounded-[20px] bg-[var(--bg-grouped-2)] ring-1 ring-inset ring-[var(--border-strong)] focus-within:ring-[1.5px] focus-within:ring-[var(--ios-blue)] flex items-end transition-shadow">
                   <textarea
                     ref={textareaRef}
                     rows={1}
@@ -3818,10 +3823,11 @@ export function ChatView({
                             : "电脑离线，等待重连..."
                         : "请先绑定电脑"
                     }
-                    className="flex-1 min-w-0 pl-3.5 pr-1 py-[7px] bg-transparent text-[17px] leading-[22px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none min-h-[36px] max-h-[146px] focus:outline-none"
+                    className="flex-1 min-w-0 px-3.5 py-[9px] bg-transparent text-[16px] leading-[22px] text-[var(--label)] placeholder:text-[var(--label-2)] resize-none min-h-[40px] max-h-[168px] focus:outline-none"
                   />
+                </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0 p-[3px]">
+                <div className="flex items-center gap-1.5 shrink-0">
                     {/*
                       One primary button, always the same size and in the same place. What a
                       tap will do (send, queue, answer, side question) is shown by its icon and
@@ -3836,18 +3842,18 @@ export function ChatView({
                         title={primaryAction.label}
                         aria-label={primaryAction.label}
                         data-action={primaryAction.kind}
-                        className={`ios-press w-[30px] h-[30px] rounded-full text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop ${
+                        className={`ios-press w-10 h-10 rounded-full text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop ${
                           primaryAction.kind === "side"
                             ? "bg-[var(--ios-indigo)]"
                             : "bg-[var(--ios-blue)]"
                         }`}
                       >
                         {primaryAction.kind === "side" ? (
-                          <GitBranch className="w-[15px] h-[15px]" strokeWidth={2.4} />
+                          <GitBranch className="w-[18px] h-[18px]" strokeWidth={2.3} />
                         ) : primaryAction.kind === "queue" ? (
-                          <ListPlus className="w-[17px] h-[17px]" strokeWidth={2.3} />
+                          <ListPlus className="w-[20px] h-[20px]" strokeWidth={2.2} />
                         ) : (
-                          <ArrowUp className="w-[18px] h-[18px]" strokeWidth={2.6} />
+                          <ArrowUp className="w-[21px] h-[21px]" strokeWidth={2.5} />
                         )}
                       </button>
                     )}
@@ -3857,9 +3863,9 @@ export function ChatView({
                         onClick={() => void onCancelTurn()}
                         title="中途打断"
                         aria-label="中途打断"
-                        className="ios-press w-[30px] h-[30px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
+                        className="ios-press w-10 h-10 rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
                       >
-                        <Square className="w-3 h-3" fill="currentColor" strokeWidth={0} />
+                        <Square className="w-3.5 h-3.5" fill="currentColor" strokeWidth={0} />
                       </button>
                     ) : primaryAction ? null : (
                       <button
@@ -3874,12 +3880,12 @@ export function ChatView({
                               : "语音输入（本地离线转文字）"
                         }
                         aria-label="语音输入"
-                        className={`ios-press w-[30px] h-[30px] rounded-full flex items-center justify-center disabled:opacity-80 ${
+                        className={`ios-press w-10 h-10 rounded-full flex items-center justify-center disabled:opacity-80 ${
                           voiceState === "recording"
                             ? "bg-[var(--ios-red)] text-white animate-pulse"
                             : voiceState === "transcribing"
-                              ? "text-[var(--ios-blue)]"
-                              : "text-[var(--label-2)]"
+                              ? "bg-[var(--fill-3)] text-[var(--ios-blue)]"
+                              : "bg-[var(--fill-3)] text-[var(--label-2)]"
                         }`}
                       >
                         {voiceState === "transcribing" ? (
@@ -3891,7 +3897,6 @@ export function ChatView({
                         )}
                       </button>
                     )}
-                  </div>
                 </div>
               </div>
             </div>

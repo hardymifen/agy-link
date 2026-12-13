@@ -232,6 +232,72 @@ export function assertSafePath(
   return realTarget;
 }
 
+interface WalkedEntry {
+  name: string;
+  relativePath: string;
+  path: string;
+  type: "dir" | "file";
+}
+
+const SEARCH_MAX_DEPTH = 10;
+const SEARCH_MAX_ENTRIES = 12_000;
+/** A walk is reused for this long: one per keystroke would re-read the whole project each time. */
+const SEARCH_WALK_TTL_MS = 15_000;
+
+/** Ranking shared by the blocking and the non-blocking file search. */
+function buildFileScorer(rawQuery: string): {
+  isDirPrefixQuery: boolean;
+  dirPrefix: string;
+  score: (name: string, relPath: string, type: "dir" | "file") => number | null;
+} {
+  const query = rawQuery.trim().toLowerCase().replace(/\\/g, "/").replace(/^\/+/, "");
+  const isDirPrefixQuery = query.endsWith("/") && query.length > 1;
+  const dirPrefix = isDirPrefixQuery ? query : "";
+  const queryParts = query.split("/").filter(Boolean);
+  const score = (name: string, relPath: string, type: "dir" | "file"): number | null => {
+    if (!query) {
+      const depth = relPath.split("/").length;
+      return 100 - depth * 12 + (type === "file" ? 4 : 0);
+    }
+    const nameLow = name.toLowerCase();
+    const relLow = relPath.toLowerCase();
+
+    if (isDirPrefixQuery) {
+      if (!relLow.startsWith(dirPrefix) || relLow.length <= dirPrefix.length) {
+        return null;
+      }
+      const remainder = relLow.slice(dirPrefix.length);
+      const relDepth = remainder.split("/").length;
+      return 900 - relDepth * 40 + (type === "dir" ? 4 : 0) - remainder.length * 0.05;
+    }
+
+    if (nameLow === query) return 1000 - relPath.length * 0.1;
+    if (nameLow.startsWith(query)) return 860 - relPath.length * 0.1;
+    if (relLow === query) return 840;
+    if (relLow.startsWith(query)) return 810 - relPath.length * 0.1;
+    if (nameLow.includes(query)) return 700 - nameLow.indexOf(query) * 2 - relPath.length * 0.1;
+    if (relLow.includes(query)) return 560 - relLow.indexOf(query) - relPath.length * 0.1;
+
+    if (queryParts.length > 1) {
+      let cursor = 0;
+      let allMatched = true;
+      for (const part of queryParts) {
+        const idx = relLow.indexOf(part, cursor);
+        if (idx < 0) {
+          allMatched = false;
+          break;
+        }
+        cursor = idx + part.length;
+      }
+      if (allMatched) {
+        return 440 - relPath.length * 0.1;
+      }
+    }
+    return null;
+  };
+  return { isDirPrefixQuery, dirPrefix, score };
+}
+
 export class WorkspaceService {
   constructor(private getRoots: () => string[]) {}
 
@@ -300,10 +366,8 @@ export class WorkspaceService {
     }
 
     const cappedLimit = Math.max(1, Math.min(limit, 120));
-    const query = rawQuery.trim().toLowerCase().replace(/\\/g, "/").replace(/^\/+/, "");
-    const isDirPrefixQuery = query.endsWith("/") && query.length > 1;
-    const dirPrefix = isDirPrefixQuery ? query : "";
-    const queryParts = query.split("/").filter(Boolean);
+    const scorer = buildFileScorer(rawQuery);
+    const { isDirPrefixQuery, dirPrefix } = scorer;
     const maxDepth = 10;
     const maxCandidates = 12_000;
 
@@ -311,47 +375,7 @@ export class WorkspaceService {
     const visitedRealDirs = new Set<string>([safeRoot]);
     let visited = 0;
 
-    const scoreCandidate = (name: string, relPath: string, type: "dir" | "file"): number | null => {
-      if (!query) {
-        const depth = relPath.split("/").length;
-        return 100 - depth * 12 + (type === "file" ? 4 : 0);
-      }
-      const nameLow = name.toLowerCase();
-      const relLow = relPath.toLowerCase();
-
-      if (isDirPrefixQuery) {
-        if (!relLow.startsWith(dirPrefix) || relLow.length <= dirPrefix.length) {
-          return null;
-        }
-        const remainder = relLow.slice(dirPrefix.length);
-        const relDepth = remainder.split("/").length;
-        return 900 - relDepth * 40 + (type === "dir" ? 4 : 0) - remainder.length * 0.05;
-      }
-
-      if (nameLow === query) return 1000 - relPath.length * 0.1;
-      if (nameLow.startsWith(query)) return 860 - relPath.length * 0.1;
-      if (relLow === query) return 840;
-      if (relLow.startsWith(query)) return 810 - relPath.length * 0.1;
-      if (nameLow.includes(query)) return 700 - nameLow.indexOf(query) * 2 - relPath.length * 0.1;
-      if (relLow.includes(query)) return 560 - relLow.indexOf(query) - relPath.length * 0.1;
-
-      if (queryParts.length > 1) {
-        let cursor = 0;
-        let allMatched = true;
-        for (const part of queryParts) {
-          const idx = relLow.indexOf(part, cursor);
-          if (idx < 0) {
-            allMatched = false;
-            break;
-          }
-          cursor = idx + part.length;
-        }
-        if (allMatched) {
-          return 440 - relPath.length * 0.1;
-        }
-      }
-      return null;
-    };
+    const scoreCandidate = scorer.score;
 
     const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [
       { dir: safeRoot, relPrefix: "", depth: 0 }
@@ -449,6 +473,129 @@ export class WorkspaceService {
     });
 
     return candidates.slice(0, cappedLimit).map((c) => c.entry);
+  }
+
+  private walkCache = new Map<string, { at: number; entries: Promise<WalkedEntry[]> }>();
+
+  /**
+   * Same results as `searchFiles`, without holding up the thread: the folders are read
+   * asynchronously, one walk serves the keystrokes that follow it, and only the entries that
+   * are returned get their size looked up.
+   */
+  async searchFilesAsync(
+    rootDir: string,
+    rawQuery: string,
+    limit = 60
+  ): Promise<WorkspaceSearchEntry[]> {
+    const allowedRoots = this.getAllowedRoots();
+    const safeRoot = assertSafePath(rootDir, allowedRoots);
+    if (!(await fs.promises.stat(safeRoot)).isDirectory()) {
+      throw new Error("Not a directory");
+    }
+    const cappedLimit = Math.max(1, Math.min(limit, 120));
+    const scorer = buildFileScorer(rawQuery);
+
+    // A "src/components/" query only descends into matching folders, so it gets its own walk.
+    const cacheKey = `${safeRoot}\n${scorer.dirPrefix}\n${allowedRoots.join("|")}`;
+    const now = Date.now();
+    for (const [key, hit] of this.walkCache) {
+      if (now - hit.at > SEARCH_WALK_TTL_MS) this.walkCache.delete(key);
+    }
+    let walk = this.walkCache.get(cacheKey);
+    if (!walk) {
+      walk = { at: now, entries: this.walkTree(safeRoot, allowedRoots, scorer.dirPrefix) };
+      this.walkCache.set(cacheKey, walk);
+      walk.entries.catch(() => this.walkCache.delete(cacheKey));
+    }
+    const entries = await walk.entries;
+
+    const ranked: Array<{ entry: WalkedEntry; score: number }> = [];
+    for (const entry of entries) {
+      const sc = scorer.score(entry.name, entry.relativePath, entry.type);
+      if (sc === null) continue;
+      ranked.push({
+        entry,
+        score: entry.type === "dir" && !scorer.isDirPrefixQuery ? sc - 5 : sc
+      });
+    }
+    ranked.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.entry.relativePath.localeCompare(b.entry.relativePath);
+    });
+
+    const out: WorkspaceSearchEntry[] = [];
+    for (const { entry } of ranked.slice(0, cappedLimit)) {
+      if (entry.type === "dir") {
+        out.push({ ...entry });
+        continue;
+      }
+      try {
+        out.push({ ...entry, size: (await fs.promises.stat(entry.path)).size });
+      } catch {
+        // Deleted since the walk: leave it out.
+      }
+    }
+    return out;
+  }
+
+  private async walkTree(
+    safeRoot: string,
+    allowedRoots: string[],
+    dirPrefix: string
+  ): Promise<WalkedEntry[]> {
+    const found: WalkedEntry[] = [];
+    const visitedRealDirs = new Set<string>([safeRoot]);
+    const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [
+      { dir: safeRoot, relPrefix: "", depth: 0 }
+    ];
+    while (queue.length > 0 && found.length < SEARCH_MAX_ENTRIES) {
+      const current = queue.shift()!;
+      let dirents: fs.Dirent[];
+      try {
+        dirents = await fs.promises.readdir(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const d of dirents) {
+        if (found.length >= SEARCH_MAX_ENTRIES) break;
+        if (d.name === ".DS_Store" || d.name === ".cache") continue;
+        const fullPath = path.join(current.dir, d.name);
+        if (isSensitivePath(fullPath)) continue;
+        const relPath = current.relPrefix ? `${current.relPrefix}/${d.name}` : d.name;
+        try {
+          let isDir = d.isDirectory();
+          let isFile = d.isFile();
+          let resolvedReal: string | null = null;
+          if (d.isSymbolicLink()) {
+            // Links are followed only when they stay inside the allowed folders.
+            resolvedReal = assertSafePath(fullPath, allowedRoots);
+            const st = await fs.promises.stat(resolvedReal);
+            isDir = st.isDirectory();
+            isFile = st.isFile();
+          }
+          if (isDir) {
+            if (IGNORED_DIRS.has(d.name)) continue;
+            const relLowSlash = `${relPath.toLowerCase()}/`;
+            if (dirPrefix && !relLowSlash.startsWith(dirPrefix) && !dirPrefix.startsWith(relLowSlash)) {
+              continue;
+            }
+            found.push({ name: d.name, relativePath: relPath, path: fullPath, type: "dir" });
+            if (current.depth + 1 < SEARCH_MAX_DEPTH) {
+              const realDir = resolvedReal ?? (await fs.promises.realpath(fullPath));
+              if (!visitedRealDirs.has(realDir)) {
+                visitedRealDirs.add(realDir);
+                queue.push({ dir: fullPath, relPrefix: relPath, depth: current.depth + 1 });
+              }
+            }
+          } else if (isFile) {
+            found.push({ name: d.name, relativePath: relPath, path: fullPath, type: "file" });
+          }
+        } catch {
+          // skip unreadable or outside-workspace symlink entry
+        }
+      }
+    }
+    return found;
   }
 
   readFile(filePath: string, maxBytes = 512 * 1024): {

@@ -259,6 +259,10 @@ export class SessionMetaStore {
       ...patch,
       sessionId
     };
+    // Remember what "plan" replaced, so approving the plan can put it back.
+    if (patch.execPolicy === "plan" && prev.execPolicy && prev.execPolicy !== "plan") {
+      next.execPolicyBeforePlan = prev.execPolicy;
+    }
     this.map.set(sessionId, next);
     this.persist();
     return next;

@@ -999,7 +999,7 @@ export function SwipeableRow({
             if (offset !== 0) settle(0);
           }
         }}
-        className="relative bg-[var(--bg-grouped-2)]"
+        className="relative bg-[var(--bg-grouped)]"
         style={{
           transform: `translateX(${offset}px)`,
           transition: animating ? "transform 320ms var(--ease-ios)" : "none",

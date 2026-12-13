@@ -401,6 +401,7 @@ export function App() {
   const overviewReqSeqRef = useRef(0);
   const sessionLoadSeqRef = useRef(0);
   const usageReqSeqRef = useRef(0);
+  const usagePendingRetriesRef = useRef(0);
   const modelUsageRef = useRef<ModelUsageReport | null>(null);
   modelUsageRef.current = modelUsage;
   const usageOpenRef = useRef(false);
@@ -1351,6 +1352,17 @@ export function App() {
       setModelUsage(res);
       setUsageError(null);
       saveCachedDevice(devId, { modelUsage: res });
+      // The computer was still reading its logs: ask again shortly for the complete figures.
+      if (res.localScanPending && usagePendingRetriesRef.current < 6) {
+        usagePendingRetriesRef.current += 1;
+        window.setTimeout(() => {
+          if (usageReqSeqRef.current === reqSeq && activeDeviceIdRef.current === devId) {
+            void fetchModelUsage(devId, false, false);
+          }
+        }, 4000);
+      } else if (!res.localScanPending) {
+        usagePendingRetriesRef.current = 0;
+      }
     } catch (err) {
       if (usageReqSeqRef.current !== reqSeq || activeDeviceIdRef.current !== devId) {
         return;
@@ -3008,12 +3020,17 @@ export function App() {
       sessionConfigRef.current?.execPolicy === "plan" &&
       parseApprovalMessage(text) !== null
     ) {
-      const nextCfg: SessionConfigState = {
-        ...sessionConfigRef.current,
-        execPolicy: "auto"
-      };
-      sessionConfigRef.current = nextCfg;
-      setSessionConfig(nextCfg);
+      // The computer puts back the mode used before planning and announces it; show it at once
+      // when this phone already knows which one that is.
+      const back = currentSummary?.meta.execPolicyBeforePlan;
+      if (back && back !== "plan") {
+        const nextCfg: SessionConfigState = {
+          ...sessionConfigRef.current,
+          execPolicy: back
+        };
+        sessionConfigRef.current = nextCfg;
+        setSessionConfig(nextCfg);
+      }
     }
 
     const userMsgId = `user-${Date.now()}`;

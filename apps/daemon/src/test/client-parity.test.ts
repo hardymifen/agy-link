@@ -187,10 +187,11 @@ test("scanInstalledSkills discovers project-scoped skills, contrib skills, and s
       "---\nname: linked-helper\ndescription: Symlinked skill helper\n---\n",
       "utf8"
     );
+    // A junction on Windows: unlike a symlink it needs no administrator rights there.
     fs.symlinkSync(
       externalSkill,
       path.join(geminiDir, "config", "skills", "linked-helper"),
-      "dir"
+      process.platform === "win32" ? "junction" : "dir"
     );
     fs.writeFileSync(
       path.join(projSkillDir, "SKILL.md"),
@@ -244,6 +245,13 @@ test("WorkspaceService supports recursive searchFiles, tail log preview, and unt
     const pathQueryHits = ws.searchFiles(repo, "comp/chat");
     assert.equal(pathQueryHits[0]?.relativePath, "src/components/ChatView.tsx");
 
+    // The non-blocking search the phone uses returns the same entries in the same order.
+    for (const q of ["chat", "comp/chat", "src/", "", "index", "nothing-like-this"]) {
+      assert.deepEqual(await ws.searchFilesAsync(repo, q), ws.searchFiles(repo, q), `query "${q}"`);
+    }
+    // Credential files stay hidden in both.
+    assert.equal((await ws.searchFilesAsync(repo, ".env")).length, 0);
+
     // Tail preview reads the latest bytes of a growing log file instead of freezing at byte 0
     const logPath = path.join(repo, "task.log");
     const logLines = Array.from({ length: 400 }, (_, i) => `line-${String(i + 1).padStart(4, "0")}: progress output`).join("\n") + "\n";
@@ -262,7 +270,27 @@ test("WorkspaceService supports recursive searchFiles, tail log preview, and unt
     // gitDiff includes untracked text files (including Chinese & space filenames) and blocks symlinks + sensitive .env.local
     const outsideSecret = path.join(tmp, "outside-secret.txt");
     fs.writeFileSync(outsideSecret, "OUTSIDE_SECRET_PAYLOAD=999\n", "utf8");
-    fs.symlinkSync(outsideSecret, path.join(repo, "src", "sneaky-link.ts"));
+    try {
+      fs.symlinkSync(outsideSecret, path.join(repo, "src", "sneaky-link.ts"));
+    } catch (err) {
+      // Windows refuses file symlinks without administrator rights or Developer Mode; the
+      // folder link below covers the same rule there.
+      if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+    }
+    const outsideDir = path.join(tmp, "outside-dir");
+    fs.mkdirSync(outsideDir);
+    fs.writeFileSync(path.join(outsideDir, "leak.ts"), "OUTSIDE_DIR_PAYLOAD=1\n", "utf8");
+    fs.symlinkSync(
+      outsideDir,
+      path.join(repo, "src", "linked-out"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    assert.deepEqual(ws.searchFiles(repo, "leak"), []);
+    assert.deepEqual(await ws.searchFilesAsync(repo, "leak"), []);
+    assert.equal(
+      ws.listTree(path.join(repo, "src")).some((e) => e.name === "linked-out"),
+      false
+    );
     fs.writeFileSync(path.join(repo, "src", "中文 方案.md"), "# 架构说明\n", "utf8");
 
     execFileSync("git", ["init"], { cwd: repo, stdio: "ignore" });
@@ -280,6 +308,7 @@ test("WorkspaceService supports recursive searchFiles, tail log preview, and unt
     assert.match(diffRes.diff, /\+# 架构说明/);
     assert.doesNotMatch(diffRes.diff, /SECRET=nope/);
     assert.doesNotMatch(diffRes.diff, /OUTSIDE_SECRET_PAYLOAD/);
+    assert.doesNotMatch(diffRes.diff, /OUTSIDE_DIR_PAYLOAD/);
     assert.doesNotMatch(diffRes.diff, /sneaky-link\.ts/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -768,7 +797,7 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
     await runtime.start({ disableAcp: true });
     try {
       const priv = runtime as unknown as {
-        config: { workspaceRoots: string[]; defaultCwd: string };
+        config: { workspaceRoots: string[]; defaultCwd: string; defaultExecPolicy: string };
         metaStore: SessionMetaStore;
         codexTranscripts: CodexTranscriptStore;
         prepareInteractivePrompt: (sid: string, raw: string) => string;
@@ -803,7 +832,8 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
       assert.match(bridged, /token-refresh\.ts/);
       assert.equal(cleanUserInput(bridged), "请按刚才定位的原因修复");
 
-      // Approving plan automatically transitions execPolicy from "plan" to "auto"
+      // Approving a plan leaves "plan" for the mode the session used before it, never straight
+      // to "auto": with nothing remembered that is the configured default.
       let sentPromptText = "";
       priv.sendPromptSmart = async (_sid, inp) => {
         sentPromptText = inp.text;
@@ -816,8 +846,30 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
         text: proceedMsg,
         cwd: projDir
       });
-      assert.equal(priv.metaStore.get(sidDiskOnly).execPolicy, "auto");
+      assert.equal(priv.metaStore.get(sidDiskOnly).execPolicy, priv.config.defaultExecPolicy);
+      assert.notEqual(priv.config.defaultExecPolicy, "plan");
       assert.doesNotMatch(sentPromptText, /只读规划 \(Plan\)/);
+
+      // A session that asked before every command goes back to asking.
+      priv.metaStore.update(sidDiskOnly, { execPolicy: "ask" });
+      priv.metaStore.update(sidDiskOnly, { execPolicy: "plan" });
+      assert.equal(priv.metaStore.get(sidDiskOnly).execPolicyBeforePlan, "ask");
+      await priv.dispatchRpc("session.prompt", {
+        sessionId: sidDiskOnly,
+        text: proceedMsg,
+        cwd: projDir
+      });
+      assert.equal(priv.metaStore.get(sidDiskOnly).execPolicy, "ask");
+
+      // And one that ran everything automatically goes back to that.
+      priv.metaStore.update(sidDiskOnly, { execPolicy: "auto" });
+      priv.metaStore.update(sidDiskOnly, { execPolicy: "plan" });
+      await priv.dispatchRpc("session.prompt", {
+        sessionId: sidDiskOnly,
+        text: proceedMsg,
+        cwd: projDir
+      });
+      assert.equal(priv.metaStore.get(sidDiskOnly).execPolicy, "auto");
 
       // Ordinary messages in "auto" mode without active Q&A stay 100% clean (zero <AGY_LINK_CHANNEL> tail)
       const sidClean = "67676767-6767-4676-8676-676767676767";

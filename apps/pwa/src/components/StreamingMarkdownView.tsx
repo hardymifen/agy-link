@@ -119,17 +119,26 @@ export function StreamingMarkdownView({
   return (
     <div className="space-y-1.5">
       {visibleContent && (
-        <div className="md-split">
+        <div className={isStreaming || isAnimating ? "md-split md-streaming" : "md-split"}>
           {pieces.map((piece, i) => (
             <MarkdownView key={i} content={piece} onOpenFile={onOpenFile} />
           ))}
         </div>
       )}
-      {(isStreaming || isAnimating) && (
-        <div className="flex items-center justify-between gap-2 text-[13px] text-[var(--label-3)] pt-0.5">
+      {/* With text on screen the blinking caret says it is still arriving; words are only
+          needed before the first of it shows, and the skip button when a lot is held back. */}
+      {(isStreaming || isAnimating) && (!visibleContent || content.length - effectiveLen > 180) && (
+        <div
+          className="flex items-center justify-between gap-2 text-[13px] text-[var(--label-2)] pt-0.5"
+          aria-live="polite"
+        >
           <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block w-[3px] h-[17px] bg-[var(--ios-blue)] animate-pulse rounded-full" />
-            <span>{isAnimating ? "正在流式输出..." : "正在生成回复..."}</span>
+            {!visibleContent && (
+              <>
+                <span className="inline-block w-[3px] h-[17px] bg-[var(--ios-blue)] animate-pulse rounded-full" />
+                <span>正在生成回复…</span>
+              </>
+            )}
           </span>
           {isAnimating && content.length - effectiveLen > 180 && (
             <button

@@ -94,6 +94,8 @@ export interface SessionMeta {
   pinned?: boolean;
   archived?: boolean;
   execPolicy?: ExecPolicy;
+  /** The policy in force before the session entered "plan", restored when the plan is approved. */
+  execPolicyBeforePlan?: ExecPolicy;
   projectName?: string;
   projectPath?: string;
   totalTokens?: number;
@@ -395,6 +397,8 @@ export interface ModelUsageReport {
   quotaGroups: ModelQuotaGroup[];
   quotaNote?: string;
   quotaError?: string;
+  /** The computer is still reading its usage logs: the figures below are not complete yet. */
+  localScanPending?: boolean;
   windows: {
     today: ModelUsageWindowSummary;
     week: ModelUsageWindowSummary;
