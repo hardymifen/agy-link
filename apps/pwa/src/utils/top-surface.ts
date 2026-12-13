@@ -1,3 +1,5 @@
+import { notifyNativeTopColor } from "./native-bridge";
+
 export type TopOverlayKind = "sheet" | "drawer-full" | "slideover-dim" | "lightbox";
 export type BaseTopColor = "#ffffff" | "#f4f6fa" | "#0b0e14";
 
@@ -81,6 +83,7 @@ export function applyTopSurfaceColors(
   if (document.body && document.body.style.backgroundColor !== effectiveHex) {
     document.body.style.backgroundColor = effectiveHex;
   }
+  notifyNativeTopColor(effectiveHex);
 
   const existingMetas = Array.from(
     document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')

@@ -1,0 +1,103 @@
+name: Build iOS Native Shell IPA
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/ios/**"
+      - ".github/workflows/build-ios-ipa.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Compile iOS Native Shell & Publish IPA
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        working-directory: apps/ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release iOS app (arm64 device target)
+        working-directory: apps/ios
+        run: |
+          xcodebuild \
+            -project AgyLink.xcodeproj \
+            -scheme AgyLink \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Package Payload into AgyLink-iOS.ipa and complete Xcode source bundle
+        working-directory: apps/ios
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/AgyLink.app"
+          test -d "$APP_PATH"
+          rm -rf dist Payload AgyLink-iOS-Source
+          mkdir -p dist Payload AgyLink-iOS-Source
+          cp -R "$APP_PATH" Payload/AgyLink.app
+          ditto -c -k --sequesterRsrc --keepParent Payload dist/AgyLink-iOS.ipa
+          rm -rf Payload
+          cp -R AgyLink.xcodeproj Sources Assets.xcassets Info.plist project.yml README.md AgyLink-iOS-Source/
+          ditto -c -k --sequesterRsrc --keepParent AgyLink-iOS-Source dist/AgyLink-iOS-Source.zip
+          rm -rf AgyLink-iOS-Source
+          ls -lh dist/
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgyLink-iOS-IPA
+          path: |
+            apps/ios/dist/AgyLink-iOS.ipa
+            apps/ios/dist/AgyLink-iOS-Source.zip
+          retention-days: 90
+
+      - name: Publish rolling ios-latest GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="ios-latest"
+          TITLE="AgyLink iOS 原生灵动岛直刷版 (Latest IPA)"
+          cat <<'EOF' > /tmp/release-notes.md
+          ### AgyLink iOS 原生灵动岛直刷外壳
+
+          - **零底部确认抽屉**：直接调用苹果系统原生灵动岛面容识别，点开图标直接顶栏扫脸秒进，彻底跳过网页版通行密钥底部确认抽屉。
+          - **免重复重装更新**：内部画面实时加载您自建中继的最新线上界面，日常界面与功能迭代无需重新安装。
+          - **安装方式**：下载下方 `AgyLink-iOS.ipa`，使用 Windows / Mac 上的 **Sideloadly** 或手机端 **AltStore / SideStore** 用自己的 Apple ID 签名安装即可；如使用 Mac Xcode，也可下载 `AgyLink-iOS-Source.zip` 解压后打开工程直接连接手机运行。
+          EOF
+          sed -i '' 's/^          //' /tmp/release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              apps/ios/dist/AgyLink-iOS.ipa \
+              apps/ios/dist/AgyLink-iOS-Source.zip \
+              --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" \
+              apps/ios/dist/AgyLink-iOS.ipa \
+              apps/ios/dist/AgyLink-iOS-Source.zip \
+              --title "$TITLE" \
+              --notes-file /tmp/release-notes.md
+          fi

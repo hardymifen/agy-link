@@ -21,8 +21,9 @@
           var t = localStorage.getItem("agy_link_theme_v1") || "system";
           var d = t === "dark" || (t === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
           if (d) document.documentElement.classList.add("dark");
+          var isNative = Boolean(window.__AGY_NATIVE_IOS__);
           var hasPin = false;
-          try { hasPin = Boolean(localStorage.getItem("agy_link_pin_hash_v1") || localStorage.getItem("agy_link_biometric_lock_v1")); } catch (e) {}
+          try { hasPin = !isNative && Boolean(localStorage.getItem("agy_link_pin_hash_v1") || localStorage.getItem("agy_link_biometric_lock_v1")); } catch (e) {}
           var hasPaired = false;
           try {
             var devs = JSON.parse(localStorage.getItem("agy_link_paired_devices_v1") || "[]");

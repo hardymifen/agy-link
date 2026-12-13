@@ -1,0 +1,59 @@
+name: AgyLink
+options:
+  bundleIdPrefix: com.agylink
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "52"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+targets:
+  AgyLink:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: AgyLink
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSRequiresIPhoneOS: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen:
+          UIColorName: ""
+        UIViewControllerBasedStatusBarAppearance: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleURLTypes:
+          - CFBundleURLName: com.agylink.ios.deeplink
+            CFBundleURLSchemes:
+              - agylink
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSFaceIDUsageDescription: "使用面容 ID 通过顶部灵动岛直接无感解锁 AgyLink，完全跳过底部确认抽屉。"
+        NSCameraUsageDescription: "用于扫描电脑端配对二维码或拍摄图片发送至对话。"
+        NSMicrophoneUsageDescription: "用于录制语音指令并发送至电脑进行本地离线语音转写。"
+        NSPhotoLibraryUsageDescription: "用于从相册选择图片发送至对话。"
+        NSPhotoLibraryAddUsageDescription: "用于保存对话中的图片到相册。"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.agylink.ios
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_STYLE: Automatic

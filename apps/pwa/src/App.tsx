@@ -144,6 +144,7 @@ import {
   subscribeTopOverlays,
   type BaseTopColor
 } from "./utils/top-surface";
+import { isNativeIOSApp } from "./utils/native-bridge";
 
 const LAST_MOBILE_VIEW_KEY = "agy_link_last_mobile_view_v1";
 
@@ -342,7 +343,9 @@ export function App() {
     mimeType: string;
   } | null>(null);
 
-  const [locked, setLocked] = useState(() => Boolean(getSavedBiometricLock() || getSavedPinHash()));
+  const [locked, setLocked] = useState(
+    () => !isNativeIOSApp() && Boolean(getSavedBiometricLock() || getSavedPinHash())
+  );
   const [unlockingBiometric, setUnlockingBiometric] = useState(false);
   const [biometricError, setBiometricError] = useState<string | null>(null);
   const [showPinFallback, setShowPinFallback] = useState(() => !getSavedBiometricLock());
@@ -357,7 +360,9 @@ export function App() {
   const hiddenAtRef = useRef<number | null>(null);
 
   // Lock again after the app has been out of sight for a while, like the cold-start lock.
+  // When running inside the iOS Native Shell, NativeLockManager handles Dynamic Island Face ID directly.
   useEffect(() => {
+    if (isNativeIOSApp()) return;
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
         hiddenAtRef.current = Date.now();

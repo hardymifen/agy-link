@@ -52,6 +52,15 @@ import {
 } from "../utils/usage-utils";
 import type { PwaUpdateState } from "../store/pwa-update";
 import {
+  getNativeIOSState,
+  isNativeIOSApp,
+  lockNativeAppNow,
+  openNativeServerSettings,
+  setNativeBiometricEnabled,
+  setNativeRelockMinutes,
+  subscribeNativeIOSState
+} from "../utils/native-bridge";
+import {
   IOSNavBar,
   IOSSwitch,
   ListRow,
@@ -182,7 +191,13 @@ export function DevicesView({
   const [notifier, setNotifier] = useState<NotifierConfig | null>(null);
   const [savingNotifier, setSavingNotifier] = useState(false);
   const [testingNotifier, setTestingNotifier] = useState(false);
-  const [biometricEnabled, setBiometricEnabled] = useState(Boolean(getSavedBiometricLock()));
+  const nativeIOS = isNativeIOSApp();
+  const [nativeBioState, setNativeBioState] = useState(() => getNativeIOSState());
+  const [biometricEnabled, setBiometricEnabled] = useState(() =>
+    nativeIOS
+      ? (getNativeIOSState()?.biometricEnabled ?? true)
+      : Boolean(getSavedBiometricLock())
+  );
   const [enrollingBiometric, setEnrollingBiometric] = useState(false);
   const [pinEnabled, setPinEnabled] = useState(Boolean(getSavedPinHash()));
   const [pinSetupOpen, setPinSetupOpen] = useState(false);
@@ -350,6 +365,49 @@ export function DevicesView({
       onToast(err instanceof Error ? err.message : "测试通知失败");
     } finally {
       setTestingNotifier(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!nativeIOS) return;
+    return subscribeNativeIOSState((st) => {
+      setNativeBioState(st);
+      setBiometricEnabled(st.biometricEnabled);
+    });
+  }, [nativeIOS]);
+
+  async function toggleNativeBiometric(next: boolean) {
+    if (enrollingBiometric) return;
+    setEnrollingBiometric(true);
+    try {
+      const res = await setNativeBiometricEnabled(next);
+      setBiometricEnabled(res.enabled);
+      setNativeBioState(getNativeIOSState());
+      if (res.ok) {
+        onToast(
+          res.enabled
+            ? "已开启灵动岛无感刷脸锁屏（零底部抽屉）"
+            : "已关闭原生面容 ID 锁屏"
+        );
+      } else if (res.error) {
+        onToast(res.error);
+      }
+    } finally {
+      setEnrollingBiometric(false);
+    }
+  }
+
+  async function updateNativeRelock(mins: number) {
+    const res = await setNativeRelockMinutes(mins);
+    if (res.ok) {
+      setNativeBioState(getNativeIOSState());
+      onToast(
+        mins >= 1440
+          ? "已设为后台离开 24 小时后重新刷脸"
+          : mins >= 60
+            ? "已设为后台离开 1 小时后重新刷脸"
+            : "已设为后台离开 5 分钟后重新刷脸"
+      );
     }
   }
 
@@ -896,6 +954,54 @@ export function DevicesView({
         </ListSection>
 
         {/* ------------ Security ------------ */}
+        {nativeIOS ? (
+          <ListSection
+            header="安全（灵动岛原生直刷）"
+            footer="当前运行于 iOS 原生外壳模式：直接调用系统灵动岛面容核验，完全跳过网页通行密钥底部抽屉；面容不可用时自动支持手机系统锁屏密码兜底。"
+          >
+            <ListRow
+              icon={<ScanFace className={iconCls} strokeWidth={2} />}
+              iconBg="bg-[var(--ios-green)]"
+              title="灵动岛无感面容锁"
+              subtitle="打开或后台超时切回时直接顶栏扫脸秒进"
+              detail={enrollingBiometric ? "核验中…" : undefined}
+              accessory={
+                <IOSSwitch
+                  label="开启灵动岛无感面容锁"
+                  checked={biometricEnabled}
+                  disabled={enrollingBiometric || nativeBioState?.biometricSupported === false}
+                  onChange={(v) => void toggleNativeBiometric(v)}
+                />
+              }
+            />
+            {biometricEnabled && (
+              <div className="ios-list-row px-4 py-3 flex items-center gap-3">
+                <span className="text-[14.5px] text-[var(--label)] shrink-0">后台重锁间隔</span>
+                <SegmentedControl<"5" | "60" | "1440">
+                  className="flex-1"
+                  value={
+                    (nativeBioState?.relockMinutes ?? 5) >= 1440
+                      ? "1440"
+                      : (nativeBioState?.relockMinutes ?? 5) >= 60
+                        ? "60"
+                        : "5"
+                  }
+                  onChange={(v) => void updateNativeRelock(Number(v))}
+                  options={[
+                    { value: "5", label: "5 分钟" },
+                    { value: "60", label: "1 小时" },
+                    { value: "1440", label: "24 小时" }
+                  ]}
+                />
+              </div>
+            )}
+            {biometricEnabled && (
+              <ActionRow onClick={() => lockNativeAppNow()}>
+                立即锁屏并测试灵动岛直刷
+              </ActionRow>
+            )}
+          </ListSection>
+        ) : (
         <ListSection
           header="安全"
           footer={
@@ -1004,16 +1110,48 @@ export function DevicesView({
             </ActionRow>
           )}
         </ListSection>
+        )}
 
-        {/* ------------ Add to Home Screen ------------ */}
+        {/* ------------ Native Server / Add to Home Screen ------------ */}
+        {nativeIOS ? (
+          <ListSection
+            header="原生客户端连接"
+            footer="如需切换中继服务器地址或重新扫码直连，可在此打开原生连接面板。"
+          >
+            <ListRow
+              icon={<Smartphone className={iconCls} strokeWidth={2} />}
+              iconBg="bg-[var(--ios-blue)]"
+              title="服务器连接地址"
+              subtitle={typeof window !== "undefined" ? window.location.origin + window.location.pathname : ""}
+              detail="更换"
+              chevron
+              onClick={() => openNativeServerSettings()}
+            />
+          </ListSection>
+        ) : (
         <ListSection
-          header="添加到主屏幕"
-          footer="添加后可像原生应用一样全屏运行，并接收更稳定的后台刷新。"
+          header="安装到手机"
+          footer="安装 iOS 原生外壳后可开启顶部灵动岛零弹窗无感刷脸；也可直接通过浏览器添加到主屏幕。"
         >
+          <ListRow
+            icon={<ScanFace className={iconCls} strokeWidth={2} />}
+            iconBg="bg-[var(--ios-indigo)]"
+            title="在 iOS 原生应用中打开并同步连接"
+            subtitle="装好原生安装包后点此行：自动唤起原生端并带入当前连接地址（同时复制到剪贴板）"
+            multilineSubtitle
+            chevron
+            onClick={() => {
+              const url = `${window.location.origin}${window.location.pathname}`;
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(url).catch(() => undefined);
+              }
+              window.location.href = `agylink://connect?url=${encodeURIComponent(url)}`;
+            }}
+          />
           <ListRow
             icon={<Smartphone className={iconCls} strokeWidth={2} />}
             iconBg="bg-[var(--ios-blue)]"
-            title="iPhone Safari"
+            title="iPhone Safari 主屏幕"
             subtitle="点底部分享按钮 →「添加到主屏幕」"
             multilineSubtitle
           />
@@ -1025,6 +1163,7 @@ export function DevicesView({
             multilineSubtitle
           />
         </ListSection>
+        )}
 
         {/* ------------ App Version & Update ------------ */}
         {pwaUpdate && (onApplyPwaUpdate || onCheckPwaUpdate) && (
