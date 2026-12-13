@@ -158,6 +158,14 @@ export function isSensitivePath(targetPath: string): boolean {
   return false;
 }
 
+const LINE_RANGE_HASH_RE = /^#L?(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$/i;
+
+function parseLineRangeAnchor(anchor: string): string | undefined {
+  const m = anchor.trim().match(LINE_RANGE_HASH_RE);
+  if (!m) return undefined;
+  return m[2] ? `L${m[1]}-L${m[2]}` : `L${m[1]}`;
+}
+
 export function normalizeLocalFilePath(rawPath: string): {
   filePath: string;
   lineRange?: string;
@@ -165,28 +173,53 @@ export function normalizeLocalFilePath(rawPath: string): {
   let trimmed = rawPath.trim();
   let lineRange: string | undefined;
 
-  const hashIdx = trimmed.indexOf("#");
-  if (hashIdx >= 0) {
-    const fragment = trimmed.slice(hashIdx + 1).trim();
-    trimmed = trimmed.slice(0, hashIdx);
-    const rangeMatch = fragment.match(/^L?(\d+)(?:-L?(\d+))?$/i);
-    if (rangeMatch) {
-      lineRange = rangeMatch[2]
-        ? `L${rangeMatch[1]}-L${rangeMatch[2]}`
-        : `L${rangeMatch[1]}`;
+  if (/^file:\/\//i.test(trimmed)) {
+    let parsedViaUrl = false;
+    try {
+      const url = new URL(trimmed);
+      if (url.hash) {
+        lineRange = parseLineRangeAnchor(url.hash);
+      }
+      trimmed = url.pathname;
+      try {
+        trimmed = decodeURIComponent(trimmed);
+      } catch {
+        // Keep raw pathname if malformed percent encoding
+      }
+      parsedViaUrl = true;
+    } catch {
+      // Fallback for malformed file:// strings below
     }
-  }
 
-  if (/^file:\/\/localhost\//i.test(trimmed)) {
-    trimmed = trimmed.slice("file://localhost".length);
-  } else if (/^file:\/\//i.test(trimmed)) {
-    trimmed = trimmed.slice("file://".length);
-  }
-
-  try {
-    trimmed = decodeURIComponent(trimmed);
-  } catch {
-    // Keep raw if malformed percent encoding
+    if (!parsedViaUrl) {
+      const lastHashIdx = trimmed.lastIndexOf("#");
+      if (lastHashIdx >= 0) {
+        const parsedRange = parseLineRangeAnchor(trimmed.slice(lastHashIdx));
+        if (parsedRange) {
+          lineRange = parsedRange;
+          trimmed = trimmed.slice(0, lastHashIdx);
+        }
+      }
+      if (/^file:\/\/localhost\//i.test(trimmed)) {
+        trimmed = trimmed.slice("file://localhost".length);
+      } else if (/^file:\/\//i.test(trimmed)) {
+        trimmed = trimmed.slice("file://".length);
+      }
+      try {
+        trimmed = decodeURIComponent(trimmed);
+      } catch {
+        // Keep raw if malformed percent encoding
+      }
+    }
+  } else {
+    const lastHashIdx = trimmed.lastIndexOf("#");
+    if (lastHashIdx >= 0) {
+      const parsedRange = parseLineRangeAnchor(trimmed.slice(lastHashIdx));
+      if (parsedRange) {
+        lineRange = parsedRange;
+        trimmed = trimmed.slice(0, lastHashIdx);
+      }
+    }
   }
 
   if (/^\/[A-Za-z]:[\\/]/.test(trimmed)) {

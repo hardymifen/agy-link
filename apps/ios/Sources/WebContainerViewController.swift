@@ -259,7 +259,7 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
         case "lockNow":
             lockManager.lockNow(hasConfiguredServer: true)
         case "setRelockMinutes":
-            let mins = (dict["relockMinutes"] as? Int) ?? 5
+            let mins = (dict["relockMinutes"] as? Int) ?? (dict["relockMinutes"] as? NSNumber)?.intValue ?? 5
             let updated = lockManager.setRelockMinutesFromBridge(mins)
             pushNativeStateToWeb()
             resolveBridgeCall(reqId: reqId, payload: [
@@ -412,6 +412,16 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
             return
         }
         showConnectionError(error.localizedDescription)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        errorContainer?.isHidden = true
+        installBootstrapUserScript()
+        if let currentURL = webView.url, currentURL.absoluteString != "about:blank" {
+            webView.reload()
+        } else {
+            loadTargetURL(baseURL)
+        }
     }
 
     // MARK: - Native Offline / Unreachable Recovery Overlay

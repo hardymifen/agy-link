@@ -41,6 +41,7 @@ import {
   type PushState
 } from "../store/push-client";
 import { uiStore, useStore } from "../store/ui-store";
+import { loadWebRelockMinutes, saveWebRelockMinutes } from "../store/session-cache";
 import {
   formatCompactTokens,
   formatQuotaPercent,
@@ -200,6 +201,7 @@ export function DevicesView({
   );
   const [enrollingBiometric, setEnrollingBiometric] = useState(false);
   const [pinEnabled, setPinEnabled] = useState(Boolean(getSavedPinHash()));
+  const [webRelockMinutes, setWebRelockMinutes] = useState(() => loadWebRelockMinutes());
   const [pinSetupOpen, setPinSetupOpen] = useState(false);
   const [pinInput, setPinInput] = useState("");
   const [pingResult, setPingResult] = useState<Record<string, string>>({});
@@ -402,13 +404,29 @@ export function DevicesView({
     if (res.ok) {
       setNativeBioState(getNativeIOSState());
       onToast(
-        mins >= 1440
-          ? "已设为后台离开 24 小时后重新刷脸"
-          : mins >= 60
-            ? "已设为后台离开 1 小时后重新刷脸"
-            : "已设为后台离开 5 分钟后重新刷脸"
+        mins <= 0
+          ? "已设为每次切后台立即锁定"
+          : mins >= 1440
+            ? "已设为后台离开 24 小时后重新刷脸"
+            : mins >= 60
+              ? "已设为后台离开 1 小时后重新刷脸"
+              : "已设为后台离开 5 分钟后重新刷脸"
       );
     }
+  }
+
+  function updateWebRelock(mins: number) {
+    const saved = saveWebRelockMinutes(mins);
+    setWebRelockMinutes(saved);
+    onToast(
+      saved <= 0
+        ? "已设为每次切后台立即锁定"
+        : saved >= 1440
+          ? "已设为后台离开 24 小时后重新解锁"
+          : saved >= 60
+            ? "已设为后台离开 1 小时后重新解锁"
+            : "已设为后台离开 5 分钟后重新解锁"
+    );
   }
 
   async function enablePin() {
@@ -790,44 +808,57 @@ export function DevicesView({
           <ListSection
             header="系统通知（这台手机）"
             footer={
-              pushState === "needs-install"
-                ? "iPhone 需要先把本页「添加到主屏幕」，再从主屏幕图标打开，才能收到系统通知（iOS 16.4 及以上）。"
-                : pushState === "unsupported"
-                  ? "这个浏览器不支持系统通知。可以改用下面的机器人推送。"
-                  : pushState === "denied"
-                    ? "通知权限已被拒绝。请到系统设置里为本 App 打开通知，再回来开启。"
-                    : pushState === "elsewhere"
-                      ? "系统通知目前开在另一台电脑上。一台手机同一时间只能接收一台电脑的系统通知，在这里开启会把它移过来。"
-                      : "锁屏或 App 在后台时，由电脑直接通知这台手机，不需要机器人。正在看 App 时不会重复提醒。提醒哪些事由下面三个开关决定。"
+              nativeIOS
+                ? "灵动岛原生应用采用前台零延迟直连流式传输与零底部抽屉面容解锁；iOS 系统后台 Web Push 横幅通知通过 Safari「添加到主屏幕」版送达，也可同时开启下方机器人推送。"
+                : pushState === "needs-install"
+                  ? "iPhone 需要先把本页「添加到主屏幕」，再从主屏幕图标打开，才能收到系统通知（iOS 16.4 及以上）。"
+                  : pushState === "unsupported"
+                    ? "这个浏览器不支持系统通知。可以改用下面的机器人推送。"
+                    : pushState === "denied"
+                      ? "通知权限已被拒绝。请到系统设置里为本 App 打开通知，再回来开启。"
+                      : pushState === "elsewhere"
+                        ? "系统通知目前开在另一台电脑上。一台手机同一时间只能接收一台电脑的系统通知，在这里开启会把它移过来。"
+                        : "锁屏或 App 在后台时，由电脑直接通知这台手机，不需要机器人。正在看 App 时不会重复提醒。提醒哪些事由下面三个开关决定。"
             }
           >
-            <ListRow
-              icon={<BellRing className={iconCls} strokeWidth={2} />}
-              iconBg="bg-[var(--ios-red)]"
-              title="锁屏通知"
-              subtitle={
-                !activeOnline
-                  ? "电脑在线时才能开关"
-                  : pushState === null
-                    ? "正在查询…"
-                    : undefined
-              }
-              accessory={
-                <IOSSwitch
-                  label="锁屏通知"
-                  checked={pushState === "on"}
-                  disabled={
-                    !activeOnline ||
-                    pushBusy ||
-                    pushState === null ||
-                    pushState === "unsupported" ||
-                    pushState === "needs-install" ||
-                    pushState === "denied"
-                  }
-                  onChange={(v) => void togglePush(v)}
-                />
-              }
-            />
+            {nativeIOS && (
+              <ListRow
+                icon={<ScanFace className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-indigo)]"
+                title="灵动岛原生直连模式"
+                subtitle="当前原生端专享前台高速流式直连与零弹窗刷脸；如需系统锁屏横幅推送，可在 Safari 将同一地址「添加到主屏幕」开启通知，或配合下方机器人推送使用。"
+                multilineSubtitle
+              />
+            )}
+            {(!nativeIOS || (pushState !== "needs-install" && pushState !== "unsupported")) && (
+              <ListRow
+                icon={<BellRing className={iconCls} strokeWidth={2} />}
+                iconBg="bg-[var(--ios-red)]"
+                title="锁屏通知"
+                subtitle={
+                  !activeOnline
+                    ? "电脑在线时才能开关"
+                    : pushState === null
+                      ? "正在查询…"
+                      : undefined
+                }
+                accessory={
+                  <IOSSwitch
+                    label="锁屏通知"
+                    checked={pushState === "on"}
+                    disabled={
+                      !activeOnline ||
+                      pushBusy ||
+                      pushState === null ||
+                      pushState === "unsupported" ||
+                      pushState === "needs-install" ||
+                      pushState === "denied"
+                    }
+                    onChange={(v) => void togglePush(v)}
+                  />
+                }
+              />
+            )}
             {pushState === "on" && (
               <ActionRow disabled={!activeOnline || testingPush} onClick={() => void testPush()}>
                 {testingPush ? "正在发送…" : "发送测试通知"}
@@ -977,17 +1008,20 @@ export function DevicesView({
             {biometricEnabled && (
               <div className="ios-list-row px-4 py-3 flex items-center gap-3">
                 <span className="text-[14.5px] text-[var(--label)] shrink-0">后台重锁间隔</span>
-                <SegmentedControl<"5" | "60" | "1440">
+                <SegmentedControl<"0" | "5" | "60" | "1440">
                   className="flex-1"
                   value={
-                    (nativeBioState?.relockMinutes ?? 5) >= 1440
-                      ? "1440"
-                      : (nativeBioState?.relockMinutes ?? 5) >= 60
-                        ? "60"
-                        : "5"
+                    (nativeBioState?.relockMinutes ?? 5) <= 0
+                      ? "0"
+                      : (nativeBioState?.relockMinutes ?? 5) >= 1440
+                        ? "1440"
+                        : (nativeBioState?.relockMinutes ?? 5) >= 60
+                          ? "60"
+                          : "5"
                   }
                   onChange={(v) => void updateNativeRelock(Number(v))}
                   options={[
+                    { value: "0", label: "立即" },
                     { value: "5", label: "5 分钟" },
                     { value: "60", label: "1 小时" },
                     { value: "1440", label: "24 小时" }
@@ -1093,6 +1127,31 @@ export function DevicesView({
                 </div>
               )}
             </>
+          )}
+
+          {(biometricEnabled || pinEnabled) && (
+            <div className="ios-list-row px-4 py-3 flex items-center gap-3">
+              <span className="text-[14.5px] text-[var(--label)] shrink-0">后台重锁间隔</span>
+              <SegmentedControl<"0" | "5" | "60" | "1440">
+                className="flex-1"
+                value={
+                  webRelockMinutes <= 0
+                    ? "0"
+                    : webRelockMinutes >= 1440
+                      ? "1440"
+                      : webRelockMinutes >= 60
+                        ? "60"
+                        : "5"
+                }
+                onChange={(v) => updateWebRelock(Number(v))}
+                options={[
+                  { value: "0", label: "立即" },
+                  { value: "5", label: "5 分钟" },
+                  { value: "60", label: "1 小时" },
+                  { value: "1440", label: "24 小时" }
+                ]}
+              />
+            </div>
           )}
 
           {biometricEnabled && (

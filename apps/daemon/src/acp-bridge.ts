@@ -30,11 +30,20 @@ interface PendingRpc {
 interface PendingPermission {
   rpcId: number | string;
   sessionId: string;
+  processGen: number;
   /** What the phones were shown, kept so a phone that connects later can still be told. */
   event: PermissionRequestEvent;
   resolveChoice: (optionId: string | null) => void;
   timer: NodeJS.Timeout;
 }
+
+interface DesiredSessionConfig {
+  model?: string;
+  thoughtLevel?: ThoughtLevel;
+  execPolicy?: ExecPolicy;
+}
+
+const NORMAL_ACP_STOP_REASONS = new Set(["end_turn", "stop", "completed"]);
 
 export interface AcpBridgeHooks {
   onSessionEvent: (eventName: string, data: unknown) => void;
@@ -67,16 +76,28 @@ export class AcpBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
+  private processGen = 0;
   private nextId = 1;
   private pending = new Map<number, PendingRpc>();
   private pendingPermissions = new Map<string, PendingPermission>();
+  private loadedSessions = new Set<string>();
+  private desiredConfigs = new Map<string, DesiredSessionConfig>();
   private sessionPolicies = new Map<string, ExecPolicy>();
   private sessionConfigs = new Map<string, SessionConfigState>();
   private sessionCwds = new Map<string, string>();
   private sessionModeOptions = new Map<string, string[]>();
   private sessionBackendModes = new Map<string, string>();
   private runningSessions = new Set<string>();
+  private activeTurnStates = new Map<string, { cancelled: boolean }>();
   private acpCommands = new Map<string, SlashCommandItem[]>();
+
+  private get child(): ChildProcessWithoutNullStreams | null {
+    return this.proc;
+  }
+
+  private set child(val: ChildProcessWithoutNullStreams | null) {
+    this.proc = val;
+  }
 
   constructor(
     private readonly getAgyBin: () => string,
@@ -106,8 +127,11 @@ export class AcpBridge {
         env: process.env
       }
     );
+    this.processGen++;
     this.proc = proc;
     this.initialized = false;
+    this.loadedSessions.clear();
+    this.sessionBackendModes.clear();
 
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on("line", (line) => this.handleLine(line));
@@ -120,21 +144,28 @@ export class AcpBridge {
       }
     });
 
+    let goneHandled = false;
     const onGone = (reason: string) => {
+      if (goneHandled) return;
+      goneHandled = true;
+      this.processGen++;
       if (this.proc === proc) {
         this.proc = null;
         this.initialized = false;
       }
+      this.loadedSessions.clear();
+      this.sessionBackendModes.clear();
+      this.runningSessions.clear();
       for (const [id, p] of this.pending.entries()) {
         clearTimeout(p.timer);
         p.reject(new Error(reason));
         this.pending.delete(id);
       }
-      for (const [reqId, perm] of this.pendingPermissions.entries()) {
+      for (const [reqId, perm] of Array.from(this.pendingPermissions.entries())) {
         clearTimeout(perm.timer);
-        perm.resolveChoice(null);
         this.pendingPermissions.delete(reqId);
         this.announcePermissionResolved(reqId, perm.sessionId, "cancelled");
+        perm.resolveChoice(null);
       }
     };
     proc.on("exit", (code, signal) => onGone(`agy acp exited (${code ?? signal})`));
@@ -157,11 +188,21 @@ export class AcpBridge {
   }
 
   stop(): void {
+    this.processGen++;
     if (this.proc) {
       this.proc.kill("SIGTERM");
       this.proc = null;
     }
     this.initialized = false;
+    this.loadedSessions.clear();
+    this.sessionBackendModes.clear();
+    this.runningSessions.clear();
+    for (const [reqId, perm] of Array.from(this.pendingPermissions.entries())) {
+      clearTimeout(perm.timer);
+      this.pendingPermissions.delete(reqId);
+      this.announcePermissionResolved(reqId, perm.sessionId, "cancelled");
+      perm.resolveChoice(null);
+    }
   }
 
   isRunningSession(sessionId: string): boolean {
@@ -169,7 +210,20 @@ export class AcpBridge {
   }
 
   hasSessionLoaded(sessionId: string): boolean {
-    return this.sessionConfigs.has(sessionId);
+    return Boolean(this.child && this.loadedSessions.has(sessionId));
+  }
+
+  getAppliedBackendExecPolicy(sessionId: string): ExecPolicy | undefined {
+    return mapAcpModeToExecPolicy(this.sessionBackendModes.get(sessionId)) ?? undefined;
+  }
+
+  private tryWriteForGen(expectedGen: number, obj: unknown): void {
+    if (this.processGen !== expectedGen) return;
+    try {
+      this.writeJsonLine(obj);
+    } catch {
+      // Child exited or stdin closed before reply could be sent
+    }
   }
 
   private writeJsonLine(obj: unknown): void {
@@ -242,15 +296,8 @@ export class AcpBridge {
     if ("id" in msg && typeof msg.method === "string") {
       const rpcId = msg.id as number | string;
       const params = (msg.params ?? {}) as Record<string, unknown>;
-      if (msg.method === "session/request_permission") {
-        void this.handlePermissionRequest(rpcId, params);
-      } else {
-        this.writeJsonLine({
-          jsonrpc: "2.0",
-          id: rpcId,
-          error: { code: -32601, message: `Unsupported client method: ${msg.method}` }
-        });
-      }
+      const reqGen = this.processGen;
+      void this.handleServerRequest(rpcId, msg.method, params, reqGen).catch(() => undefined);
       return;
     }
 
@@ -260,9 +307,27 @@ export class AcpBridge {
     }
   }
 
+  private async handleServerRequest(
+    rpcId: number | string,
+    method: string,
+    params: Record<string, unknown>,
+    reqGen = this.processGen
+  ): Promise<void> {
+    if (method === "session/request_permission") {
+      await this.handlePermissionRequest(rpcId, params, reqGen);
+      return;
+    }
+    this.tryWriteForGen(reqGen, {
+      jsonrpc: "2.0",
+      id: rpcId,
+      error: { code: -32601, message: `Unsupported client method: ${method}` }
+    });
+  }
+
   private async handlePermissionRequest(
     rpcId: number | string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    reqGen = this.processGen
   ): Promise<void> {
     const sessionId = String(params.sessionId ?? "");
     const optionsRaw = Array.isArray(params.options) ? params.options : [];
@@ -287,7 +352,7 @@ export class AcpBridge {
     );
 
     if (meta.isSideQuestion) {
-      this.writeJsonLine({
+      this.tryWriteForGen(reqGen, {
         jsonrpc: "2.0",
         id: rpcId,
         result: { outcome: { outcome: "cancelled" } }
@@ -314,7 +379,7 @@ export class AcpBridge {
         options.find((o) => o.optionId.toLowerCase().includes("allow")) ??
         options[0];
       if (preferred) {
-        this.writeJsonLine({
+        this.tryWriteForGen(reqGen, {
           jsonrpc: "2.0",
           id: rpcId,
           result: { outcome: { outcome: "selected", optionId: preferred.optionId } }
@@ -362,6 +427,10 @@ export class AcpBridge {
     });
 
     const chosen = await new Promise<string | null>((resolveChoice) => {
+      if (this.processGen !== reqGen) {
+        resolveChoice(null);
+        return;
+      }
       const timer = setTimeout(() => {
         this.pendingPermissions.delete(requestId);
         this.announcePermissionResolved(requestId, sessionId, "expired");
@@ -370,20 +439,25 @@ export class AcpBridge {
       this.pendingPermissions.set(requestId, {
         rpcId,
         sessionId,
+        processGen: reqGen,
         event: reqEvent,
         resolveChoice,
         timer
       });
     });
 
+    if (this.processGen !== reqGen) {
+      return;
+    }
+
     if (chosen) {
-      this.writeJsonLine({
+      this.tryWriteForGen(reqGen, {
         jsonrpc: "2.0",
         id: rpcId,
         result: { outcome: { outcome: "selected", optionId: chosen } }
       });
     } else {
-      this.writeJsonLine({
+      this.tryWriteForGen(reqGen, {
         jsonrpc: "2.0",
         id: rpcId,
         result: { outcome: { outcome: "cancelled" } }
@@ -393,12 +467,28 @@ export class AcpBridge {
 
   respondPermission(requestId: string, optionId: string | null): boolean {
     const entry = this.pendingPermissions.get(requestId);
-    if (!entry) return false;
+    if (!entry || entry.processGen !== this.processGen) {
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pendingPermissions.delete(requestId);
+      }
+      return false;
+    }
     clearTimeout(entry.timer);
     this.pendingPermissions.delete(requestId);
     this.announcePermissionResolved(requestId, entry.sessionId, optionId ? "selected" : "cancelled");
     entry.resolveChoice(optionId);
     return true;
+  }
+
+  private cancelPendingPermissionsForSession(sessionId: string): void {
+    for (const [reqId, perm] of Array.from(this.pendingPermissions.entries())) {
+      if (perm.sessionId !== sessionId) continue;
+      clearTimeout(perm.timer);
+      this.pendingPermissions.delete(reqId);
+      this.announcePermissionResolved(reqId, perm.sessionId, "cancelled");
+      perm.resolveChoice(null);
+    }
   }
 
   /** Approval requests that are still waiting for an answer, oldest first. */
@@ -536,6 +626,7 @@ export class AcpBridge {
         const existing = this.sessionConfigs.get(sessionId);
         if (mapped) {
           this.sessionPolicies.set(sessionId, mapped);
+          this.recordDesiredConfig(sessionId, { execPolicy: mapped });
           this.metaStore.update(sessionId, { execPolicy: mapped });
           if (existing) {
             existing.execPolicy = mapped;
@@ -720,6 +811,16 @@ export class AcpBridge {
     }));
   }
 
+  private recordDesiredConfig(sessionId: string, patch: DesiredSessionConfig): void {
+    const prev = this.desiredConfigs.get(sessionId) ?? {};
+    this.desiredConfigs.set(sessionId, {
+      ...prev,
+      ...(patch.model !== undefined ? { model: patch.model } : {}),
+      ...(patch.thoughtLevel !== undefined ? { thoughtLevel: patch.thoughtLevel } : {}),
+      ...(patch.execPolicy !== undefined ? { execPolicy: patch.execPolicy } : {})
+    });
+  }
+
   async createSession(
     cwd: string,
     execPolicy?: ExecPolicy
@@ -731,7 +832,11 @@ export class AcpBridge {
     })) as Record<string, unknown>;
     const sessionId = String(res.sessionId);
     this.sessionCwds.set(sessionId, cleanCwd);
+    this.loadedSessions.add(sessionId);
     const chosenPolicy = execPolicy ?? this.hooks.defaultExecPolicy();
+    if (execPolicy) {
+      this.recordDesiredConfig(sessionId, { execPolicy: chosenPolicy });
+    }
     const initialState = this.buildSessionConfigState(sessionId, res);
     if (execPolicy && initialState.execPolicy !== chosenPolicy) {
       try {
@@ -760,6 +865,7 @@ export class AcpBridge {
         cwd: cleanCwd,
         mcpServers: []
       })) as Record<string, unknown>;
+      this.loadedSessions.add(sessionId);
       return this.buildSessionConfigState(sessionId, res);
     } catch {
       const res = (await this.rpc("session/load", {
@@ -767,11 +873,51 @@ export class AcpBridge {
         cwd: cleanCwd,
         mcpServers: []
       })) as Record<string, unknown>;
+      this.loadedSessions.add(sessionId);
       return this.buildSessionConfigState(sessionId, res);
     }
   }
 
-  async setConfig(
+  private async ensureSessionLoadedAndConfigured(
+    sessionId: string,
+    cwdHint?: string,
+    skipKeys?: { model?: boolean; thoughtLevel?: boolean; execPolicy?: boolean }
+  ): Promise<void> {
+    const usesNativeRpc = this.rpc === AcpBridge.prototype.rpc;
+    if (usesNativeRpc && !this.child) {
+      await this.ensureStarted();
+    }
+    if (this.loadedSessions.has(sessionId) && (!usesNativeRpc || Boolean(this.child))) {
+      return;
+    }
+    this.loadedSessions.delete(sessionId);
+    const cwd = decodeCwd(
+      cwdHint ||
+        this.sessionCwds.get(sessionId) ||
+        this.metaStore.get(sessionId).projectPath ||
+        process.cwd()
+    );
+    await this.loadOrResumeSession(sessionId, cwd);
+    const desired = this.desiredConfigs.get(sessionId);
+    if (desired) {
+      const reapplyPatch: DesiredSessionConfig = {
+        ...(!skipKeys?.execPolicy && desired.execPolicy
+          ? { execPolicy: desired.execPolicy }
+          : {}),
+        ...(!skipKeys?.model && desired.model ? { model: desired.model } : {}),
+        ...(!skipKeys?.thoughtLevel && desired.thoughtLevel
+          ? { thoughtLevel: desired.thoughtLevel }
+          : {})
+      };
+      if (reapplyPatch.execPolicy || reapplyPatch.model || reapplyPatch.thoughtLevel) {
+        await this.applyConfigPatch(sessionId, reapplyPatch, {
+          strictMode: reapplyPatch.execPolicy === "plan"
+        });
+      }
+    }
+  }
+
+  private async applyConfigPatch(
     sessionId: string,
     patch: {
       model?: string;
@@ -813,6 +959,7 @@ export class AcpBridge {
         value: patch.model
       });
       current.model = patch.model;
+      this.recordDesiredConfig(sessionId, { model: patch.model });
     }
 
     if (patch.thoughtLevel) {
@@ -822,11 +969,13 @@ export class AcpBridge {
         value: patch.thoughtLevel
       });
       current.thoughtLevel = patch.thoughtLevel;
+      this.recordDesiredConfig(sessionId, { thoughtLevel: patch.thoughtLevel });
     }
 
     if (appliedPolicy) {
       current.execPolicy = appliedPolicy;
       this.sessionPolicies.set(sessionId, appliedPolicy);
+      this.recordDesiredConfig(sessionId, { execPolicy: appliedPolicy });
       this.metaStore.update(sessionId, { execPolicy: appliedPolicy });
     }
 
@@ -835,13 +984,28 @@ export class AcpBridge {
     return current;
   }
 
+  async setConfig(
+    sessionId: string,
+    patch: {
+      model?: string;
+      thoughtLevel?: ThoughtLevel;
+      execPolicy?: ExecPolicy;
+    },
+    opts?: { strictMode?: boolean }
+  ): Promise<SessionConfigState> {
+    await this.ensureSessionLoadedAndConfigured(sessionId, undefined, {
+      model: Boolean(patch.model),
+      thoughtLevel: Boolean(patch.thoughtLevel),
+      execPolicy: Boolean(patch.execPolicy)
+    });
+    return this.applyConfigPatch(sessionId, patch, opts);
+  }
+
   async sendPrompt(
     sessionId: string,
     input: { text: string; images?: PromptImage[]; cwd?: string }
   ): Promise<{ stopReason: string; usage?: Record<string, unknown>; elapsedMs: number }> {
-    if (!this.sessionConfigs.has(sessionId)) {
-      await this.loadOrResumeSession(sessionId, input.cwd || process.cwd());
-    }
+    await this.ensureSessionLoadedAndConfigured(sessionId, input.cwd);
 
     const promptBlocks: Array<Record<string, unknown>> = [];
     if (input.text.trim()) {
@@ -858,6 +1022,8 @@ export class AcpBridge {
       throw new Error("Prompt must contain text or at least one image");
     }
 
+    const turnState = { cancelled: false };
+    this.activeTurnStates.set(sessionId, turnState);
     this.runningSessions.add(sessionId);
     const t0 = Date.now();
     this.hooks.onSessionEvent("session.event", {
@@ -874,9 +1040,9 @@ export class AcpBridge {
       )) as {
         stopReason?: string;
         usage?: { totalTokens?: number; inputTokens?: number; outputTokens?: number };
-      };
+      } | undefined;
       const elapsedMs = Date.now() - t0;
-      const totalTokens = result.usage?.totalTokens ?? 0;
+      const totalTokens = result?.usage?.totalTokens ?? 0;
       const model = this.sessionConfigs.get(sessionId)?.model;
       this.metaStore.recordTurnStats(sessionId, {
         tokens: totalTokens,
@@ -884,15 +1050,27 @@ export class AcpBridge {
         model
       });
 
+      const rawStopReason =
+        typeof result?.stopReason === "string" ? result.stopReason.trim() : "";
+      const normalizedStop = rawStopReason.toLowerCase();
+      const wasLocallyCancelled = turnState.cancelled;
+      const effectiveStopReason =
+        wasLocallyCancelled && (!normalizedStop || NORMAL_ACP_STOP_REASONS.has(normalizedStop))
+          ? "cancelled"
+          : (rawStopReason || "end_turn");
+      const completedNormally =
+        !wasLocallyCancelled &&
+        (!normalizedStop || NORMAL_ACP_STOP_REASONS.has(normalizedStop));
+
       this.hooks.onSessionEvent("session.event", {
         sessionId,
         kind: "turn_done",
-        stopReason: result.stopReason ?? "end_turn",
-        usage: result.usage,
+        stopReason: effectiveStopReason,
+        usage: result?.usage,
         elapsedMs
       });
 
-      if (!this.metaStore.get(sessionId).isSideQuestion) {
+      if (completedNormally && !this.metaStore.get(sessionId).isSideQuestion) {
         void this.notifier.send({
           event: "done",
           sessionId,
@@ -903,12 +1081,24 @@ export class AcpBridge {
       }
 
       return {
-        stopReason: result.stopReason ?? "end_turn",
-        usage: result.usage as Record<string, unknown> | undefined,
+        stopReason: effectiveStopReason,
+        usage: result?.usage as Record<string, unknown> | undefined,
         elapsedMs
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (turnState.cancelled) {
+        this.hooks.onSessionEvent("session.event", {
+          sessionId,
+          kind: "turn_done",
+          stopReason: "cancelled",
+          elapsedMs: Date.now() - t0
+        });
+        return {
+          stopReason: "cancelled",
+          elapsedMs: Date.now() - t0
+        };
+      }
       this.hooks.onSessionEvent("session.event", {
         sessionId,
         kind: "error",
@@ -926,19 +1116,48 @@ export class AcpBridge {
       throw err;
     } finally {
       this.runningSessions.delete(sessionId);
+      if (this.activeTurnStates.get(sessionId) === turnState) {
+        this.activeTurnStates.delete(sessionId);
+      }
     }
   }
 
   async cancelSession(sessionId: string): Promise<void> {
-    await this.ensureStarted();
-    this.writeJsonLine({
-      jsonrpc: "2.0",
-      method: "session/cancel",
-      params: { sessionId }
-    });
+    const activeTurn = this.activeTurnStates.get(sessionId);
+    if (activeTurn) {
+      activeTurn.cancelled = true;
+    }
+    this.cancelPendingPermissionsForSession(sessionId);
+
+    if (this.proc && this.proc.stdin?.writable) {
+      this.tryWriteForGen(this.processGen, {
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId }
+      });
+      return;
+    }
+    if (this.writeJsonLine !== AcpBridge.prototype.writeJsonLine) {
+      this.tryWriteForGen(this.processGen, {
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId }
+      });
+      return;
+    }
+    if (this.initPromise || this.runningSessions.has(sessionId)) {
+      await this.ensureStarted();
+      this.tryWriteForGen(this.processGen, {
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId }
+      });
+    }
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.cancelPendingPermissionsForSession(sessionId);
+    this.loadedSessions.delete(sessionId);
     this.sessionConfigs.delete(sessionId);
     this.sessionBackendModes.delete(sessionId);
     if (!this.proc || !this.initialized) return;

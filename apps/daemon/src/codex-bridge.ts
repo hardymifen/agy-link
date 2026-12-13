@@ -14,6 +14,37 @@ import type {
 
 export type CodexToolCallRecord = NonNullable<TranscriptItem["toolCalls"]>[number];
 export type CodexUsageSummary = NonNullable<TranscriptItem["usage"]>;
+
+export interface CodexPartialTurnResult {
+  threadId?: string;
+  assistantText: string;
+  thinkingText: string;
+  toolCalls: CodexToolCallRecord[];
+  usage?: CodexUsageSummary;
+  modelLabel: string;
+}
+
+export class CodexTurnError extends Error {
+  readonly stopReason = "error" as const;
+  readonly exitCode: number | null;
+  readonly exitSignal: NodeJS.Signals | null;
+  readonly partialResult: CodexPartialTurnResult;
+
+  constructor(
+    message: string,
+    opts: {
+      exitCode: number | null;
+      exitSignal: NodeJS.Signals | null;
+      partialResult: CodexPartialTurnResult;
+    }
+  ) {
+    super(message);
+    this.name = "CodexTurnError";
+    this.exitCode = opts.exitCode;
+    this.exitSignal = opts.exitSignal;
+    this.partialResult = opts.partialResult;
+  }
+}
 import { CODEX_MODEL_ID } from "./model-utils.js";
 
 export interface CodexRuntimeStatus {
@@ -398,6 +429,10 @@ export class CodexBridge {
     return this.runningProcs.has(sessionId);
   }
 
+  isRunning(sessionId: string): boolean {
+    return this.isRunningSession(sessionId);
+  }
+
   cancelSession(sessionId: string): boolean {
     const entry = this.runningProcs.get(sessionId);
     if (!entry) return false;
@@ -418,6 +453,10 @@ export class CodexBridge {
       // ignore
     }
     return true;
+  }
+
+  cancel(sessionId: string): boolean {
+    return this.cancelSession(sessionId);
   }
 
   stopAll(): void {
@@ -663,11 +702,14 @@ export class CodexBridge {
 
       proc.stdin.end(fullPrompt, "utf8");
 
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const { exitCode, exitSignal } = await new Promise<{
+        exitCode: number | null;
+        exitSignal: NodeJS.Signals | null;
+      }>((resolve, reject) => {
         proc.once("error", reject);
-        proc.once("close", (code) => {
+        proc.once("close", (code, signal) => {
           rl.close();
-          resolve(code);
+          resolve({ exitCode: code, exitSignal: signal });
         });
       });
 
@@ -677,6 +719,9 @@ export class CodexBridge {
         this.runningProcs.delete(input.sessionId);
       }
 
+      const modelLabel = status.configuredModel || "codex";
+      const collectedToolCalls = Array.from(toolMap.values());
+
       if (wasCancelled) {
         if (isCurrentRun) {
           emit("turn_done", { stopReason: "cancelled", via: "codex" });
@@ -685,21 +730,39 @@ export class CodexBridge {
           threadId: discoveredThreadId,
           assistantText,
           thinkingText,
-          toolCalls: Array.from(toolMap.values()),
+          toolCalls: collectedToolCalls,
           usage,
-          modelLabel: status.configuredModel || "codex",
+          modelLabel,
           cancelled: true
         };
       }
 
-      if (turnError) {
-        throw new Error(turnError);
-      }
-      if (exitCode !== 0 && !assistantText) {
+      if (turnError || exitCode !== 0 || exitSignal !== null) {
         const detail = stderrTail.trim().slice(-240);
-        throw new Error(
-          `Codex 退出 (${exitCode ?? "unknown"})${detail ? `: ${detail}` : ""}`
-        );
+        const exitDesc = exitSignal ? `signal ${exitSignal}` : `${exitCode ?? "unknown"}`;
+        const errMessage =
+          turnError ||
+          `Codex 退出 (${exitDesc})${detail ? `: ${detail}` : ""}`;
+        if (isCurrentRun) {
+          emit("turn_done", {
+            stopReason: "error",
+            error: errMessage,
+            via: "codex",
+            usage
+          });
+        }
+        throw new CodexTurnError(errMessage, {
+          exitCode,
+          exitSignal,
+          partialResult: {
+            threadId: discoveredThreadId,
+            assistantText,
+            thinkingText,
+            toolCalls: collectedToolCalls,
+            usage,
+            modelLabel
+          }
+        });
       }
 
       if (isCurrentRun) {
@@ -709,9 +772,9 @@ export class CodexBridge {
         threadId: discoveredThreadId,
         assistantText,
         thinkingText,
-        toolCalls: Array.from(toolMap.values()),
+        toolCalls: collectedToolCalls,
         usage,
-        modelLabel: status.configuredModel || "codex",
+        modelLabel,
         cancelled: false
       };
     } catch (err) {

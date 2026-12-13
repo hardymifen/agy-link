@@ -70,6 +70,10 @@ test("native-bridge detects standard browser vs native iOS shell and resolves br
     assert.deepEqual(relockUpdated, { ok: true, relockMinutes: 1440 });
     assert.equal(getNativeIOSState()?.relockMinutes, 1440);
 
+    const immediateRelock = await setNativeRelockMinutes(0);
+    assert.deepEqual(immediateRelock, { ok: true, relockMinutes: 0 });
+    assert.equal(getNativeIOSState()?.relockMinutes, 0);
+
     notifyNativeTopColor("#f4f6fa");
     notifyNativeTopColor("#f4f6fa"); // deduplicated
     notifyNativeTopColor("#0b0e14");

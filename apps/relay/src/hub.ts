@@ -3,6 +3,7 @@ import {
   ClientHelloSchema,
   DaemonHelloSchema,
   PairClaimSchema,
+  PairConfirmedSchema,
   PairRegisterSchema,
   RoutedPacketSchema,
   computeHelloProof,
@@ -47,6 +48,7 @@ interface SocketState {
   queued: number;
   msgWindowStart: number;
   msgCount: number;
+  routedBytesInWindow: number;
   lastOfflineNotice: Map<string, number>;
 }
 
@@ -70,6 +72,7 @@ export const DEFAULT_HUB_LIMITS: HubLimits = {
 
 const MAX_KEY_BINDINGS = 50_000;
 const CHALLENGE_ROTATE_MS = 10 * 60_000;
+const MAX_CLAIMS_PER_CODE = 5;
 
 export class RelayHub {
   private daemons = new Map<string, DaemonSession>();
@@ -77,6 +80,8 @@ export class RelayHub {
   private sockets = new Map<WebSocket, SocketState>();
   /** "role:id" -> thumbprint of the key that first proved ownership of that id. */
   private keyBindings = new Map<string, string>();
+  /** Tracks claim forwards per live pairing code ("code::createdAt" -> count). */
+  private codeClaimCounts = new Map<string, number>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private challenge: Promise<{ publicJwk: JsonWebKey; privateKey: CryptoKey }>;
   private challengeCreatedAt = Date.now();
@@ -163,6 +168,7 @@ export class RelayHub {
       queued: 0,
       msgWindowStart: now,
       msgCount: 0,
+      routedBytesInWindow: 0,
       lastOfflineNotice: new Map()
     };
     this.sockets.set(ws, state);
@@ -193,6 +199,7 @@ export class RelayHub {
       if (nowMs - state.msgWindowStart > 10_000) {
         state.msgWindowStart = nowMs;
         state.msgCount = 0;
+        state.routedBytesInWindow = 0;
       }
       if (++state.msgCount > this.limits.maxMessagesPer10s || state.queued > 512) {
         ws.close(4008, "Rate limit exceeded");
@@ -294,10 +301,21 @@ export class RelayHub {
     }
   }
 
+  private isIdentityActive(bindKey: string): boolean {
+    if (bindKey.startsWith("daemon:")) {
+      return this.daemons.has(bindKey.slice("daemon:".length));
+    }
+    if (bindKey.startsWith("client:")) {
+      return this.clients.has(bindKey.slice("client:".length));
+    }
+    return false;
+  }
+
   /**
    * An id belongs to the first key that proved possession of it. Later hellos for that id
    * must prove the same key, so nobody else can take over the slot or its presence feed.
    * Peers that send no proof (older builds) are accepted only while the id is unbound.
+   * Active connected bindings are never evicted when the table reaches capacity.
    */
   private authorizeIdentity(
     role: "daemon" | "client",
@@ -307,11 +325,24 @@ export class RelayHub {
     if (proven === false) return false;
     const bindKey = `${role}:${id}`;
     const bound = this.keyBindings.get(bindKey);
-    if (bound) return proven === bound;
+    if (bound) {
+      if (proven !== bound) return false;
+      // Refresh LRU ordering for active legitimate owner
+      this.keyBindings.delete(bindKey);
+      this.keyBindings.set(bindKey, bound);
+      return true;
+    }
     if (proven) {
       if (this.keyBindings.size >= MAX_KEY_BINDINGS) {
-        const oldest = this.keyBindings.keys().next().value;
-        if (oldest !== undefined) this.keyBindings.delete(oldest);
+        let evicted = false;
+        for (const candidate of this.keyBindings.keys()) {
+          if (!this.isIdentityActive(candidate)) {
+            this.keyBindings.delete(candidate);
+            evicted = true;
+            break;
+          }
+        }
+        if (!evicted) return false;
       }
       this.keyBindings.set(bindKey, proven);
     }
@@ -419,7 +450,7 @@ export class RelayHub {
             prevState.id = undefined;
             this.sockets.delete(prev.ws);
           }
-          prev.ws.close(1000, "Superseded by new connection");
+          prev.ws.close(4009, "Superseded by new connection");
         }
         const subs = new Set(c.subscribedDeviceIds);
         this.clients.set(c.clientId, {
@@ -454,18 +485,53 @@ export class RelayHub {
           return;
         }
         const p = res.data;
-        if (st.role !== "daemon" || st.id !== p.deviceId) {
+        const daemon = st.role === "daemon" && st.id === p.deviceId ? this.daemons.get(p.deviceId) : undefined;
+        if (!daemon || daemon.ws !== ws) {
           this.sendError(ws, "UNAUTHORIZED", "Must authenticate with daemon.hello first");
           return;
         }
-        const entry = this.pairing.register(p);
+        const reg = this.pairing.register({
+          code: p.code,
+          deviceId: daemon.deviceId,
+          deviceName: daemon.deviceName,
+          platform: daemon.platform,
+          publicJwk: daemon.publicJwk
+        });
+        if (!reg.ok) {
+          this.sendJson(ws, {
+            kind: "control",
+            type: "ack",
+            refType: "pair.register",
+            ok: false,
+            code: reg.reason === "collision" ? "CODE_COLLISION" : "PAIR_CAPACITY",
+            message:
+              reg.reason === "collision"
+                ? "配对码与其他在线设备冲突，请重新生成"
+                : "中继配对池已满，请稍后再试"
+          });
+          return;
+        }
         this.sendJson(ws, {
           kind: "control",
           type: "ack",
           refType: "pair.register",
           ok: true,
-          data: { code: entry.code, expiresAt: entry.expiresAt }
+          data: { code: reg.entry.code, expiresAt: reg.entry.expiresAt }
         });
+        break;
+      }
+      case "pair.confirmed": {
+        const res = PairConfirmedSchema.safeParse(msg);
+        if (!res.success) {
+          this.sendError(ws, "BAD_PAIR_CONFIRMED", "Invalid pair.confirmed payload");
+          return;
+        }
+        const pc = res.data;
+        if (st.role !== "daemon" || st.id !== pc.deviceId) {
+          this.sendError(ws, "UNAUTHORIZED", "Must authenticate as owning daemon");
+          return;
+        }
+        this.pairing.consume(pc.code, pc.deviceId);
         break;
       }
       case "pair.claim": {
@@ -487,6 +553,10 @@ export class RelayHub {
           fail("请先完成握手再配对");
           return;
         }
+        if (!claim.proof || !claim.proof.trim()) {
+          fail("缺少配对核验凭证");
+          return;
+        }
         if (!this.claimLimiter.take(st.ip)) {
           fail("尝试次数过多，请稍后再试");
           return;
@@ -502,14 +572,26 @@ export class RelayHub {
           fail("目标电脑当前不在线");
           return;
         }
-        this.pairing.consume(claim.code);
+        const claimKey = `${entry.code}::${entry.createdAt}`;
+        const seenClaims = this.codeClaimCounts.get(claimKey) ?? 0;
+        if (seenClaims >= MAX_CLAIMS_PER_CODE) {
+          this.pairing.consume(entry.code, entry.deviceId);
+          this.codeClaimCounts.delete(claimKey);
+          fail("该配对码尝试次数已达上限，请在电脑端重新生成");
+          return;
+        }
+        if (this.codeClaimCounts.size > 2048) {
+          this.codeClaimCounts.clear();
+        }
+        this.codeClaimCounts.set(claimKey, seenClaims + 1);
 
         const client = this.clients.get(claim.clientId);
         if (client) {
           client.subscribedDeviceIds.add(entry.deviceId);
         }
 
-        // The daemon decides whether to trust this key (it checks `proof`); the relay only forwards.
+        // The daemon decides whether to trust this key (it checks `proof`) and sends `pair.confirmed`
+        // once cryptographic verification succeeds, so unverified claims cannot burn a valid code.
         this.sendJson(daemon.ws, {
           kind: "control",
           type: "pair.accepted",
@@ -577,13 +659,26 @@ export class RelayHub {
       return;
     }
 
-    // Dumb relay: forward the frame exactly as received, without inspecting or logging the ciphertext.
-    const target =
-      pkt.toRole === "daemon" ? this.daemons.get(pkt.toId)?.ws : this.clients.get(pkt.toId)?.ws;
+    // Verify pair/subscription scope so unrelated sockets cannot flood or evict a victim peer.
+    if (pkt.fromRole === "client") {
+      const senderClient = this.clients.get(st.id);
+      if (!senderClient || !senderClient.subscribedDeviceIds.has(pkt.toId)) {
+        this.sendError(ws, "FORBIDDEN_ROUTE", "Client is not subscribed to target device", {
+          deviceId: pkt.toId
+        });
+        return;
+      }
+    }
+
+    const targetSession =
+      pkt.toRole === "daemon" ? this.daemons.get(pkt.toId) : this.clients.get(pkt.toId);
+    const target = targetSession?.ws;
 
     if (!target || target.readyState !== 1) {
       if (pkt.toRole === "daemon") {
-        this.sendError(ws, "DEVICE_OFFLINE", `Target device ${pkt.toId} is offline`);
+        this.sendError(ws, "DEVICE_OFFLINE", `Target device ${pkt.toId} is offline`, {
+          deviceId: pkt.toId
+        });
         return;
       }
       // Tell the daemon (at most once every few seconds per phone) so it can stop streaming
@@ -598,9 +693,28 @@ export class RelayHub {
       return;
     }
 
-    if (target.bufferedAmount > this.limits.maxBufferedBytes) {
-      // The receiver cannot keep up; drop it instead of buffering without bound.
-      target.terminate();
+    if (pkt.fromRole === "daemon") {
+      const targetClient = this.clients.get(pkt.toId);
+      if (!targetClient || !targetClient.subscribedDeviceIds.has(st.id)) {
+        this.sendError(ws, "FORBIDDEN_ROUTE", "Target client is not subscribed to this device", {
+          clientId: pkt.toId
+        });
+        return;
+      }
+    }
+
+    const frameBytes = Buffer.byteLength(text, "utf8");
+    st.routedBytesInWindow += frameBytes;
+    if (st.routedBytesInWindow > this.limits.maxBufferedBytes * 2) {
+      ws.close(4008, "Routed bandwidth limit exceeded");
+      return;
+    }
+
+    if (target.bufferedAmount + frameBytes > this.limits.maxBufferedBytes) {
+      // Refuse to enqueue further bytes onto a saturated receiver instead of terminating the victim.
+      this.sendError(ws, "TARGET_BACKPRESSURE", "Target receiver buffer is full", {
+        targetId: pkt.toId
+      });
       return;
     }
     target.send(text);

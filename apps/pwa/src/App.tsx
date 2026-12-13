@@ -84,17 +84,30 @@ import {
   shouldRelock
 } from "./store/pin-lockout";
 import {
+  applyOptimisticSessionMetaPatch,
+  clearComposerDraft,
+  clearComposerDraftsByPrefix,
   clearDeviceCache,
+  commitSessionMetaMutationSuccess,
+  consumeArmedQueueAutoDrain,
+  createQueueAutoDrainMachineState,
+  createSessionMetaMutationTracker,
   deleteCachedSession,
+  evaluateQueueAutoDrain,
   getCachedDevice,
   getCachedDeviceSync,
   getCachedSession,
   getCachedSessionSync,
-  loadAllCachedQueues,
+  getWebRelockAfterMs,
+  loadFullPendingQueuesFromIdb,
   loadQueuedStateSync,
   persistSessionQueue,
+  reconcileHydratedPendingQueues,
+  removeAutoDrainKeys,
+  rollbackOptimisticSessionMetaPatch,
   saveCachedDevice,
-  saveCachedSession
+  saveCachedSession,
+  syncSessionsRunningForAutoDrain
 } from "./store/session-cache";
 import { ChatView, type QueuedPromptItem } from "./components/ChatView";
 // Settings and usage panels are opened rarely: keep them out of the startup bundle.
@@ -340,11 +353,11 @@ export function App() {
   queuedPromptsRef.current = queuedPromptsByKey;
   const queuePausedRef = useRef<Record<string, boolean>>(queuePausedByKey);
   queuePausedRef.current = queuePausedByKey;
-  const dirtyQueueKeysRef = useRef<Set<string>>(new Set());
+  const mutatedQueueKeysRef = useRef<Set<string>>(new Set());
   const [pushingQueueId, setPushingQueueId] = useState<string | null>(null);
-  const prevEffectiveRunningRef = useRef(false);
-  const prevQueueKeyRef = useRef<string | null>(null);
+  const autoDrainMachineRef = useRef(createQueueAutoDrainMachineState());
   const autoDrainingRef = useRef(false);
+  const metaMutationTrackerRef = useRef(createSessionMetaMutationTracker());
   const [screenShot, setScreenShot] = useState<{
     dataBase64: string;
     capturedAt: string;
@@ -377,7 +390,14 @@ export function App() {
         return;
       }
       const lockConfigured = Boolean(getSavedBiometricLock() || getSavedPinHash());
-      if (shouldRelock(hiddenAtRef.current, Date.now(), lockConfigured, RELOCK_AFTER_MS)) {
+      if (
+        shouldRelock(
+          hiddenAtRef.current,
+          Date.now(),
+          lockConfigured,
+          getWebRelockAfterMs(RELOCK_AFTER_MS)
+        )
+      ) {
         autoBioTriggeredRef.current = false;
         setLockWakeEpoch((n) => n + 1);
         setPinAttempt("");
@@ -392,6 +412,13 @@ export function App() {
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, []);
+
+  useEffect(() => {
+    if (!locked) return;
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  }, [locked]);
 
   useEffect(() => {
     if (!locked || pinLockout.lockedUntil <= Date.now()) return;
@@ -826,44 +853,23 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
-    void loadAllCachedQueues().then(({ queues, paused }) => {
+    void loadFullPendingQueuesFromIdb().then(({ queues: idbQueues, paused: idbPaused }) => {
       if (cancelled) return;
-      const dirty = dirtyQueueKeysRef.current;
-      const nextQueues = { ...queuedPromptsRef.current };
-      const nextPaused = { ...queuePausedRef.current };
-      let changed = false;
-
-      for (const [k, items] of Object.entries(queues)) {
-        if (dirty.has(k) || items.length === 0) continue;
-        const cur = nextQueues[k];
-        const hasMoreImages =
-          cur &&
-          cur.length === items.length &&
-          items.some((it, i) => it.images.length > (cur[i]?.images.length ?? 0));
-        const hasMoreAttachments =
-          cur &&
-          cur.length === items.length &&
-          items.some((it, i) => {
-            const nextAtts = it.attachments ?? [];
-            const curAtts = cur[i]?.attachments ?? [];
-            if (nextAtts.length > curAtts.length) return true;
-            return nextAtts.some(
-              (a, ai) => a.content.length > (curAtts[ai]?.content.length ?? 0)
-            );
-          });
-        if (!cur || cur.length === 0 || hasMoreImages || hasMoreAttachments) {
-          nextQueues[k] = items;
-          if (paused[k]) nextPaused[k] = true;
-          else delete nextPaused[k];
-          changed = true;
+      const reconciled = reconcileHydratedPendingQueues({
+        localQueues: queuedPromptsRef.current,
+        localPaused: queuePausedRef.current,
+        idbQueues,
+        idbPaused,
+        mutatedKeys: mutatedQueueKeysRef.current
+      });
+      if (reconciled.changed) {
+        queuedPromptsRef.current = reconciled.queues;
+        queuePausedRef.current = reconciled.paused;
+        setQueuedPromptsByKey(reconciled.queues);
+        setQueuePausedByKey(reconciled.paused);
+        for (const k of reconciled.reconciledMutatedKeys) {
+          persistSessionQueue(k, reconciled.queues[k] ?? [], Boolean(reconciled.paused[k]));
         }
-      }
-
-      if (changed) {
-        queuedPromptsRef.current = nextQueues;
-        queuePausedRef.current = nextPaused;
-        setQueuedPromptsByKey(nextQueues);
-        setQueuePausedByKey(nextPaused);
       }
     });
     return () => {
@@ -2292,7 +2298,7 @@ export function App() {
           const qKey = `${devId}::${sid}`;
           const qItems = queuedPromptsRef.current[qKey] ?? [];
           if (qItems.length > 0 && !queuePausedRef.current[qKey]) {
-            dirtyQueueKeysRef.current.add(qKey);
+            mutatedQueueKeysRef.current.add(qKey);
             const nextPaused = { ...queuePausedRef.current, [qKey]: true };
             queuePausedRef.current = nextPaused;
             setQueuePausedByKey(nextPaused);
@@ -2932,10 +2938,10 @@ export function App() {
     text: string,
     images: PromptImage[],
     attachments?: PromptFileAttachment[]
-  ) {
-    if (!client || !activeDevice) return;
+  ): Promise<boolean> {
+    if (!client || !activeDevice) return false;
     const validAttachments = attachments ?? [];
-    if (!text.trim() && images.length === 0 && validAttachments.length === 0) return;
+    if (!text.trim() && images.length === 0 && validAttachments.length === 0) return false;
 
     const devId = activeDevice.deviceId;
     let reqEpoch = contextEpochRef.current;
@@ -2957,9 +2963,9 @@ export function App() {
         draftTarget?.projectId ?? activeSession?.projectId,
         desiredCfg
       );
-      if (!sid) return;
+      if (!sid) return false;
       if (activeDeviceIdRef.current !== devId || activeSessionRef.current !== sid) {
-        return;
+        return false;
       }
       reqEpoch = contextEpochRef.current;
       newlyCreated = true;
@@ -2989,7 +2995,7 @@ export function App() {
             contextEpochRef.current !== reqEpoch ||
             activeSessionRef.current !== sid
           ) {
-            return;
+            return false;
           }
           sessionConfigRef.current = updated.config;
           setSessionConfig(updated.config);
@@ -2999,13 +3005,13 @@ export function App() {
             contextEpochRef.current !== reqEpoch ||
             activeSessionRef.current !== sid
           ) {
-            return;
+            return false;
           }
           // Non-fatal; prompt proceeds with default session config
         }
       }
     }
-    if (!sid) return;
+    if (!sid) return false;
 
     // If watching a desktop-only brain session:
     // - when Sidecar is connected for "antigravity", ensure brain.watch without spawning ACP
@@ -3033,7 +3039,7 @@ export function App() {
           contextEpochRef.current !== reqEpoch ||
           activeSessionRef.current !== sid
         ) {
-          return;
+          return false;
         }
         sessionConfigRef.current = loaded.config;
         setSessionConfig(loaded.config);
@@ -3053,7 +3059,7 @@ export function App() {
       contextEpochRef.current !== reqEpoch ||
       activeSessionRef.current !== sid
     ) {
-      return;
+      return false;
     }
 
     // Approving a Plan/Artifact ("Proceed") automatically exits read-only "plan" mode
@@ -3133,13 +3139,17 @@ export function App() {
         contextEpochRef.current === reqEpoch &&
         activeSessionRef.current === sid
       ) {
-        commitActiveMessages(devId, sid, (prev) =>
-          prev.filter(
-            (m) =>
-              m.id !== optTurnId ||
-              Boolean(m.content || m.thinking || (m.toolCalls && m.toolCalls.length > 0))
-          )
-        );
+        commitActiveMessages(devId, sid, (prev) => {
+          const optMsg = prev.find((m) => m.id === optTurnId);
+          const producedOutput = Boolean(
+            optMsg &&
+              (optMsg.content ||
+                optMsg.thinking ||
+                (optMsg.toolCalls && optMsg.toolCalls.length > 0))
+          );
+          if (producedOutput) return prev;
+          return prev.filter((m) => m.id !== optTurnId && m.id !== userMsgId);
+        });
         runningRef.current = false;
         setRunning(false);
       }
@@ -3151,7 +3161,7 @@ export function App() {
       contextEpochRef.current !== reqEpoch ||
       activeSessionRef.current !== sid
     ) {
-      return;
+      return true;
     }
 
     if (promptRes?.sessionId && promptRes.sessionId !== sid) {
@@ -3223,12 +3233,13 @@ export function App() {
       void startBackgroundWatch(devId, nextSid, sessionLoadSeqRef.current);
       refreshSessionsOnly(devId);
       showToast("已衔接作答，正在手机端继续推进");
-      return;
+      return true;
     }
 
     if (newlyCreated) {
       refreshSessionsOnly(devId);
     }
+    return true;
   }
 
   async function handleCancelTurn() {
@@ -3239,7 +3250,7 @@ export function App() {
     const qKey = `${devId}::${sid}`;
     const qItems = queuedPromptsRef.current[qKey] ?? [];
     if (qItems.length > 0) {
-      dirtyQueueKeysRef.current.add(qKey);
+      mutatedQueueKeysRef.current.add(qKey);
       const nextPaused = { ...queuePausedRef.current, [qKey]: true };
       queuePausedRef.current = nextPaused;
       setQueuePausedByKey(nextPaused);
@@ -3484,33 +3495,17 @@ export function App() {
     const devId = activeDevice.deviceId;
     const reqEpoch = contextEpochRef.current;
 
-    // Optimistic UI update for instant feedback
-    const prevSnapshot = sessionsRef.current;
-    setSessions((prev) =>
-      prev.map((s) => {
-        if (s.sessionId !== sessionId) return s;
-        const nextMeta: SessionMeta = { ...s.meta, ...patch };
-        if (typeof patch.customTitle === "string") {
-          nextMeta.customTitle = patch.customTitle.trim() || undefined;
-        }
-        const nextTitle =
-          typeof patch.customTitle === "string" && patch.customTitle.trim()
-            ? patch.customTitle.trim()
-            : s.title;
-        const nextUnread =
-          patch.markedAsUnread === true
-            ? true
-            : patch.markedAsUnread === false
-              ? false
-              : s.unread;
-        return {
-          ...s,
-          title: nextTitle,
-          unread: nextUnread,
-          meta: nextMeta
-        };
-      })
+    // Scoped per-session, per-field optimistic UI update & version tracking
+    const optimistic = applyOptimisticSessionMetaPatch(
+      sessionsRef.current,
+      metaMutationTrackerRef.current,
+      devId,
+      sessionId,
+      patch
     );
+    const token = optimistic.token;
+    sessionsRef.current = optimistic.sessions;
+    setSessions(optimistic.sessions);
 
     try {
       const res = await client.call<{ meta: SessionMeta }>(
@@ -3525,25 +3520,14 @@ export function App() {
         return;
       }
       setSessions((prev) => {
-        const next = prev.map((s) => {
-          if (s.sessionId !== sessionId) return s;
-          const nextTitle =
-            typeof patch.customTitle === "string" && patch.customTitle.trim()
-              ? patch.customTitle.trim()
-              : s.title;
-          const nextUnread =
-            patch.markedAsUnread === true
-              ? true
-              : patch.markedAsUnread === false
-                ? false
-                : s.unread;
-          return {
-            ...s,
-            title: nextTitle,
-            unread: nextUnread,
-            meta: res.meta
-          };
-        });
+        const next = commitSessionMetaMutationSuccess(
+          prev,
+          metaMutationTrackerRef.current,
+          token,
+          patch,
+          res.meta
+        );
+        sessionsRef.current = next;
         saveCachedDevice(devId, { sessions: next });
         return next;
       });
@@ -3564,7 +3548,16 @@ export function App() {
         activeDeviceIdRef.current === devId &&
         contextEpochRef.current === reqEpoch
       ) {
-        setSessions(prevSnapshot);
+        setSessions((prev) => {
+          const next = rollbackOptimisticSessionMetaPatch(
+            prev,
+            metaMutationTrackerRef.current,
+            token
+          );
+          sessionsRef.current = next;
+          saveCachedDevice(devId, { sessions: next });
+          return next;
+        });
       }
       showToast(err instanceof Error ? err.message : "更新会话状态失败");
     }
@@ -3599,7 +3592,9 @@ export function App() {
       });
       void deleteCachedSession(devId, sessionId);
       const qKey = `${devId}::${sessionId}`;
-      dirtyQueueKeysRef.current.add(qKey);
+      mutatedQueueKeysRef.current.add(qKey);
+      clearComposerDraft(qKey);
+      removeAutoDrainKeys(autoDrainMachineRef.current, qKey);
       persistSessionQueue(qKey, [], false);
       if (qKey in queuedPromptsRef.current) {
         const nextQueues = { ...queuedPromptsRef.current };
@@ -3699,7 +3694,7 @@ export function App() {
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
       createdAt: new Date().toISOString()
     };
-    dirtyQueueKeysRef.current.add(key);
+    mutatedQueueKeysRef.current.add(key);
     const nextItems = [...(queuedPromptsRef.current[key] ?? []), item];
     const nextQueues = { ...queuedPromptsRef.current, [key]: nextItems };
     queuedPromptsRef.current = nextQueues;
@@ -3717,7 +3712,7 @@ export function App() {
     if (!key) return;
     const list = queuedPromptsRef.current[key] ?? [];
     if (!list.some((it) => it.id === id)) return;
-    dirtyQueueKeysRef.current.add(key);
+    mutatedQueueKeysRef.current.add(key);
     const nextItems = list.map((it) => (it.id === id ? { ...it, text: nextText } : it));
     const nextQueues = { ...queuedPromptsRef.current, [key]: nextItems };
     queuedPromptsRef.current = nextQueues;
@@ -3729,7 +3724,7 @@ export function App() {
   function handleRemoveQueuedPrompt(id: string) {
     const key = activeQueueKey();
     if (!key) return;
-    dirtyQueueKeysRef.current.add(key);
+    mutatedQueueKeysRef.current.add(key);
     const nextItems = (queuedPromptsRef.current[key] ?? []).filter((item) => item.id !== id);
     const nextQueues = { ...queuedPromptsRef.current };
     if (nextItems.length === 0) delete nextQueues[key];
@@ -3751,7 +3746,7 @@ export function App() {
   function handleClearQueuedPrompts() {
     const key = activeQueueKey();
     if (!key) return;
-    dirtyQueueKeysRef.current.add(key);
+    mutatedQueueKeysRef.current.add(key);
     const nextQueues = { ...queuedPromptsRef.current };
     delete nextQueues[key];
     queuedPromptsRef.current = nextQueues;
@@ -3766,40 +3761,54 @@ export function App() {
     persistSessionQueue(key, [], false);
   }
 
-  async function handlePushQueuedPrompt(id: string) {
-    const key = activeQueueKey();
-    if (!key || pushingQueueId) return;
-    const list = queuedPromptsRef.current[key] ?? [];
+  async function handlePushQueuedPrompt(id: string, explicitQueueKey?: string) {
+    const originQueueKey = explicitQueueKey ?? activeQueueKey();
+    if (!originQueueKey || pushingQueueId) return;
+    const list = queuedPromptsRef.current[originQueueKey] ?? [];
     const target = list.find((item) => item.id === id);
     if (!target) return;
 
     setPushingQueueId(id);
-    dirtyQueueKeysRef.current.add(key);
+    mutatedQueueKeysRef.current.add(originQueueKey);
     const remaining = list.filter((item) => item.id !== id);
     const nextQueues = { ...queuedPromptsRef.current };
-    if (remaining.length === 0) delete nextQueues[key];
-    else nextQueues[key] = remaining;
+    if (remaining.length === 0) delete nextQueues[originQueueKey];
+    else nextQueues[originQueueKey] = remaining;
     queuedPromptsRef.current = nextQueues;
     setQueuedPromptsByKey(nextQueues);
 
-    if (queuePausedRef.current[key]) {
+    if (queuePausedRef.current[originQueueKey]) {
       const nextPaused = { ...queuePausedRef.current };
-      delete nextPaused[key];
+      delete nextPaused[originQueueKey];
       queuePausedRef.current = nextPaused;
       setQueuePausedByKey(nextPaused);
     }
-    persistSessionQueue(key, remaining, false);
+    persistSessionQueue(originQueueKey, remaining, false);
 
-    try {
-      await handleSendPrompt(target.text, target.images, target.attachments);
-      showToast("已推入当前对话");
-    } catch (err) {
-      // Restore back to front of queue if dispatch failed
-      const restored = [target, ...(queuedPromptsRef.current[key] ?? [])];
-      const restoredQueues = { ...queuedPromptsRef.current, [key]: restored };
+    const restoreToOriginHead = () => {
+      const existing = (queuedPromptsRef.current[originQueueKey] ?? []).filter(
+        (item) => item.id !== target.id
+      );
+      const restored = [target, ...existing];
+      const restoredQueues = { ...queuedPromptsRef.current, [originQueueKey]: restored };
       queuedPromptsRef.current = restoredQueues;
       setQueuedPromptsByKey(restoredQueues);
-      persistSessionQueue(key, restored, Boolean(queuePausedRef.current[key]));
+      persistSessionQueue(
+        originQueueKey,
+        restored,
+        Boolean(queuePausedRef.current[originQueueKey])
+      );
+    };
+
+    try {
+      const sent = await handleSendPrompt(target.text, target.images, target.attachments);
+      if (!sent) {
+        restoreToOriginHead();
+        return;
+      }
+      showToast("已推入当前对话");
+    } catch (err) {
+      restoreToOriginHead();
       showToast(err instanceof Error ? err.message : "推入消息失败");
     } finally {
       setPushingQueueId(null);
@@ -3809,7 +3818,7 @@ export function App() {
   function handleResumeQueueAutoDrain() {
     const key = activeQueueKey();
     if (!key) return;
-    dirtyQueueKeysRef.current.add(key);
+    mutatedQueueKeysRef.current.add(key);
     if (queuePausedRef.current[key]) {
       const nextPaused = { ...queuePausedRef.current };
       delete nextPaused[key];
@@ -3820,7 +3829,7 @@ export function App() {
     persistSessionQueue(key, list, false);
     const isNowRunning = running || Boolean(activeSession?.running);
     if (!isNowRunning && list.length > 0 && activeOnline && !loadingSession) {
-      void handlePushQueuedPrompt(list[0].id);
+      void handlePushQueuedPrompt(list[0].id, key);
     }
   }
 
@@ -3833,33 +3842,53 @@ export function App() {
   const currentQueuePaused = currentQueueKey ? Boolean(queuePausedByKey[currentQueueKey]) : false;
 
   useEffect(() => {
-    const wasRunning = prevEffectiveRunningRef.current;
-    const prevKey = prevQueueKeyRef.current;
-    prevEffectiveRunningRef.current = effectiveRunningNow;
-    prevQueueKeyRef.current = currentQueueKey;
-    if (
-      prevKey !== currentQueueKey ||
-      !wasRunning ||
-      effectiveRunningNow ||
-      !currentQueueKey ||
-      currentQueue.length === 0 ||
-      currentQueuePaused ||
-      !activeOnline ||
-      loadingSession ||
-      autoDrainingRef.current
-    ) {
+    syncSessionsRunningForAutoDrain(
+      autoDrainMachineRef.current,
+      activeDevice?.deviceId,
+      sessions,
+      queuedPromptsByKey,
+      queuePausedByKey,
+      currentQueueKey
+    );
+    const decision = evaluateQueueAutoDrain(autoDrainMachineRef.current, {
+      currentQueueKey,
+      effectiveRunningNow,
+      queueLength: currentQueue.length,
+      queuePaused: currentQueuePaused,
+      activeOnline,
+      loadingSession,
+      autoDraining: autoDrainingRef.current,
+      headItemId: currentQueue[0]?.id ?? null
+    });
+    if (!decision.shouldScheduleDrain || !decision.targetQueueKey || !decision.targetItemId) {
       return;
     }
-    const nextItem = currentQueue[0];
+    const targetKey = decision.targetQueueKey;
     const timer = window.setTimeout(() => {
       if (autoDrainingRef.current) return;
+      const latestList = queuedPromptsRef.current[targetKey] ?? [];
+      if (latestList.length === 0 || queuePausedRef.current[targetKey]) {
+        consumeArmedQueueAutoDrain(autoDrainMachineRef.current, targetKey);
+        return;
+      }
+      const liveKey = activeDeviceIdRef.current
+        ? `${activeDeviceIdRef.current}::${activeSessionRef.current ?? "__draft__"}`
+        : null;
+      if (liveKey !== targetKey) {
+        return;
+      }
+      consumeArmedQueueAutoDrain(autoDrainMachineRef.current, targetKey);
       autoDrainingRef.current = true;
-      void handlePushQueuedPrompt(nextItem.id).finally(() => {
+      void handlePushQueuedPrompt(latestList[0]!.id, targetKey).finally(() => {
         autoDrainingRef.current = false;
       });
     }, 280);
     return () => window.clearTimeout(timer);
   }, [
+    activeDevice?.deviceId,
+    sessions,
+    queuedPromptsByKey,
+    queuePausedByKey,
     effectiveRunningNow,
     currentQueueKey,
     currentQueue,
@@ -3874,9 +3903,11 @@ export function App() {
     clearDeviceKeyCache(deviceId);
     void clearDeviceCache(deviceId);
     const prefix = `${deviceId}::`;
+    clearComposerDraftsByPrefix(prefix);
+    removeAutoDrainKeys(autoDrainMachineRef.current, (k) => k.startsWith(prefix));
     const nextQueues: Record<string, QueuedPromptItem[]> = {};
     for (const [k, v] of Object.entries(queuedPromptsRef.current)) {
-      if (k.startsWith(prefix)) dirtyQueueKeysRef.current.add(k);
+      if (k.startsWith(prefix)) mutatedQueueKeysRef.current.add(k);
       else nextQueues[k] = v;
     }
     queuedPromptsRef.current = nextQueues;
@@ -4057,13 +4088,13 @@ export function App() {
     question: string,
     images: PromptImage[],
     attachments?: PromptFileAttachment[]
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (!client || !activeDevice) {
       throw new Error("设备未连接，请先连接或选择一台设备");
     }
     const cleanQ = question.trim();
     const validAttachments = attachments ?? [];
-    if (!cleanQ && images.length === 0 && validAttachments.length === 0) return;
+    if (!cleanQ && images.length === 0 && validAttachments.length === 0) return false;
     const devId = activeDevice.deviceId;
     const parentSid = activeSessionRef.current;
     const reqEpoch = contextEpochRef.current;
@@ -4093,7 +4124,7 @@ export function App() {
       activeSessionRef.current !== parentSid
     ) {
       showToast("旁路快问已在原对话启动，切回后可在概览查看");
-      return;
+      return true;
     }
     const sqTitle = res.title?.trim() || cleanQ.slice(0, 32) || "旁路快问";
     handleOpenSubsessionTab(
@@ -4103,6 +4134,7 @@ export function App() {
       parentSid ? "旁路分支提问 · 正在并行作答" : "旁路快问 · 正在并行作答"
     );
     setOverviewDirtyPulse((v) => v + 1);
+    return true;
   }
 
   async function handleOpenSideQuestionInMain(
@@ -4620,13 +4652,20 @@ export function App() {
     return () => document.removeEventListener("visibilitychange", tryInvoke);
   }, [locked, showPinFallback, lockWakeEpoch, triggerBiometricUnlock]);
 
-  if (locked) {
-    const hasBio = Boolean(getSavedBiometricLock());
-    const hasPin = Boolean(getSavedPinHash());
-    if (hasBio && !showPinFallback) {
+  const hasBioLock = Boolean(getSavedBiometricLock());
+  const hasPinLock = Boolean(getSavedPinHash());
+  const lockConfig = hasBioLock || hasPinLock;
+  const showLockOverlay = locked && lockConfig;
+
+  const lockOverlay = (() => {
+    if (!showLockOverlay) return null;
+    if (hasBioLock && !showPinFallback) {
       return (
         <div
-          className="fixed inset-0 flex flex-col items-center justify-center bg-[var(--bg-system)] text-[var(--label)] px-6 select-none"
+          role="dialog"
+          aria-modal="true"
+          aria-label="面容 ID 解锁"
+          className="fixed inset-0 z-[200] flex flex-col items-center justify-center bg-[var(--bg-system)] text-[var(--label)] px-6 select-none"
           style={{
             paddingTop: "env(safe-area-inset-top, 0px)",
             paddingBottom: "max(env(safe-area-inset-bottom, 0px), 24px)"
@@ -4667,7 +4706,7 @@ export function App() {
             <p className="ios-footnote min-h-[20px] text-[var(--ios-red)]">
               {biometricError ?? ""}
             </p>
-            {hasPin && (
+            {hasPinLock && (
               <button
                 type="button"
                 onClick={() => setShowPinFallback(true)}
@@ -4697,7 +4736,10 @@ export function App() {
     };
     return (
       <div
-        className="fixed inset-0 flex flex-col items-center justify-center bg-[var(--bg-system)] text-[var(--label)] px-6 select-none"
+        role="dialog"
+        aria-modal="true"
+        aria-label="输入锁屏密码"
+        className="fixed inset-0 z-[200] flex flex-col items-center justify-center bg-[var(--bg-system)] text-[var(--label)] px-6 select-none"
         style={{
           paddingTop: "env(safe-area-inset-top, 0px)",
           paddingBottom: "max(env(safe-area-inset-bottom, 0px), 24px)"
@@ -4726,7 +4768,7 @@ export function App() {
               ? `输错次数过多，请 ${formatLockoutRemaining(lockoutLeftMs)}后再试`
               : (pinError ?? "")}
           </p>
-          {hasBio && (
+          {hasBioLock && (
             <button
               type="button"
               onClick={() => {
@@ -4776,23 +4818,32 @@ export function App() {
         </div>
       </div>
     );
-  }
+  })();
 
   if (!profile || !client) {
     return (
-      <div className="fixed inset-0 flex flex-col items-center justify-center gap-4 bg-[var(--agy-base-top-bg,var(--bg-system))] text-[var(--label)] px-6">
-        <img
-          src="./icons/icon-192.png?v=2"
-          alt="AgyLink"
-          width={72}
-          height={72}
-          className="w-[72px] h-[72px] rounded-[16px] shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
-        />
-        <div className="w-28 h-[3px] rounded-full bg-[var(--fill-3)] overflow-hidden">
-          <div className="h-full w-2/5 rounded-full bg-[var(--ios-blue)] agy-indeterminate-bar" />
+      <>
+        <div
+          inert={showLockOverlay || undefined}
+          aria-hidden={showLockOverlay || undefined}
+          className={`fixed inset-0 flex flex-col items-center justify-center gap-4 bg-[var(--agy-base-top-bg,var(--bg-system))] text-[var(--label)] px-6 ${
+            showLockOverlay ? "pointer-events-none select-none" : ""
+          }`}
+        >
+          <img
+            src="./icons/icon-192.png?v=2"
+            alt="AgyLink"
+            width={72}
+            height={72}
+            className="w-[72px] h-[72px] rounded-[16px] shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
+          />
+          <div className="w-28 h-[3px] rounded-full bg-[var(--fill-3)] overflow-hidden">
+            <div className="h-full w-2/5 rounded-full bg-[var(--ios-blue)] agy-indeterminate-bar" />
+          </div>
+          <div className="ios-footnote text-[var(--label-2)]">正在初始化本地端到端密钥…</div>
         </div>
-        <div className="ios-footnote text-[var(--label-2)]">正在初始化本地端到端密钥…</div>
-      </div>
+        {lockOverlay}
+      </>
     );
   }
 
@@ -4800,13 +4851,18 @@ export function App() {
   const effectiveMobileView: "list" | "chat" = activeDevice ? mobileView : "chat";
 
   return (
+    <>
     <div
+      inert={showLockOverlay || undefined}
+      aria-hidden={showLockOverlay || undefined}
       style={
         viewportBox
           ? { top: `${viewportBox.top}px`, height: `${viewportBox.height}px`, bottom: "auto" }
           : undefined
       }
-      className="fixed inset-0 flex bg-[var(--agy-effective-top-bg,var(--agy-base-top-bg,var(--bg-app)))] overflow-hidden"
+      className={`fixed inset-0 flex bg-[var(--agy-effective-top-bg,var(--agy-base-top-bg,var(--bg-app)))] overflow-hidden ${
+        showLockOverlay ? "pointer-events-none select-none" : ""
+      }`}
     >
       {/* Non-transformed safe-area top cap below z-10 chat/modals so push transitions never expose header color seams */}
       <div
@@ -5134,8 +5190,10 @@ export function App() {
               ? formatArtifactApprovalMessage(artifactPath, action.comment, currentProjectDir)
               : formatArtifactCommentMessage(artifactPath, action.comment ?? "", currentProjectDir);
             try {
-              await handleSendPrompt(msg, []);
-              showToast(action.approved ? "已批准执行该方案" : "已发送文档修改意见");
+              const sent = await handleSendPrompt(msg, []);
+              if (sent !== false) {
+                showToast(action.approved ? "已批准执行该方案" : "已发送文档修改意见");
+              }
             } catch (err) {
               showToast(err instanceof Error ? err.message : "提交文档审阅反馈失败");
               throw err;
@@ -5269,5 +5327,7 @@ export function App() {
 
       <ToastHost />
     </div>
+    {lockOverlay}
+    </>
   );
 }

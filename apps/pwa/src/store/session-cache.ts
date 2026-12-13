@@ -4,6 +4,7 @@ import type {
   PromptFileAttachment,
   PromptImage,
   SessionConfigState,
+  SessionMeta,
   SessionSummary,
   SlashCommandItem,
   TranscriptItem
@@ -35,6 +36,8 @@ export interface CachedQueuedPrompt {
   id: string;
   text: string;
   images: PromptImage[];
+  /** Preserves image-only item slot in stripped localStorage fallback until IDB hydrates full images. */
+  strippedImageCount?: number;
   attachments?: PromptFileAttachment[];
   createdAt: string;
 }
@@ -65,6 +68,7 @@ const memDeviceWriteSeq = new Map<string, number>();
 let cacheWriteSeq = 0;
 const dirtyQueueKeys = new Set<string>();
 let memQueuesSeeded = false;
+let idbQueuesHydrated = false;
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -108,11 +112,23 @@ export function sanitizeQueuedItems(raw: unknown): CachedQueuedPrompt[] {
             ...(typeof a.size === "number" && a.size >= 0 ? { size: a.size } : {})
           }))
       : [];
-    if (!id || (!text.trim() && images.length === 0 && attachments.length === 0)) continue;
+    const strippedImageCount =
+      typeof rec.strippedImageCount === "number" &&
+      Number.isFinite(rec.strippedImageCount) &&
+      rec.strippedImageCount > 0
+        ? Math.floor(rec.strippedImageCount)
+        : 0;
+    if (
+      !id ||
+      (!text.trim() && images.length === 0 && attachments.length === 0 && strippedImageCount === 0)
+    ) {
+      continue;
+    }
     out.push({
       id,
       text,
       images,
+      ...(images.length === 0 && strippedImageCount > 0 ? { strippedImageCount } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       createdAt
     });
@@ -176,18 +192,22 @@ function writeQueuesLocalMirror(
   const writeStripped = () => {
     const stripped: Record<string, CachedQueuedPrompt[]> = {};
     for (const [k, items] of Object.entries(nonEmptyQueues)) {
-      stripped[k] = items.map((it) => ({
-        ...it,
-        images: [],
-        ...(it.attachments && it.attachments.length > 0
-          ? {
-              attachments: it.attachments.map((a) => ({
-                ...a,
-                content: ""
-              }))
-            }
-          : {})
-      }));
+      stripped[k] = items.map((it) => {
+        const imgCount = it.images.length || (it.strippedImageCount ?? 0);
+        return {
+          ...it,
+          images: [],
+          ...(imgCount > 0 ? { strippedImageCount: imgCount } : {}),
+          ...(it.attachments && it.attachments.length > 0
+            ? {
+                attachments: it.attachments.map((a) => ({
+                  ...a,
+                  content: ""
+                }))
+              }
+            : {})
+        };
+      });
     }
     localStorage.setItem(
       LS_QUEUES_KEY,
@@ -483,6 +503,162 @@ export function saveCachedDevice(
   });
 }
 
+export function enrichQueuedItemFromAuthoritative<T extends CachedQueuedPrompt>(
+  curItem: T,
+  fullItem: CachedQueuedPrompt | undefined
+): { item: T; enriched: boolean } {
+  if (!fullItem) return { item: curItem, enriched: false };
+  let nextImages = curItem.images;
+  let enriched = false;
+  if (curItem.images.length === 0 && fullItem.images.length > 0) {
+    nextImages = fullItem.images;
+    enriched = true;
+  }
+
+  let nextAttachments = curItem.attachments;
+  const fullAtts = fullItem.attachments ?? [];
+  if (fullAtts.length > 0) {
+    const curAtts = curItem.attachments ?? [];
+    if (curAtts.length === 0) {
+      nextAttachments = fullAtts;
+      enriched = true;
+    } else if (curAtts.some((a) => a.content.length === 0)) {
+      let attChanged = false;
+      const repaired = curAtts.map((att, idx) => {
+        if (att.content.length > 0) return att;
+        const byIdx =
+          fullAtts[idx] && fullAtts[idx]!.name === att.name && fullAtts[idx]!.content.length > 0
+            ? fullAtts[idx]
+            : undefined;
+        const match =
+          byIdx ?? fullAtts.find((fa) => fa.name === att.name && fa.content.length > 0);
+        if (!match) return att;
+        attChanged = true;
+        return {
+          ...att,
+          content: match.content,
+          ...(att.mimeType === undefined && match.mimeType !== undefined
+            ? { mimeType: match.mimeType }
+            : {}),
+          ...(att.size === undefined && match.size !== undefined ? { size: match.size } : {})
+        };
+      });
+      if (attChanged) {
+        nextAttachments = repaired;
+        enriched = true;
+      }
+    }
+  }
+
+  if (!enriched) return { item: curItem, enriched: false };
+  const nextItem: T = {
+    ...curItem,
+    images: nextImages,
+    ...(nextAttachments && nextAttachments.length > 0 ? { attachments: nextAttachments } : {})
+  };
+  if (nextImages.length > 0 && "strippedImageCount" in nextItem) {
+    delete nextItem.strippedImageCount;
+  }
+  return {
+    item: nextItem,
+    enriched: true
+  };
+}
+
+function queuedListsEqual(
+  a: CachedQueuedPrompt[] | undefined,
+  b: CachedQueuedPrompt[] | undefined
+): boolean {
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    const ia = listA[i]!;
+    const ib = listB[i]!;
+    if (ia.id !== ib.id || ia.text !== ib.text || ia.images.length !== ib.images.length) {
+      return false;
+    }
+    for (let j = 0; j < ia.images.length; j += 1) {
+      if (ia.images[j]?.dataBase64 !== ib.images[j]?.dataBase64) return false;
+    }
+    const attA = ia.attachments ?? [];
+    const attB = ib.attachments ?? [];
+    if (attA.length !== attB.length) return false;
+    for (let j = 0; j < attA.length; j += 1) {
+      if (attA[j]?.name !== attB[j]?.name || attA[j]?.content !== attB[j]?.content) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Reconciles initial localStorage queue state with authoritative IndexedDB queues:
+ * - For keys NOT mutated since boot, unconditionally adopts IDB `fullList` (even when stripped
+ *   localStorage dropped image-only items so lengths differ or localList was empty).
+ * - For keys mutated before IDB resolved, reconciles by item `id` so surviving items recover
+ *   their full `images` and `attachments` while keeping user text edits / newly added items.
+ */
+export function reconcileHydratedPendingQueues<T extends CachedQueuedPrompt>(input: {
+  localQueues: Record<string, T[]>;
+  localPaused: Record<string, boolean>;
+  idbQueues: Record<string, T[]>;
+  idbPaused: Record<string, boolean>;
+  mutatedKeys: ReadonlySet<string>;
+}): {
+  queues: Record<string, T[]>;
+  paused: Record<string, boolean>;
+  reconciledMutatedKeys: string[];
+  changed: boolean;
+} {
+  const nextQueues: Record<string, T[]> = { ...input.localQueues };
+  const nextPaused: Record<string, boolean> = { ...input.localPaused };
+  const reconciledMutatedKeys: string[] = [];
+  let changed = false;
+
+  for (const [key, fullList] of Object.entries(input.idbQueues)) {
+    if (!fullList || fullList.length === 0) continue;
+    if (!input.mutatedKeys.has(key)) {
+      const prevList = nextQueues[key];
+      const prevPaused = Boolean(nextPaused[key]);
+      const targetPaused = Boolean(input.idbPaused[key]);
+      if (!queuedListsEqual(prevList, fullList) || prevPaused !== targetPaused) {
+        nextQueues[key] = fullList;
+        if (targetPaused) nextPaused[key] = true;
+        else delete nextPaused[key];
+        changed = true;
+      }
+      continue;
+    }
+
+    const curList = nextQueues[key];
+    if (!curList || curList.length === 0) continue;
+    const fullById = new Map<string, T>(fullList.map((it) => [it.id, it]));
+    let listEnriched = false;
+    const mergedList = curList.map((curItem) => {
+      const { item, enriched } = enrichQueuedItemFromAuthoritative(
+        curItem,
+        fullById.get(curItem.id)
+      );
+      if (enriched) listEnriched = true;
+      return item;
+    });
+    if (listEnriched) {
+      nextQueues[key] = mergedList;
+      reconciledMutatedKeys.push(key);
+      changed = true;
+    }
+  }
+
+  return {
+    queues: nextQueues,
+    paused: nextPaused,
+    reconciledMutatedKeys,
+    changed
+  };
+}
+
 export function persistSessionQueue(
   key: string,
   items: CachedQueuedPrompt[],
@@ -512,7 +688,27 @@ export function persistSessionQueue(
       const tx = db.transaction(STORE_QUEUES, "readwrite");
       const store = tx.objectStore(STORE_QUEUES);
       if (items.length > 0) {
-        store.put(entry);
+        if (!idbQueuesHydrated) {
+          const getReq = store.get(key);
+          getReq.onsuccess = () => {
+            const existing = getReq.result as CachedQueueEntry | undefined;
+            if (existing && Array.isArray(existing.items) && existing.items.length > 0) {
+              const fullItems = sanitizeQueuedItems(existing.items);
+              const fullById = new Map(fullItems.map((it) => [it.id, it]));
+              const enrichedItems = entry.items.map(
+                (it) => enrichQueuedItemFromAuthoritative(it, fullById.get(it.id)).item
+              );
+              store.put({ ...entry, items: enrichedItems });
+            } else {
+              store.put(entry);
+            }
+          };
+          getReq.onerror = () => {
+            store.put(entry);
+          };
+        } else {
+          store.put(entry);
+        }
       } else {
         store.delete(key);
       }
@@ -522,11 +718,13 @@ export function persistSessionQueue(
   });
 }
 
-export async function loadAllCachedQueues(): Promise<{
+export async function loadFullPendingQueuesFromIdb(): Promise<{
   queues: Record<string, CachedQueuedPrompt[]>;
   paused: Record<string, boolean>;
 }> {
   ensureMemQueuesSeeded();
+  const idbQueues: Record<string, CachedQueuedPrompt[]> = {};
+  const idbPaused: Record<string, boolean> = {};
   const db = await openCacheDb();
   if (db) {
     try {
@@ -534,26 +732,61 @@ export async function loadAllCachedQueues(): Promise<{
       const entries = await idbReq<CachedQueueEntry[]>(
         tx.objectStore(STORE_QUEUES).getAll()
       );
+      idbQueuesHydrated = true;
       if (Array.isArray(entries)) {
         for (const rec of entries) {
-          if (!rec || typeof rec.key !== "string" || dirtyQueueKeys.has(rec.key)) continue;
+          if (!rec || typeof rec.key !== "string") continue;
           const items = sanitizeQueuedItems(rec.items);
           if (items.length === 0) continue;
-          memQueues.set(rec.key, {
-            key: rec.key,
-            deviceId: rec.deviceId || rec.key.split("::")[0] || "",
-            items,
-            paused: Boolean(rec.paused),
-            savedAt: typeof rec.savedAt === "number" ? rec.savedAt : Date.now()
-          });
+          idbQueues[rec.key] = items;
+          if (rec.paused) idbPaused[rec.key] = true;
         }
-        syncMirrorFromMemQueues();
+        const localSnap = loadQueuedStateSync();
+        const reconciled = reconcileHydratedPendingQueues({
+          localQueues: localSnap.queues,
+          localPaused: localSnap.paused,
+          idbQueues,
+          idbPaused,
+          mutatedKeys: dirtyQueueKeys
+        });
+        if (reconciled.changed) {
+          for (const [k, items] of Object.entries(reconciled.queues)) {
+            if (items.length === 0) {
+              memQueues.delete(k);
+              continue;
+            }
+            memQueues.set(k, {
+              key: k,
+              deviceId: k.split("::")[0] || "",
+              items,
+              paused: Boolean(reconciled.paused[k]),
+              savedAt: Date.now()
+            });
+          }
+          syncMirrorFromMemQueues();
+        }
+        return { queues: idbQueues, paused: idbPaused };
       }
     } catch {
       // Fallback to seeded localStorage state
     }
   }
   return loadQueuedStateSync();
+}
+
+export async function loadAllCachedQueues(): Promise<{
+  queues: Record<string, CachedQueuedPrompt[]>;
+  paused: Record<string, boolean>;
+}> {
+  await loadFullPendingQueuesFromIdb();
+  return loadQueuedStateSync();
+}
+
+export function __resetQueuesCacheForTests(): void {
+  memQueues.clear();
+  dirtyQueueKeys.clear();
+  memQueuesSeeded = false;
+  idbQueuesHydrated = false;
 }
 
 export async function deleteCachedSession(
@@ -639,4 +872,643 @@ export async function clearDeviceCache(deviceId: string): Promise<void> {
   } catch {
     // Non-fatal
   }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent App-Level Composer Draft Store (survives ChatView remounts & lock)
+// ---------------------------------------------------------------------------
+
+export interface ComposerDraft {
+  text: string;
+  images: PromptImage[];
+  attachments: PromptFileAttachment[];
+}
+
+const MAX_COMPOSER_DRAFTS = 60;
+const composerDrafts = new Map<string, ComposerDraft>();
+
+export function getComposerDraft(key: string): ComposerDraft {
+  if (!key) return { text: "", images: [], attachments: [] };
+  const hit = composerDrafts.get(key);
+  if (!hit) return { text: "", images: [], attachments: [] };
+  return {
+    text: hit.text,
+    images: [...hit.images],
+    attachments: [...hit.attachments]
+  };
+}
+
+export function setComposerDraft(key: string, draft: ComposerDraft): void {
+  if (!key) return;
+  const hasContent =
+    draft.text.length > 0 || draft.images.length > 0 || draft.attachments.length > 0;
+  if (!hasContent) {
+    composerDrafts.delete(key);
+    return;
+  }
+  composerDrafts.delete(key);
+  composerDrafts.set(key, {
+    text: draft.text,
+    images: [...draft.images],
+    attachments: [...draft.attachments]
+  });
+  while (composerDrafts.size > MAX_COMPOSER_DRAFTS) {
+    const oldest = composerDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    composerDrafts.delete(oldest);
+  }
+}
+
+export function clearComposerDraft(key: string): void {
+  if (!key) return;
+  composerDrafts.delete(key);
+}
+
+export function clearComposerDraftsByPrefix(prefix: string): void {
+  if (!prefix) return;
+  for (const k of Array.from(composerDrafts.keys())) {
+    if (k.startsWith(prefix)) {
+      composerDrafts.delete(k);
+    }
+  }
+}
+
+export function mergeAttachmentsIntoList(
+  existing: PromptFileAttachment[],
+  incoming: PromptFileAttachment[],
+  maxAttachments = 6
+): PromptFileAttachment[] {
+  const out = [...existing];
+  for (const item of incoming) {
+    if (out.length >= maxAttachments) break;
+    if (out.some((p) => p.name === item.name && p.content === item.content)) {
+      continue;
+    }
+    let candidateName = item.name;
+    if (out.some((p) => p.name === candidateName)) {
+      const dotIdx = item.name.lastIndexOf(".");
+      const stem = dotIdx > 0 ? item.name.slice(0, dotIdx) : item.name;
+      const ext = dotIdx > 0 ? item.name.slice(dotIdx) : "";
+      let suffix = 2;
+      while (out.some((p) => p.name === `${stem} (${suffix})${ext}`)) {
+        suffix += 1;
+      }
+      candidateName = `${stem} (${suffix})${ext}`;
+    }
+    out.push(candidateName === item.name ? item : { ...item, name: candidateName });
+  }
+  return out.slice(0, maxAttachments);
+}
+
+export function appendImagesToComposerDraft(
+  key: string,
+  incoming: PromptImage[],
+  maxImages = 4
+): ComposerDraft {
+  const cur = getComposerDraft(key);
+  const next: ComposerDraft = {
+    ...cur,
+    images: [...cur.images, ...incoming].slice(0, maxImages)
+  };
+  setComposerDraft(key, next);
+  return next;
+}
+
+export function appendAttachmentsToComposerDraft(
+  key: string,
+  incoming: PromptFileAttachment[],
+  maxAttachments = 6
+): ComposerDraft {
+  const cur = getComposerDraft(key);
+  const next: ComposerDraft = {
+    ...cur,
+    attachments: mergeAttachmentsIntoList(cur.attachments, incoming, maxAttachments)
+  };
+  setComposerDraft(key, next);
+  return next;
+}
+
+export function appendTranscribedTextToComposerDraft(
+  key: string,
+  spoken: string
+): ComposerDraft {
+  const clean = spoken.trim();
+  const cur = getComposerDraft(key);
+  if (!clean) return cur;
+  const next: ComposerDraft = {
+    ...cur,
+    text: cur.text ? `${cur.text.trimEnd()} ${clean}` : clean
+  };
+  setComposerDraft(key, next);
+  return next;
+}
+
+export function mergeUnsentComposerDraft(
+  current: ComposerDraft,
+  unsent: ComposerDraft
+): ComposerDraft {
+  let mergedText = unsent.text;
+  if (current.text.trim().length > 0) {
+    if (!unsent.text.trim()) {
+      mergedText = current.text;
+    } else if (current.text === unsent.text) {
+      mergedText = current.text;
+    } else {
+      mergedText = `${unsent.text.trimEnd()}\n${current.text}`;
+    }
+  }
+
+  const seenImg = new Set<string>();
+  const mergedImages: PromptImage[] = [];
+  const imgCap = Math.max(4, unsent.images.length + current.images.length);
+  for (const img of [...unsent.images, ...current.images]) {
+    if (mergedImages.length >= imgCap) break;
+    if (seenImg.has(img.dataBase64)) continue;
+    seenImg.add(img.dataBase64);
+    mergedImages.push(img);
+  }
+
+  const attCap = Math.max(6, unsent.attachments.length + current.attachments.length);
+  const mergedAttachments = mergeAttachmentsIntoList(
+    unsent.attachments,
+    current.attachments,
+    attCap
+  );
+
+  return {
+    text: mergedText,
+    images: mergedImages,
+    attachments: mergedAttachments
+  };
+}
+
+export function __resetComposerDraftsForTests(): void {
+  composerDrafts.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Queue Auto-Drain State Machine (survives 280ms timer cancellations & reconnects)
+// ---------------------------------------------------------------------------
+
+export interface QueueAutoDrainMachineState {
+  prevRunningByKey: Map<string, boolean>;
+  armedKeys: Set<string>;
+}
+
+export interface QueueAutoDrainInput {
+  currentQueueKey: string | null;
+  effectiveRunningNow: boolean;
+  queueLength: number;
+  queuePaused: boolean;
+  activeOnline: boolean;
+  loadingSession: boolean;
+  autoDraining: boolean;
+  headItemId: string | null;
+}
+
+export interface QueueAutoDrainDecision {
+  shouldScheduleDrain: boolean;
+  targetQueueKey: string | null;
+  targetItemId: string | null;
+}
+
+export function createQueueAutoDrainMachineState(): QueueAutoDrainMachineState {
+  return {
+    prevRunningByKey: new Map<string, boolean>(),
+    armedKeys: new Set<string>()
+  };
+}
+
+export function syncSessionsRunningForAutoDrain(
+  machine: QueueAutoDrainMachineState,
+  deviceId: string | null | undefined,
+  sessions: ReadonlyArray<Pick<SessionSummary, "sessionId" | "running">>,
+  queuesByKey: Record<string, ReadonlyArray<{ id: string }>>,
+  pausedByKey: Record<string, boolean>,
+  activeQueueKey: string | null
+): void {
+  if (!deviceId) return;
+  for (const s of sessions) {
+    const k = `${deviceId}::${s.sessionId}`;
+    if (k === activeQueueKey) continue;
+    const wasRunning = machine.prevRunningByKey.get(k) ?? false;
+    const isRunning = Boolean(s.running);
+    machine.prevRunningByKey.set(k, isRunning);
+    const qLen = queuesByKey[k]?.length ?? 0;
+    const isPaused = Boolean(pausedByKey[k]);
+    if (isRunning || qLen === 0 || isPaused) {
+      machine.armedKeys.delete(k);
+    } else if (wasRunning && !isRunning) {
+      machine.armedKeys.add(k);
+    }
+  }
+}
+
+export function evaluateQueueAutoDrain(
+  machine: QueueAutoDrainMachineState,
+  input: QueueAutoDrainInput
+): QueueAutoDrainDecision {
+  const key = input.currentQueueKey;
+  if (!key) {
+    return { shouldScheduleDrain: false, targetQueueKey: null, targetItemId: null };
+  }
+
+  const wasRunning = machine.prevRunningByKey.get(key) ?? false;
+  machine.prevRunningByKey.set(key, input.effectiveRunningNow);
+
+  if (input.queueLength === 0 || input.queuePaused || input.effectiveRunningNow) {
+    machine.armedKeys.delete(key);
+    return { shouldScheduleDrain: false, targetQueueKey: null, targetItemId: null };
+  }
+
+  if (wasRunning && !input.effectiveRunningNow) {
+    machine.armedKeys.add(key);
+  }
+
+  if (
+    !machine.armedKeys.has(key) ||
+    !input.activeOnline ||
+    input.loadingSession ||
+    input.autoDraining ||
+    !input.headItemId
+  ) {
+    return { shouldScheduleDrain: false, targetQueueKey: null, targetItemId: null };
+  }
+
+  return {
+    shouldScheduleDrain: true,
+    targetQueueKey: key,
+    targetItemId: input.headItemId
+  };
+}
+
+export function consumeArmedQueueAutoDrain(
+  machine: QueueAutoDrainMachineState,
+  queueKey: string
+): void {
+  machine.armedKeys.delete(queueKey);
+}
+
+export function removeAutoDrainKeys(
+  machine: QueueAutoDrainMachineState,
+  match: string | ((key: string) => boolean)
+): void {
+  if (typeof match === "string") {
+    machine.prevRunningByKey.delete(match);
+    machine.armedKeys.delete(match);
+    return;
+  }
+  for (const k of Array.from(machine.prevRunningByKey.keys())) {
+    if (match(k)) machine.prevRunningByKey.delete(k);
+  }
+  for (const k of Array.from(machine.armedKeys.keys())) {
+    if (match(k)) machine.armedKeys.delete(k);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped Per-Session, Per-Field Optimistic Metadata Mutation & Rollback
+// ---------------------------------------------------------------------------
+
+export interface SessionMetaFieldFlightState {
+  latestSeq: number;
+  inFlightSeqs: Set<number>;
+  highestConfirmedSeq: number;
+  confirmedMetaValue: SessionMeta[keyof SessionMeta];
+  confirmedTitle?: string;
+  confirmedUnread?: boolean;
+}
+
+export interface SessionMetaMutationTracker {
+  nextSeq: number;
+  fieldSeqs: Map<string, number>;
+  fieldFlights: Map<string, SessionMetaFieldFlightState>;
+}
+
+export interface PendingSessionMetaMutation {
+  deviceId: string;
+  sessionId: string;
+  mutationSeq: number;
+  fields: Array<keyof SessionMeta>;
+  previousMetaValues: Partial<SessionMeta>;
+  hadTitleChange: boolean;
+  previousTitle?: string;
+  hadUnreadChange: boolean;
+  previousUnread?: boolean;
+}
+
+export function createSessionMetaMutationTracker(): SessionMetaMutationTracker {
+  return {
+    nextSeq: 0,
+    fieldSeqs: new Map<string, number>(),
+    fieldFlights: new Map<string, SessionMetaFieldFlightState>()
+  };
+}
+
+function metaFieldVersionKey(
+  deviceId: string,
+  sessionId: string,
+  field: keyof SessionMeta
+): string {
+  return `${deviceId}::${sessionId}::${String(field)}`;
+}
+
+function assignMetaField<K extends keyof SessionMeta>(
+  target: Partial<SessionMeta>,
+  key: K,
+  value: SessionMeta[K]
+): void {
+  target[key] = value;
+}
+
+export function applyOptimisticSessionMetaPatch(
+  sessions: SessionSummary[],
+  tracker: SessionMetaMutationTracker,
+  deviceId: string,
+  sessionId: string,
+  patch: Partial<SessionMeta>
+): { sessions: SessionSummary[]; token: PendingSessionMetaMutation } {
+  const mutationSeq = ++tracker.nextSeq;
+  const fields = Object.keys(patch) as Array<keyof SessionMeta>;
+  const target = sessions.find((s) => s.sessionId === sessionId);
+  const previousMetaValues: Partial<SessionMeta> = {};
+
+  for (const field of fields) {
+    const verKey = metaFieldVersionKey(deviceId, sessionId, field);
+    tracker.fieldSeqs.set(verKey, mutationSeq);
+    let flight = tracker.fieldFlights.get(verKey);
+    if (!flight || flight.inFlightSeqs.size === 0) {
+      flight = {
+        latestSeq: mutationSeq,
+        inFlightSeqs: new Set([mutationSeq]),
+        highestConfirmedSeq: 0,
+        confirmedMetaValue: target?.meta[field],
+        confirmedTitle: target?.title,
+        confirmedUnread: target?.unread
+      };
+      tracker.fieldFlights.set(verKey, flight);
+    } else {
+      flight.latestSeq = mutationSeq;
+      flight.inFlightSeqs.add(mutationSeq);
+    }
+    assignMetaField(
+      previousMetaValues,
+      field,
+      flight.confirmedMetaValue as SessionMeta[typeof field]
+    );
+  }
+  const hadTitleChange = typeof patch.customTitle === "string";
+  const hadUnreadChange = typeof patch.markedAsUnread === "boolean";
+  const titleFlight = tracker.fieldFlights.get(
+    metaFieldVersionKey(deviceId, sessionId, "customTitle")
+  );
+  const unreadFlight = tracker.fieldFlights.get(
+    metaFieldVersionKey(deviceId, sessionId, "markedAsUnread")
+  );
+
+  const nextSessions = sessions.map((s) => {
+    if (s.sessionId !== sessionId) return s;
+    const nextMeta: SessionMeta = { ...s.meta, ...patch };
+    if (typeof patch.customTitle === "string") {
+      nextMeta.customTitle = patch.customTitle.trim() || undefined;
+    }
+    const nextTitle =
+      typeof patch.customTitle === "string" && patch.customTitle.trim()
+        ? patch.customTitle.trim()
+        : s.title;
+    const nextUnread =
+      patch.markedAsUnread === true
+        ? true
+        : patch.markedAsUnread === false
+          ? false
+          : s.unread;
+    return {
+      ...s,
+      title: nextTitle,
+      unread: nextUnread,
+      meta: nextMeta
+    };
+  });
+
+  return {
+    sessions: nextSessions,
+    token: {
+      deviceId,
+      sessionId,
+      mutationSeq,
+      fields,
+      previousMetaValues,
+      hadTitleChange,
+      previousTitle: titleFlight?.confirmedTitle ?? target?.title,
+      hadUnreadChange,
+      previousUnread: unreadFlight?.confirmedUnread ?? target?.unread
+    }
+  };
+}
+
+function hasNewerInFlightOrConfirmed(
+  flight: SessionMetaFieldFlightState | undefined,
+  mutationSeq: number
+): boolean {
+  if (!flight) return false;
+  if (flight.highestConfirmedSeq > mutationSeq) return true;
+  for (const seq of flight.inFlightSeqs) {
+    if (seq > mutationSeq) return true;
+  }
+  return false;
+}
+
+export function commitSessionMetaMutationSuccess(
+  sessions: SessionSummary[],
+  tracker: SessionMetaMutationTracker,
+  token: PendingSessionMetaMutation,
+  patch: Partial<SessionMeta>,
+  serverMeta: SessionMeta
+): SessionSummary[] {
+  const prefix = `${token.deviceId}::${token.sessionId}::`;
+  for (const field of token.fields) {
+    const verKey = metaFieldVersionKey(token.deviceId, token.sessionId, field);
+    const flight = tracker.fieldFlights.get(verKey);
+    if (flight) {
+      flight.inFlightSeqs.delete(token.mutationSeq);
+      if (token.mutationSeq >= flight.highestConfirmedSeq) {
+        flight.highestConfirmedSeq = token.mutationSeq;
+        flight.confirmedMetaValue = serverMeta[field];
+        if (field === "customTitle" && token.hadTitleChange) {
+          const trimmed = typeof patch.customTitle === "string" ? patch.customTitle.trim() : "";
+          if (trimmed) flight.confirmedTitle = trimmed;
+        }
+        if (
+          field === "markedAsUnread" &&
+          token.hadUnreadChange &&
+          typeof patch.markedAsUnread === "boolean"
+        ) {
+          flight.confirmedUnread = patch.markedAsUnread;
+        }
+      }
+    }
+  }
+
+  const next = sessions.map((s) => {
+    if (s.sessionId !== token.sessionId) return s;
+    const mergedMeta: SessionMeta = { ...serverMeta };
+    // Preserve any fields on this session that have a newer confirmed or still-in-flight mutation
+    for (const [verKey, flight] of tracker.fieldFlights.entries()) {
+      if (!verKey.startsWith(prefix)) continue;
+      if (!hasNewerInFlightOrConfirmed(flight, token.mutationSeq)) continue;
+      const field = verKey.slice(prefix.length) as keyof SessionMeta;
+      const newerVal = s.meta[field];
+      if (newerVal === undefined) {
+        delete mergedMeta[field];
+      } else {
+        assignMetaField(mergedMeta, field, newerVal);
+      }
+    }
+
+    const titleFlight = tracker.fieldFlights.get(
+      metaFieldVersionKey(token.deviceId, token.sessionId, "customTitle")
+    );
+    const nextTitle =
+      token.hadTitleChange &&
+      !hasNewerInFlightOrConfirmed(titleFlight, token.mutationSeq) &&
+      typeof patch.customTitle === "string" &&
+      patch.customTitle.trim()
+        ? patch.customTitle.trim()
+        : s.title;
+
+    const unreadFlight = tracker.fieldFlights.get(
+      metaFieldVersionKey(token.deviceId, token.sessionId, "markedAsUnread")
+    );
+    const nextUnread =
+      token.hadUnreadChange && !hasNewerInFlightOrConfirmed(unreadFlight, token.mutationSeq)
+        ? patch.markedAsUnread === true
+          ? true
+          : patch.markedAsUnread === false
+            ? false
+            : s.unread
+        : s.unread;
+
+    return {
+      ...s,
+      title: nextTitle,
+      unread: nextUnread,
+      meta: mergedMeta
+    };
+  });
+
+  // Clean up flights that have zero remaining in-flight requests
+  for (const field of token.fields) {
+    const verKey = metaFieldVersionKey(token.deviceId, token.sessionId, field);
+    const flight = tracker.fieldFlights.get(verKey);
+    if (flight && flight.inFlightSeqs.size === 0) {
+      tracker.fieldFlights.delete(verKey);
+      tracker.fieldSeqs.delete(verKey);
+    }
+  }
+  return next;
+}
+
+export function rollbackOptimisticSessionMetaPatch(
+  sessions: SessionSummary[],
+  tracker: SessionMetaMutationTracker,
+  token: PendingSessionMetaMutation
+): SessionSummary[] {
+  const next = sessions.map((s) => {
+    if (s.sessionId !== token.sessionId) return s;
+    const nextMeta: SessionMeta = { ...s.meta };
+    let nextTitle = s.title;
+    let nextUnread = s.unread;
+    let anyReverted = false;
+
+    for (const field of token.fields) {
+      const verKey = metaFieldVersionKey(token.deviceId, token.sessionId, field);
+      const flight = tracker.fieldFlights.get(verKey);
+      flight?.inFlightSeqs.delete(token.mutationSeq);
+
+      // Keep UI showing newer still-in-flight optimistic mutation if one exists;
+      // otherwise revert to the latest confirmed baseline (never an unconfirmed failed intermediate!).
+      if (hasNewerInFlightOrConfirmed(flight, token.mutationSeq)) {
+        continue;
+      }
+      if (flight && flight.inFlightSeqs.size > 0) {
+        // An older mutation is still in flight; wait for it to settle unless everything failed
+        continue;
+      }
+
+      anyReverted = true;
+      const confirmedVal = flight
+        ? (flight.confirmedMetaValue as SessionMeta[typeof field])
+        : token.previousMetaValues[field];
+      if (confirmedVal === undefined) {
+        delete nextMeta[field];
+      } else {
+        assignMetaField(nextMeta, field, confirmedVal);
+      }
+      if (field === "customTitle" && token.hadTitleChange) {
+        const baseTitle = flight?.confirmedTitle ?? token.previousTitle;
+        if (baseTitle !== undefined) nextTitle = baseTitle;
+      }
+      if (field === "markedAsUnread" && token.hadUnreadChange) {
+        const baseUnread = flight?.confirmedUnread ?? token.previousUnread;
+        if (baseUnread !== undefined) nextUnread = baseUnread;
+      }
+    }
+
+    if (!anyReverted) return s;
+    return {
+      ...s,
+      title: nextTitle,
+      unread: nextUnread,
+      meta: nextMeta
+    };
+  });
+
+  for (const field of token.fields) {
+    const verKey = metaFieldVersionKey(token.deviceId, token.sessionId, field);
+    const flight = tracker.fieldFlights.get(verKey);
+    if (flight && flight.inFlightSeqs.size === 0) {
+      tracker.fieldFlights.delete(verKey);
+      tracker.fieldSeqs.delete(verKey);
+    }
+  }
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Web Lock Screen Relock Interval (0 = Immediate, 5 = 5 min, 60 = 1h, 1440 = 24h)
+// ---------------------------------------------------------------------------
+
+const LS_WEB_RELOCK_MINUTES_KEY = "agy_link_web_relock_minutes_v1";
+
+export function loadWebRelockMinutes(defaultMinutes = 5): number {
+  if (typeof localStorage === "undefined") return defaultMinutes;
+  try {
+    const raw = localStorage.getItem(LS_WEB_RELOCK_MINUTES_KEY);
+    if (raw === null) return defaultMinutes;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return defaultMinutes;
+    return Math.max(0, Math.min(10_080, Math.floor(parsed)));
+  } catch {
+    return defaultMinutes;
+  }
+}
+
+export function saveWebRelockMinutes(minutes: number): number {
+  const clamped = Math.max(
+    0,
+    Math.min(10_080, Number.isFinite(minutes) ? Math.floor(minutes) : 5)
+  );
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(LS_WEB_RELOCK_MINUTES_KEY, String(clamped));
+    } catch {
+      // Ignore private-mode storage errors
+    }
+  }
+  return clamped;
+}
+
+export function getWebRelockAfterMs(defaultMs = 5 * 60_000): number {
+  const defaultMinutes = Math.max(0, Math.round(defaultMs / 60_000));
+  return loadWebRelockMinutes(defaultMinutes) * 60_000;
 }

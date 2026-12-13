@@ -14,7 +14,7 @@ import {
   buildRoutedAad,
   computeHelloProof
 } from "@agy-link/protocol";
-import { createRelayServer } from "../server.js";
+import { createRelayServer, acceptsGzipHeader } from "../server.js";
 
 type Msg = Record<string, unknown>;
 
@@ -475,8 +475,269 @@ test("relay gzips compressible static assets and HTML when Accept-Encoding inclu
     assert.equal(gzHtml.status, 200);
     assert.equal(gzHtml.headers["content-encoding"], "gzip");
     assert.ok(zlib.gunzipSync(gzHtml.body).toString("utf8").includes("window.__AGY_LINK_BASE__=\"/agy\""));
+
+    // Explicit q=0 refusal must NOT receive gzip
+    assert.equal(acceptsGzipHeader("gzip;q=0, identity;q=1"), false);
+    assert.equal(acceptsGzipHeader("*;q=0"), false);
+    assert.equal(acceptsGzipHeader("br, gzip;q=0.8"), true);
+    const forbiddenGz = await rawGet("/agy/assets/index-abc123.js", {
+      "Accept-Encoding": "gzip;q=0, identity;q=1"
+    });
+    assert.equal(forbiddenGz.status, 200);
+    assert.equal(forbiddenGz.headers["content-encoding"], undefined);
+    assert.equal(forbiddenGz.body.toString("utf8"), jsBody);
   } finally {
     await handle.close();
     fs.rmSync(tmpDist, { recursive: true, force: true });
+  }
+});
+
+test("pairing hardening: bounds names, prevents cross-device collisions, rejects proofless claims without burning code, and retires on pair.confirmed", async () => {
+  const { handle, port } = await startRelay();
+  const url = `ws://127.0.0.1:${port}/ws`;
+  try {
+    const d1Keys = await generateIdentityKeyPair();
+    const d2Keys = await generateIdentityKeyPair();
+    const pKeys = await generateIdentityKeyPair();
+
+    const d1 = await openWs(url);
+    d1.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "daemon.hello",
+        deviceId: "dev-1",
+        deviceName: "Mac mini",
+        platform: "darwin",
+        publicJwk: d1Keys.publicJwk
+      })
+    );
+    await d1.next(isType("ack", "daemon.hello"));
+
+    // Oversized deviceName in pair.register is rejected by schema
+    d1.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.register",
+        code: "112233",
+        deviceId: "dev-1",
+        deviceName: "X".repeat(500),
+        platform: "darwin",
+        publicJwk: d1Keys.publicJwk
+      })
+    );
+    assert.equal((await d1.next(isType("error"))).code, "BAD_PAIR_REGISTER");
+
+    // Register code 112233, then replace with 223344 for same daemon -> 112233 retired automatically
+    d1.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.register",
+        code: "112233",
+        deviceId: "dev-1",
+        deviceName: "Mac mini",
+        platform: "darwin",
+        publicJwk: d1Keys.publicJwk
+      })
+    );
+    assert.equal((await d1.next(isType("ack", "pair.register"))).ok, true);
+    d1.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.register",
+        code: "223344",
+        deviceId: "dev-1",
+        deviceName: "Mac mini",
+        platform: "darwin",
+        publicJwk: d1Keys.publicJwk
+      })
+    );
+    assert.equal((await d1.next(isType("ack", "pair.register"))).ok, true);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/pair/112233`)).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/pair/223344`)).status, 200);
+
+    // Second daemon trying to register the same live code 223344 gets collision failure without overwriting d1
+    const d2 = await openWs(url);
+    d2.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "daemon.hello",
+        deviceId: "dev-2",
+        deviceName: "Windows PC",
+        platform: "win32",
+        publicJwk: d2Keys.publicJwk
+      })
+    );
+    await d2.next(isType("ack", "daemon.hello"));
+    d2.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.register",
+        code: "223344",
+        deviceId: "dev-2",
+        deviceName: "Windows PC",
+        platform: "win32",
+        publicJwk: d2Keys.publicJwk
+      })
+    );
+    const collAck = await d2.next(isType("ack", "pair.register"));
+    assert.equal(collAck.ok, false);
+    assert.equal(collAck.code, "CODE_COLLISION");
+    const peekStillD1 = (await (await fetch(`http://127.0.0.1:${port}/api/pair/223344`)).json()) as {
+      deviceName: string;
+    };
+    assert.equal(peekStillD1.deviceName, "Mac mini");
+
+    // Authenticated client sending proofless claim is rejected and does NOT burn 223344
+    const phone = await openWs(url);
+    phone.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "client.hello",
+        clientId: "phone-a",
+        clientName: "iPhone",
+        publicJwk: pKeys.publicJwk,
+        subscribedDeviceIds: []
+      })
+    );
+    await phone.next(isType("ack", "client.hello"));
+    phone.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.claim",
+        code: "223344",
+        clientId: "phone-a",
+        clientName: "iPhone",
+        publicJwk: pKeys.publicJwk
+      })
+    );
+    assert.equal((await phone.next(isType("ack", "pair.claim"))).ok, false);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/pair/223344`)).status, 200);
+
+    // Valid claim with proof succeeds, and owning daemon's pair.confirmed immediately retires the code
+    phone.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.claim",
+        code: "223344",
+        clientId: "phone-a",
+        clientName: "iPhone",
+        publicJwk: pKeys.publicJwk,
+        proof: "valid-proof-token",
+        mode: "qr"
+      })
+    );
+    assert.equal((await phone.next(isType("ack", "pair.claim"))).ok, true);
+    await d1.next(isType("pair.accepted"));
+    d1.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.confirmed",
+        code: "223344",
+        deviceId: "dev-1"
+      })
+    );
+    // Give control queue a tick
+    d1.ws.send(JSON.stringify({ kind: "control", type: "ping", ts: 1 }));
+    await d1.next(isType("pong"));
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/pair/223344`)).status, 404);
+
+    for (const s of [d1, d2, phone]) s.ws.close();
+  } finally {
+    await handle.close();
+  }
+});
+
+test("routing authorization, supersession close code 4009, DEVICE_OFFLINE deviceId, and proxy/loopback quota isolation", async () => {
+  const { handle, port } = await startRelay({
+    trustProxy: true,
+    maxConnectionsPerIp: 2
+  });
+  const url = `ws://127.0.0.1:${port}/ws`;
+  try {
+    const pKeys = await generateIdentityKeyPair();
+    const rogueKeys = await generateIdentityKeyPair();
+
+    // 1. Two external connections from same X-Forwarded-For IP fill that IP's quota (2),
+    // while a third from a DIFFERENT X-Forwarded-For IP AND local loopback daemon (no Origin/XFF) both succeed!
+    const ext1 = await openWs(url, { "X-Forwarded-For": "203.0.113.10" });
+    const ext2 = await openWs(url, { "X-Forwarded-For": "203.0.113.10" });
+    await assert.rejects(
+      () => openWs(url, { "X-Forwarded-For": "203.0.113.10" }),
+      /503/
+    );
+    const otherIp = await openWs(url, { "X-Forwarded-For": "198.51.100.7" });
+    const localDaemon = await openWs(url); // direct loopback without X-Forwarded-* or Origin
+
+    // 2. Client supersession closes older tab with 4009 instead of 1000
+    ext1.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "client.hello",
+        clientId: "shared-tab",
+        clientName: "Tab 1",
+        publicJwk: pKeys.publicJwk,
+        subscribedDeviceIds: ["offline-dev"]
+      })
+    );
+    await ext1.next(isType("ack", "client.hello"));
+    const closedCodePromise = new Promise<number>((resolve) =>
+      ext1.ws.once("close", (code) => resolve(code))
+    );
+    ext2.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "client.hello",
+        clientId: "shared-tab",
+        clientName: "Tab 2",
+        publicJwk: pKeys.publicJwk,
+        subscribedDeviceIds: ["offline-dev"]
+      })
+    );
+    await ext2.next(isType("ack", "client.hello"));
+    assert.equal(await closedCodePromise, 4009);
+
+    // 3. DEVICE_OFFLINE includes structured deviceId
+    ext2.ws.send(
+      JSON.stringify({
+        kind: "routed",
+        fromRole: "client",
+        fromId: "shared-tab",
+        toRole: "daemon",
+        toId: "offline-dev",
+        envelope: { v: 2, iv: "AA", ct: "AA" }
+      })
+    );
+    const offErr = await ext2.next(isType("error"));
+    assert.equal(offErr.code, "DEVICE_OFFLINE");
+    assert.equal(offErr.deviceId, "offline-dev");
+
+    // 4. Unsubscribed daemon cannot route packets to client (`FORBIDDEN_ROUTE`)
+    localDaemon.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "daemon.hello",
+        deviceId: "rogue-dev",
+        deviceName: "Rogue",
+        platform: "linux",
+        publicJwk: rogueKeys.publicJwk
+      })
+    );
+    await localDaemon.next(isType("ack", "daemon.hello"));
+    localDaemon.ws.send(
+      JSON.stringify({
+        kind: "routed",
+        fromRole: "daemon",
+        fromId: "rogue-dev",
+        toRole: "client",
+        toId: "shared-tab",
+        envelope: { v: 2, iv: "AA", ct: "AA" }
+      })
+    );
+    const routeErr = await localDaemon.next(isType("error"));
+    assert.equal(routeErr.code, "FORBIDDEN_ROUTE");
+
+    for (const s of [ext2, otherIp, localDaemon]) s.ws.close();
+  } finally {
+    await handle.close();
   }
 });

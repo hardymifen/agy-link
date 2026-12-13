@@ -482,6 +482,7 @@ export async function startDesktopSidecarServer(
         const tags = Array.isArray(body.tags)
           ? body.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
           : undefined;
+        const readOnly = body.readOnly === true;
 
         if (hasConversationService) {
           const reqBody: Record<string, unknown> = {};
@@ -491,12 +492,56 @@ export async function startDesktopSidecarServer(
           if (tags && tags.length > 0) reqBody.tags = tags;
           if (prompt) reqBody.prompt = [{ text: prompt }];
 
-          const raw = await callConversationService("CreateConversation", reqBody);
+          let raw: Record<string, unknown>;
+          let deferredReadOnlyPrompt = false;
+          if (readOnly) {
+            try {
+              raw = await callConversationService("CreateConversation", {
+                ...reqBody,
+                readOnly: true
+              });
+            } catch (err) {
+              const e = err as Error & { status?: number; connectCode?: string };
+              const isUnknownField =
+                e.status === 400 ||
+                e.connectCode === "invalid_argument" ||
+                /\breadOnly\b|\bread_only\b|unknown\s+field|invalid\s+argument|unrecognized|HTTP\s+400/i.test(
+                  e.message
+                );
+              if (!isUnknownField) {
+                throw err;
+              }
+              if (prompt) {
+                if (!hasAgentApi) {
+                  sendJson(res, 400, {
+                    ok: false,
+                    error: "Read-only prompt execution is not supported by ConversationService without agentapi"
+                  });
+                  return;
+                }
+                // Never dispatch an unguarded writable prompt via CreateConversation when readOnly was requested.
+                // Instead create an empty stub conversation and execute the prompt via `send-message --read-only`.
+                const { prompt: _omitPrompt, ...stubBody } = reqBody;
+                raw = await callConversationService("CreateConversation", stubBody);
+                deferredReadOnlyPrompt = true;
+              } else {
+                raw = await callConversationService("CreateConversation", reqBody);
+              }
+            }
+          } else {
+            raw = await callConversationService("CreateConversation", reqBody);
+          }
           const conv = ((raw.conversation as Record<string, unknown> | undefined) ??
             raw) as Record<string, unknown>;
           const convId = String(conv.id ?? "");
           if (!UUID_RE.test(convId)) {
             throw new Error("CreateConversation did not return a valid conversation id");
+          }
+          if (deferredReadOnlyPrompt && prompt) {
+            const roArgs = ["send-message", "--as-user", "--read-only"];
+            if (model) roArgs.push(`--model=${model}`);
+            roArgs.push("--", convId, prompt);
+            await runAgentApi(roArgs);
           }
           const metadata = (conv.metadata ?? {}) as Record<string, unknown>;
           sendJson(res, 200, {
@@ -517,6 +562,7 @@ export async function startDesktopSidecarServer(
         }
 
         const args = ["new-conversation"];
+        if (readOnly) args.push("--read-only");
         if (model) args.push(`--model=${model}`);
         if (title) args.push(`--title=${title}`);
         args.push("--", prompt);
@@ -606,8 +652,12 @@ export async function startDesktopSidecarServer(
           typeof body.model === "string" && MODEL_ID_RE.test(body.model.trim())
             ? body.model.trim()
             : undefined;
+        const readOnly = body.readOnly === true;
 
         const args = ["send-message", "--as-user"];
+        if (readOnly) {
+          args.push("--read-only");
+        }
         if (model) {
           args.push(`--model=${model}`);
         }

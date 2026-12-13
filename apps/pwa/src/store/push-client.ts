@@ -116,28 +116,56 @@ export async function disablePush(client: AgyLinkClient, deviceId: string): Prom
 }
 
 const lastSyncAt = new Map<string, number>();
+const inFlightSync = new Map<string, Promise<void>>();
 const SYNC_EVERY_MS = 10 * 60_000;
+
+/** Reset synchronization throttle state (exported for deterministic tests). */
+export function resetPushSyncState(): void {
+  lastSyncAt.clear();
+  inFlightSync.clear();
+}
 
 /**
  * After connecting: make sure the computer still knows this phone's subscription (its list is
  * lost when the computer's data folder is reset). Does nothing unless notifications are already
  * allowed and the subscription was made for this computer.
+ *
+ * Only records the 10-minute cooldown timestamp AFTER synchronization succeeds or confirms a
+ * valid no-op, so a transient disconnect during recovery does not suppress push restore for 10 min.
  */
 export async function syncPush(client: AgyLinkClient, deviceId: string): Promise<void> {
   if (pushSupport() !== "ok" || Notification.permission !== "granted") return;
   const now = Date.now();
   if (now - (lastSyncAt.get(deviceId) ?? 0) < SYNC_EVERY_MS) return;
-  lastSyncAt.set(deviceId, now);
-  const sub = await currentSubscription();
-  if (!sub) return;
-  const info = await client.call<WebPushInfo>(deviceId, "push.info", { endpoint: sub.endpoint });
-  if (
-    info.subscribed ||
-    !sameBytes(sub.options.applicationServerKey, decodeBase64Url(info.publicKey))
-  ) {
-    return;
+  const existing = inFlightSync.get(deviceId);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const sub = await currentSubscription();
+    if (!sub) {
+      lastSyncAt.set(deviceId, Date.now());
+      return;
+    }
+    const info = await client.call<WebPushInfo>(deviceId, "push.info", { endpoint: sub.endpoint });
+    if (
+      info.subscribed ||
+      !sameBytes(sub.options.applicationServerKey, decodeBase64Url(info.publicKey))
+    ) {
+      lastSyncAt.set(deviceId, Date.now());
+      return;
+    }
+    await client.call(deviceId, "push.subscribe", subscriptionParams(sub));
+    lastSyncAt.set(deviceId, Date.now());
+  })();
+
+  inFlightSync.set(deviceId, task);
+  try {
+    await task;
+  } finally {
+    if (inFlightSync.get(deviceId) === task) {
+      inFlightSync.delete(deviceId);
+    }
   }
-  await client.call(deviceId, "push.subscribe", subscriptionParams(sub));
 }
 
 /** True when a system notification could reach this phone at all (so presence is worth sending). */

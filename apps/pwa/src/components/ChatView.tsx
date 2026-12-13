@@ -68,6 +68,16 @@ import {
 } from "lucide-react";
 import type { PairedDevice } from "../store/crypto-store";
 import type { AgyLinkClient, DevicePresence } from "../store/link-client";
+import {
+  appendAttachmentsToComposerDraft,
+  appendImagesToComposerDraft,
+  appendTranscribedTextToComposerDraft,
+  clearComposerDraft,
+  getComposerDraft,
+  mergeAttachmentsIntoList,
+  mergeUnsentComposerDraft,
+  setComposerDraft
+} from "../store/session-cache";
 import { acquireTopOverlay } from "../utils/top-surface";
 import {
   extractLiveTurnFileChanges,
@@ -254,12 +264,12 @@ interface ChatViewProps {
     text: string,
     images: PromptImage[],
     attachments?: PromptFileAttachment[]
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onAskSideQuestion?: (
     question: string,
     images: PromptImage[],
     attachments?: PromptFileAttachment[]
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   queuedMessages?: QueuedPromptItem[];
   queuePaused?: boolean;
   pushingQueueId?: string | null;
@@ -512,10 +522,21 @@ export function ChatView({
   onComposerFocusChange,
   onToast
 }: ChatViewProps) {
-  const [text, setText] = useState("");
-  const [caretPos, setCaretPos] = useState(0);
-  const [images, setImages] = useState<PromptImage[]>([]);
-  const [attachments, setAttachments] = useState<PromptFileAttachment[]>([]);
+  // Note: buildDraftSessionConfig sets sessionConfig.sessionId = "" (empty string), so use `||`
+  // rather than `??` so distinct project drafts never collapse to the same empty session key.
+  const activeContextKey = `${activeDevice?.deviceId ?? "none"}::${
+    activeSession?.sessionId ||
+    sessionConfig?.sessionId ||
+    (customTitle ? `side:${customTitle}` : `draft:${projectDir || draftProjectName || ""}`)
+  }`;
+  const [text, setText] = useState(() => getComposerDraft(activeContextKey).text);
+  const [caretPos, setCaretPos] = useState(() => getComposerDraft(activeContextKey).text.length);
+  const [images, setImages] = useState<PromptImage[]>(
+    () => getComposerDraft(activeContextKey).images
+  );
+  const [attachments, setAttachments] = useState<PromptFileAttachment[]>(
+    () => getComposerDraft(activeContextKey).attachments
+  );
   const [slashOpen, setSlashOpen] = useState(false);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionEntries, setMentionEntries] = useState<WorkspaceSearchEntry[]>([]);
@@ -579,52 +600,45 @@ export function ChatView({
   const mentionScrollRef = useRef<HTMLDivElement>(null);
   const blurTimerRef = useRef<number | null>(null);
   const sendingRef = useRef(false);
-  // Note: buildDraftSessionConfig sets sessionConfig.sessionId = "" (empty string), so use `||`
-  // rather than `??` so distinct project drafts never collapse to the same empty session key.
-  const activeContextKey = `${activeDevice?.deviceId ?? "none"}::${
-    activeSession?.sessionId ||
-    sessionConfig?.sessionId ||
-    (customTitle ? `side:${customTitle}` : `draft:${projectDir || draftProjectName || ""}`)
-  }`;
-  const activeContextKeyRef = useRef("");
+  const activeDeviceIdPropRef = useRef(activeDevice?.deviceId ?? "none");
+  activeDeviceIdPropRef.current = activeDevice?.deviceId ?? "none";
+  const activeSessionIdPropRef = useRef(activeSession?.sessionId ?? null);
+  activeSessionIdPropRef.current = activeSession?.sessionId ?? null;
+  const sessionConfigIdPropRef = useRef(sessionConfig?.sessionId ?? "");
+  sessionConfigIdPropRef.current = sessionConfig?.sessionId ?? "";
+  const customTitlePropRef = useRef(customTitle ?? "");
+  customTitlePropRef.current = customTitle ?? "";
+
+  const activeContextKeyRef = useRef(activeContextKey);
   activeContextKeyRef.current = activeContextKey;
   const prevContextKeyRef = useRef(activeContextKey);
-  const draftsByContextRef = useRef<
-    Map<
-      string,
-      {
-        text: string;
-        images: PromptImage[];
-        attachments: PromptFileAttachment[];
-      }
-    >
-  >(new Map());
+  const isContextTransitionRender = prevContextKeyRef.current !== activeContextKey;
   const latestDraftRef = useRef({ text, images, attachments });
-  latestDraftRef.current = { text, images, attachments };
+  if (!isContextTransitionRender) {
+    latestDraftRef.current = { text, images, attachments };
+  }
 
-  // Isolate unsent composer drafts per conversation / device context so switching never leaks text or files
-  useEffect(() => {
+  // Isolate unsent composer drafts per conversation / device context in a persistent module store
+  // so switching conversations, changing devices, or re-locking never leaks or wipes text/files.
+  useLayoutEffect(() => {
     const prevKey = prevContextKeyRef.current;
     if (prevKey === activeContextKey) return;
+    setComposerDraft(prevKey, latestDraftRef.current);
     prevContextKeyRef.current = activeContextKey;
-    const curDraft = latestDraftRef.current;
-    if (curDraft.text || curDraft.images.length > 0 || curDraft.attachments.length > 0) {
-      draftsByContextRef.current.set(prevKey, curDraft);
-      while (draftsByContextRef.current.size > 30) {
-        const oldest = draftsByContextRef.current.keys().next().value;
-        if (oldest === undefined) break;
-        draftsByContextRef.current.delete(oldest);
-      }
-    } else {
-      draftsByContextRef.current.delete(prevKey);
-    }
-    const nextDraft = draftsByContextRef.current.get(activeContextKey);
-    const nextText = nextDraft?.text ?? "";
-    setText(nextText);
-    setCaretPos(nextText.length);
-    setImages(nextDraft?.images ?? []);
-    setAttachments(nextDraft?.attachments ?? []);
+    const nextDraft = getComposerDraft(activeContextKey);
+    latestDraftRef.current = nextDraft;
+    setText(nextDraft.text);
+    setCaretPos(nextDraft.text.length);
+    setImages(nextDraft.images);
+    setAttachments(nextDraft.attachments);
   }, [activeContextKey]);
+
+  useLayoutEffect(() => {
+    if (isContextTransitionRender) return;
+    const draft = { text, images, attachments };
+    latestDraftRef.current = draft;
+    setComposerDraft(activeContextKey, draft);
+  }, [text, images, attachments, activeContextKey, isContextTransitionRender]);
 
   const deviceOnline = activeDevice
     ? Boolean(presence[activeDevice.deviceId]?.online) && !linkRevoked
@@ -1096,15 +1110,21 @@ export function ChatView({
     const SpeechCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!SpeechCtor) return false;
     try {
+      const originDraftKey = activeContextKeyRef.current;
       const rec = new SpeechCtor();
       rec.lang = "zh-CN";
       rec.interimResults = false;
       rec.continuous = false;
       rec.onresult = (ev) => {
-        const spoken = ev.results?.[0]?.[0]?.transcript ?? "";
+        const spoken = (ev.results?.[0]?.[0]?.transcript ?? "").trim();
         if (spoken) {
-          setText((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
-          textareaRef.current?.focus();
+          if (activeContextKeyRef.current === originDraftKey) {
+            setText((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
+            textareaRef.current?.focus();
+          } else {
+            appendTranscribedTextToComposerDraft(originDraftKey, spoken);
+            onToast("语音识别已完成，已存入原对话草稿");
+          }
         }
       };
       rec.onerror = (ev) => {
@@ -1214,6 +1234,7 @@ export function ChatView({
       return;
     }
 
+    const originDraftKey = activeContextKeyRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -1305,8 +1326,13 @@ export function ChatView({
 
             const spoken = (res.text || "").trim();
             if (spoken) {
-              setText((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
-              textareaRef.current?.focus();
+              if (activeContextKeyRef.current === originDraftKey) {
+                setText((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
+                textareaRef.current?.focus();
+              } else {
+                appendTranscribedTextToComposerDraft(originDraftKey, spoken);
+                onToast("语音转写已完成，已存入原对话草稿");
+              }
             } else {
               onToast("未识别到清晰语音，请靠近麦克风重试");
             }
@@ -1348,14 +1374,19 @@ export function ChatView({
     }
   }
 
-  async function handleFiles(files: FileList | File[] | null) {
+  async function handleFiles(files: FileList | File[] | null, explicitOriginKey?: string) {
     if (!files || files.length === 0) return;
+    const originDraftKey = explicitOriginKey ?? activeContextKeyRef.current;
     try {
       const compressed: PromptImage[] = [];
       for (const f of Array.from(files).slice(0, 4)) {
         compressed.push(await compressImageFile(f));
       }
-      setImages((prev) => [...prev, ...compressed].slice(0, 4));
+      if (activeContextKeyRef.current === originDraftKey) {
+        setImages((prev) => [...prev, ...compressed].slice(0, 4));
+      } else {
+        appendImagesToComposerDraft(originDraftKey, compressed, 4);
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "图片处理失败");
     }
@@ -1363,6 +1394,7 @@ export function ChatView({
 
   async function handleDocFiles(files: FileList | File[] | null) {
     if (!files || files.length === 0) return;
+    const originDraftKey = activeContextKeyRef.current;
     const imgBatch: File[] = [];
     const docBatch: File[] = [];
     for (const f of Array.from(files)) {
@@ -1370,7 +1402,7 @@ export function ChatView({
       else docBatch.push(f);
     }
     if (imgBatch.length > 0) {
-      await handleFiles(imgBatch);
+      await handleFiles(imgBatch, originDraftKey);
     }
     if (docBatch.length === 0) return;
     try {
@@ -1378,29 +1410,11 @@ export function ChatView({
       for (const f of docBatch.slice(0, 6)) {
         parsed.push(await readTextAttachmentFile(f));
       }
-      setAttachments((prev) => {
-        const out = [...prev];
-        for (const item of parsed) {
-          if (out.length >= 6) break;
-          // Deduplicate if the exact same filename + content is already attached
-          if (out.some((p) => p.name === item.name && p.content === item.content)) {
-            continue;
-          }
-          let candidateName = item.name;
-          if (out.some((p) => p.name === candidateName)) {
-            const dotIdx = item.name.lastIndexOf(".");
-            const stem = dotIdx > 0 ? item.name.slice(0, dotIdx) : item.name;
-            const ext = dotIdx > 0 ? item.name.slice(dotIdx) : "";
-            let suffix = 2;
-            while (out.some((p) => p.name === `${stem} (${suffix})${ext}`)) {
-              suffix++;
-            }
-            candidateName = `${stem} (${suffix})${ext}`;
-          }
-          out.push(candidateName === item.name ? item : { ...item, name: candidateName });
-        }
-        return out.slice(0, 6);
-      });
+      if (activeContextKeyRef.current === originDraftKey) {
+        setAttachments((prev) => mergeAttachmentsIntoList(prev, parsed, 6));
+      } else {
+        appendAttachmentsToComposerDraft(originDraftKey, parsed, 6);
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "读取附加文件失败");
     }
@@ -1436,7 +1450,8 @@ export function ChatView({
     // /btw bypasses waiting queue unconditionally so parallel side questions never wait behind main turn
     if (running && !hasPendingAskQuestion && !btw.isBtw && onEnqueuePrompt) {
       onEnqueuePrompt(text, images, attachments.length > 0 ? attachments : undefined);
-      draftsByContextRef.current.delete(activeContextKeyRef.current);
+      clearComposerDraft(activeContextKeyRef.current);
+      latestDraftRef.current = { text: "", images: [], attachments: [] };
       setText("");
       setCaretPos(0);
       setImages([]);
@@ -1450,11 +1465,17 @@ export function ChatView({
     }
     sendingRef.current = true;
     setSending(true);
-    const originContextKey = activeContextKeyRef.current;
-    const outText = text;
-    const outImages = images;
-    const outAttachments = attachments;
-    draftsByContextRef.current.delete(originContextKey);
+    const originDraftKey = activeContextKeyRef.current;
+    const originDeviceId = activeDeviceIdPropRef.current;
+    const originWasDraft =
+      !activeSessionIdPropRef.current &&
+      !sessionConfigIdPropRef.current &&
+      !customTitlePropRef.current;
+    const sentText = text;
+    const sentImages = images;
+    const sentAttachments = attachments;
+    clearComposerDraft(originDraftKey);
+    latestDraftRef.current = { text: "", images: [], attachments: [] };
     setText("");
     setCaretPos(0);
     setImages([]);
@@ -1465,42 +1486,65 @@ export function ChatView({
     setModelPopoverOpen(false);
     setModelMoreOpen(false);
     isNearBottomRef.current = true;
+
+    let dispatched = false;
+    let sendErr: unknown = null;
     try {
       if (btw.isBtw && onAskSideQuestion) {
-        await onAskSideQuestion(
+        const res = await onAskSideQuestion(
           btw.question,
-          outImages,
-          outAttachments.length > 0 ? outAttachments : undefined
+          sentImages,
+          sentAttachments.length > 0 ? sentAttachments : undefined
         );
+        dispatched = res !== false;
       } else {
-        await onSendPrompt(
-          outText,
-          outImages,
-          outAttachments.length > 0 ? outAttachments : undefined
+        const res = await onSendPrompt(
+          sentText,
+          sentImages,
+          sentAttachments.length > 0 ? sentAttachments : undefined
         );
+        dispatched = res !== false;
       }
     } catch (err) {
-      // Restore unsent draft only if still on the exact same context and user hasn't typed a new draft
-      if (activeContextKeyRef.current === originContextKey) {
-        setText((cur) => {
-          const next = cur.trim().length > 0 ? cur : outText;
-          setCaretPos(next.length);
-          return next;
-        });
-        setImages((cur) => (cur.length > 0 ? cur : outImages));
-        setAttachments((cur) => (cur.length > 0 ? cur : outAttachments));
-      } else {
-        draftsByContextRef.current.set(originContextKey, {
-          text: outText,
-          images: outImages,
-          attachments: outAttachments
-        });
-      }
-      onToast(err instanceof Error ? err.message : "发送失败");
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
+      dispatched = false;
+      sendErr = err;
     }
+
+    if (!dispatched) {
+      const unsentDraft = {
+        text: sentText,
+        images: sentImages,
+        attachments: sentAttachments
+      };
+      const stillOnSameConversation =
+        activeContextKeyRef.current === originDraftKey ||
+        (originWasDraft &&
+          activeDeviceIdPropRef.current === originDeviceId &&
+          !activeSessionIdPropRef.current &&
+          !customTitlePropRef.current &&
+          Boolean(sessionConfigIdPropRef.current));
+
+      if (stillOnSameConversation) {
+        const merged = mergeUnsentComposerDraft(latestDraftRef.current, unsentDraft);
+        latestDraftRef.current = merged;
+        setComposerDraft(activeContextKeyRef.current, merged);
+        setText(merged.text);
+        setCaretPos(merged.text.length);
+        setImages(merged.images);
+        setAttachments(merged.attachments);
+      } else {
+        const merged = mergeUnsentComposerDraft(getComposerDraft(originDraftKey), unsentDraft);
+        setComposerDraft(originDraftKey, merged);
+      }
+      if (sendErr) {
+        onToast(sendErr instanceof Error ? sendErr.message : "发送失败");
+      } else {
+        onToast("发送前已切换会话，未发送内容已自动保留在原对话草稿中");
+      }
+    }
+
+    sendingRef.current = false;
+    setSending(false);
   }
 
   const models = useMemo(() => {
@@ -1668,8 +1712,10 @@ export function ChatView({
     try {
       // The agent is blocked waiting for this answer, so always send directly
       // (never through the waiting queue), even while a turn is running.
-      await onSendPrompt(message, []);
-      setLocalAnswers((prev) => ({ ...prev, [toolCallId]: message }));
+      const sent = await onSendPrompt(message, []);
+      if (sent !== false) {
+        setLocalAnswers((prev) => ({ ...prev, [toolCallId]: message }));
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "提交回答失败");
       throw err;
@@ -1686,8 +1732,10 @@ export function ChatView({
     isNearBottomRef.current = true;
     const msg = formatArtifactApprovalMessage(artifactPath, undefined, projectDir);
     try {
-      await onSendPrompt(msg, []);
-      onToast("已批准执行该方案");
+      const sent = await onSendPrompt(msg, []);
+      if (sent !== false) {
+        onToast("已批准执行该方案");
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "发送批准指令失败");
       throw err;
@@ -1702,8 +1750,10 @@ export function ChatView({
     isNearBottomRef.current = true;
     const msg = formatArtifactCommentMessage(artifactPath, comment, projectDir);
     try {
-      await onSendPrompt(msg, []);
-      onToast("已发送文档修改意见");
+      const sent = await onSendPrompt(msg, []);
+      if (sent !== false) {
+        onToast("已发送文档修改意见");
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "发送修改意见失败");
       throw err;

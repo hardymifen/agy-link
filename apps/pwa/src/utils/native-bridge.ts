@@ -38,8 +38,10 @@ export function getNativeIOSState(): NativeIOSBridgeState | null {
     biometricSupported: raw.biometricSupported !== false,
     biometricEnabled: raw.biometricEnabled !== false,
     relockMinutes:
-      typeof raw.relockMinutes === "number" && raw.relockMinutes > 0
-        ? raw.relockMinutes
+      typeof raw.relockMinutes === "number" &&
+      Number.isFinite(raw.relockMinutes) &&
+      raw.relockMinutes >= 0
+        ? Math.min(10_080, Math.floor(raw.relockMinutes))
         : 5
   };
 }
@@ -150,13 +152,17 @@ export async function setNativeBiometricEnabled(
 export async function setNativeRelockMinutes(
   relockMinutes: number
 ): Promise<{ ok: boolean; relockMinutes: number }> {
+  const clamped = Math.max(
+    0,
+    Math.min(10_080, Number.isFinite(relockMinutes) ? Math.floor(relockMinutes) : 5)
+  );
   const res = await callNativeBridge<{ ok?: boolean; relockMinutes?: number }>(
     "setRelockMinutes",
-    { relockMinutes },
+    { relockMinutes: clamped },
     10_000
   );
   const effective =
-    typeof res?.relockMinutes === "number" ? res.relockMinutes : relockMinutes;
+    typeof res?.relockMinutes === "number" ? res.relockMinutes : clamped;
   return { ok: Boolean(res?.ok), relockMinutes: effective };
 }
 

@@ -111,7 +111,9 @@ const PAIR_CONFIRM_WAIT_MS = 150_000;
 const RECONNECT_DELAYS_MS = [250, 600, 1400, 2800];
 const OFFLINE_GRACE_MS = 3000;
 const DEVICE_OFFLINE_GRACE_MS = 2500;
+const DEVICE_OFFLINE_RECOVERY_MS = 3500;
 const RPC_RECONNECT_WAIT_MS = 10_000;
+const WS_CLOSE_SUPERSEDED = 4009;
 /**
  * How long the relay connection may stay completely silent before it is treated as dead.
  * The relay answers a ping every 20 s, so a healthy idle link is never silent for longer.
@@ -124,6 +126,7 @@ export class AgyLinkClient {
   private uiConnected = false;
   private hasConnectedOnce = false;
   private wasDisconnectedSinceLastOpen = false;
+  private supersededByAnotherTab = false;
   private reconnectAttempt = 0;
   private destroyed = false;
   private reconnectTimer: number | null = null;
@@ -148,6 +151,7 @@ export class AgyLinkClient {
       timer: number;
       retried: boolean;
       waitingForReconnect: boolean;
+      waitingForDeviceOnline?: boolean;
       retryDeadlineTimer: number | null;
     }
   >();
@@ -409,6 +413,10 @@ export class AgyLinkClient {
     return this.uiConnected;
   }
 
+  isSuperseded(): boolean {
+    return this.supersededByAnotherTab;
+  }
+
   onEvent(fn: EventListener): () => void {
     this.eventListeners.add(fn);
     return () => this.eventListeners.delete(fn);
@@ -431,6 +439,7 @@ export class AgyLinkClient {
 
   connect(): void {
     if (this.destroyed) return;
+    this.supersededByAnotherTab = false;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -474,13 +483,19 @@ export class AgyLinkClient {
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
-      this.reconnectAttempt = 0;
       this.lastInboundAt = Date.now();
       this.resolvePongWaiters(true);
       void this.handleMessage(String(ev.data));
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      if (ev?.code === WS_CLOSE_SUPERSEDED) {
+        // Another tab/window using the same browser client identity took the slot.
+        // Pause automatic 250ms reconnect loop until this tab becomes active again.
+        this.supersededByAnotherTab = true;
+        this.handleSocketDown(ws, false);
+        return;
+      }
       this.handleSocketDown(ws, true);
     };
 
@@ -595,13 +610,11 @@ export class AgyLinkClient {
     });
 
     if (!alive) {
-      // A missed pong does not prove the link is dead: on a slow connection a large reply that
-      // is still downloading holds the pong up behind it, and reconnecting would throw that
-      // download away. It does not prove the link is alive either: a connection that died while
-      // the phone was asleep looks exactly the same. So the benefit of the doubt is limited. It
-      // is only given while the link has delivered something recently, and it ends with a
-      // reconnect if the silence lasts past the limit. A link that has been silent for longer
-      // than that already (the usual case after the app was in the background) is replaced now.
+      if (this.destroyed) return false;
+      // If another recovery path already replaced `ws` while our probe was pending, never tear down the new socket.
+      if (this.ws !== ws) {
+        return this.isReady() ? true : this.waitForOpen(openWaitMs);
+      }
       const silentFor =
         this.lastInboundAt > 0 ? Date.now() - this.lastInboundAt : Number.POSITIVE_INFINITY;
       if (
@@ -783,6 +796,91 @@ export class AgyLinkClient {
         }
         this.sendRouted(device.deviceId, envelope);
       } catch (err) {
+        this.pendingRpc.delete(reqId);
+        window.clearTimeout(entry.timer);
+        entry.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  }
+
+  private handleDeviceOfflineNotice(targetDeviceId?: string): void {
+    const candidateIds = targetDeviceId
+      ? [targetDeviceId]
+      : Array.from(
+          new Set([
+            ...Array.from(this.pendingRpc.values()).map((e) => e.deviceId),
+            ...Array.from(this.sessions.entries())
+              .filter(([, s]) => s.state === "pending")
+              .map(([id]) => id)
+          ])
+        );
+    for (const devId of candidateIds) {
+      const sess = this.sessions.get(devId);
+      if (sess?.state === "pending") {
+        this.dropSession(devId);
+      }
+      const thoughtOnline = Boolean(this.presence[devId]?.online);
+      for (const [reqId, entry] of Array.from(this.pendingRpc.entries())) {
+        if (entry.deviceId !== devId || entry.waitingForReconnect) continue;
+        if (thoughtOnline && !this.destroyed && !entry.retried) {
+          entry.retried = true;
+          entry.waitingForDeviceOnline = true;
+          if (!entry.retryDeadlineTimer) {
+            entry.retryDeadlineTimer = window.setTimeout(() => {
+              const cur = this.pendingRpc.get(reqId);
+              if (!cur || !cur.waitingForDeviceOnline) return;
+              this.pendingRpc.delete(reqId);
+              window.clearTimeout(cur.timer);
+              cur.reject(new Error("目标电脑当前不在线"));
+            }, DEVICE_OFFLINE_RECOVERY_MS);
+          }
+        } else if (!entry.waitingForDeviceOnline) {
+          this.pendingRpc.delete(reqId);
+          if (entry.retryDeadlineTimer) {
+            window.clearTimeout(entry.retryDeadlineTimer);
+          }
+          window.clearTimeout(entry.timer);
+          entry.reject(new Error("目标电脑当前不在线"));
+        }
+      }
+    }
+  }
+
+  private async replayPendingRpcForDevice(deviceId: string): Promise<void> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const device = this.findDevice(deviceId);
+    if (!device) return;
+    const entries = Array.from(this.pendingRpc.entries()).filter(
+      ([, entry]) => entry.deviceId === deviceId && entry.waitingForDeviceOnline
+    );
+    if (entries.length === 0) return;
+    for (const [, entry] of entries) {
+      if (entry.retryDeadlineTimer) {
+        window.clearTimeout(entry.retryDeadlineTimer);
+        entry.retryDeadlineTimer = null;
+      }
+      entry.waitingForDeviceOnline = false;
+    }
+    try {
+      const session = await this.ensureSession(device);
+      for (const [reqId, entry] of entries) {
+        if (!this.pendingRpc.has(reqId)) continue;
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+          entry.waitingForReconnect = true;
+          continue;
+        }
+        const envelope = await session.seal({
+          kind: "rpc.req",
+          reqId,
+          method: entry.method,
+          params: entry.params
+        });
+        this.sendRouted(device.deviceId, envelope);
+      }
+    } catch (err) {
+      for (const [reqId, entry] of entries) {
+        if (!this.pendingRpc.has(reqId)) continue;
         this.pendingRpc.delete(reqId);
         window.clearTimeout(entry.timer);
         entry.reject(err instanceof Error ? err : new Error(String(err)));
@@ -1148,6 +1246,8 @@ export class AgyLinkClient {
 
           const existingTimer = this.deviceOfflineTimers.get(deviceId);
           if (online) {
+            const wasOfflineOrFlapping =
+              Boolean(existingTimer) || this.presence[deviceId]?.online === false;
             if (existingTimer) {
               window.clearTimeout(existingTimer);
               this.deviceOfflineTimers.delete(deviceId);
@@ -1159,6 +1259,14 @@ export class AgyLinkClient {
               ts
             };
             this.emitPresence();
+            void this.replayPendingRpcForDevice(deviceId);
+            if (wasOfflineOrFlapping && this.findDevice(deviceId)) {
+              const st = this.sessions.get(deviceId);
+              if (st?.state === "ready") {
+                void this.call(deviceId, "device.ping", {}, 6000).catch(() => undefined);
+              }
+              for (const fn of this.reconnectListeners) fn();
+            }
           } else if (this.presence[deviceId]?.online && !this.destroyed) {
             if (!existingTimer) {
               const t = window.setTimeout(() => {
@@ -1181,6 +1289,46 @@ export class AgyLinkClient {
               ts
             };
             this.emitPresence();
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "ack" && msg.refType === "client.hello") {
+        if (msg.ok) {
+          this.reconnectAttempt = 0;
+        }
+        return;
+      }
+
+      if (msg.type === "error") {
+        if (msg.code === "DEVICE_OFFLINE") {
+          const targetId =
+            typeof msg.deviceId === "string" && msg.deviceId
+              ? msg.deviceId
+              : /^Target device (\S+) is offline$/.exec(String(msg.message ?? ""))?.[1];
+          this.handleDeviceOfflineNotice(targetId);
+        } else if (msg.code === "FORBIDDEN_ROUTE" || msg.code === "TARGET_BACKPRESSURE") {
+          const targetId =
+            typeof msg.deviceId === "string"
+              ? msg.deviceId
+              : typeof msg.targetId === "string"
+                ? msg.targetId
+                : undefined;
+          if (targetId) {
+            for (const [reqId, entry] of Array.from(this.pendingRpc.entries())) {
+              if (entry.deviceId !== targetId) continue;
+              this.pendingRpc.delete(reqId);
+              if (entry.retryDeadlineTimer) window.clearTimeout(entry.retryDeadlineTimer);
+              window.clearTimeout(entry.timer);
+              entry.reject(
+                new Error(
+                  msg.code === "TARGET_BACKPRESSURE"
+                    ? "目标电脑接收队列繁忙，请稍后重试"
+                    : "目标电脑连接状态未同步，请稍后重试"
+                )
+              );
+            }
           }
         }
         return;

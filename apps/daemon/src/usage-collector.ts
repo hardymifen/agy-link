@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,53 @@ const DEFAULT_SCAN_WAIT_MS = 2500;
 const READ_CHUNK_BYTES = 1024 * 1024;
 /** Lines longer than this (inlined images, pasted files) carry no usage figures and are skipped. */
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
+const PREFIX_FINGERPRINT_BYTES = 256;
+
+async function readPrefixFingerprint(
+  filePath: string,
+  maxBytes: number
+): Promise<{ len: number; hash: string }> {
+  if (maxBytes <= 0) return { len: 0, hash: "" };
+  const fh = await fs.promises.open(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let total = 0;
+    while (total < maxBytes) {
+      const { bytesRead } = await fh.read(buf, total, maxBytes - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total === 0) return { len: 0, hash: "" };
+    const hash = crypto.createHash("sha256").update(buf.subarray(0, total)).digest("hex");
+    return { len: total, hash };
+  } finally {
+    await fh.close();
+  }
+}
+
+async function canResumeCachedFile(
+  filePath: string,
+  st: { mtimeMs: number; size: number; ino?: number },
+  previous: CachedFileStats | undefined
+): Promise<boolean> {
+  if (!previous || st.size < previous.offset) return false;
+  const stIno = typeof st.ino === "number" && st.ino > 0 ? st.ino : 0;
+  if (previous.ino > 0 && stIno > 0 && previous.ino !== stIno) {
+    return false;
+  }
+  const checkLen = Math.min(PREFIX_FINGERPRINT_BYTES, previous.offset);
+  if (checkLen > 0) {
+    try {
+      const cur = await readPrefixFingerprint(filePath, checkLen);
+      if (cur.len !== previous.prefixLen || cur.hash !== previous.prefixHash) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 interface HalfHourBucket {
   bucketStartMs: number;
@@ -65,10 +113,13 @@ interface CodexParseState {
 
 interface CachedFileStats {
   kind: "brain" | "codex";
+  ino: number;
   mtimeMs: number;
   size: number;
   /** Bytes already parsed: these logs only grow, so a later scan continues from here. */
   offset: number;
+  prefixLen: number;
+  prefixHash: string;
   bucketMap: Map<string, HalfHourBucket>;
   codexState?: CodexParseState;
   latestRateLimits?: ParsedCodexRateLimits | null;
@@ -563,11 +614,14 @@ export class UsageCollector {
   /** Parses what was appended to an Antigravity transcript since the cached offset. */
   private async parseBrainFile(
     filePath: string,
-    st: { mtimeMs: number; size: number },
+    st: { mtimeMs: number; size: number; ino?: number },
     knownModels: ModelOption[],
     previous: CachedFileStats | undefined
   ): Promise<CachedFileStats> {
-    const resume = previous?.kind === "brain" && st.size >= previous.offset ? previous : undefined;
+    const resume =
+      previous?.kind === "brain" && (await canResumeCachedFile(filePath, st, previous))
+        ? previous
+        : undefined;
     const bucketMap = resume ? resume.bucketMap : new Map<string, HalfHourBucket>();
     const mtimeMs = st.mtimeMs;
 
@@ -617,18 +671,43 @@ export class UsageCollector {
     } catch {
       // Unreadable right now: keep what was parsed and try again on the next change.
     }
-    return { kind: "brain", mtimeMs: st.mtimeMs, size: st.size, offset, bucketMap };
+    const stIno = typeof st.ino === "number" && st.ino > 0 ? st.ino : 0;
+    const targetPrefixLen = Math.min(PREFIX_FINGERPRINT_BYTES, offset);
+    let prefixLen = resume?.prefixLen ?? 0;
+    let prefixHash = resume?.prefixHash ?? "";
+    if (!resume || prefixLen !== targetPrefixLen) {
+      try {
+        const fp = await readPrefixFingerprint(filePath, targetPrefixLen);
+        prefixLen = fp.len;
+        prefixHash = fp.hash;
+      } catch {
+        prefixLen = 0;
+        prefixHash = "";
+      }
+    }
+    return {
+      kind: "brain",
+      ino: stIno,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      offset,
+      prefixLen,
+      prefixHash,
+      bucketMap
+    };
   }
 
   /** Parses what was appended to a Codex rollout log since the cached offset. */
   private async parseCodexFile(
     filePath: string,
-    st: { mtimeMs: number; size: number },
+    st: { mtimeMs: number; size: number; ino?: number },
     codexStatus: CodexRuntimeStatus,
     previous: CachedFileStats | undefined
   ): Promise<CachedFileStats> {
     const resume =
-      previous?.kind === "codex" && previous.codexState && st.size >= previous.offset
+      previous?.kind === "codex" &&
+      previous.codexState &&
+      (await canResumeCachedFile(filePath, st, previous))
         ? previous
         : undefined;
     const bucketMap = resume ? resume.bucketMap : new Map<string, HalfHourBucket>();
@@ -721,11 +800,28 @@ export class UsageCollector {
     } catch {
       // Unreadable right now: keep what was parsed and try again on the next change.
     }
+    const stIno = typeof st.ino === "number" && st.ino > 0 ? st.ino : 0;
+    const targetPrefixLen = Math.min(PREFIX_FINGERPRINT_BYTES, offset);
+    let prefixLen = resume?.prefixLen ?? 0;
+    let prefixHash = resume?.prefixHash ?? "";
+    if (!resume || prefixLen !== targetPrefixLen) {
+      try {
+        const fp = await readPrefixFingerprint(filePath, targetPrefixLen);
+        prefixLen = fp.len;
+        prefixHash = fp.hash;
+      } catch {
+        prefixLen = 0;
+        prefixHash = "";
+      }
+    }
     return {
       kind: "codex",
+      ino: stIno,
       mtimeMs: st.mtimeMs,
       size: st.size,
       offset,
+      prefixLen,
+      prefixHash,
       bucketMap,
       codexState: state,
       latestRateLimits,
@@ -830,8 +926,28 @@ export class UsageCollector {
     const knownModels = this.options.getAvailableModels();
     const codexStatus = this.options.getCodexStatus();
     const seenPaths = new Set<string>();
-    const unchanged = (cached: CachedFileStats | undefined, st: fs.Stats) =>
-      Boolean(cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size);
+    const unchanged = async (
+      filePath: string,
+      cached: CachedFileStats | undefined,
+      st: fs.Stats
+    ): Promise<boolean> => {
+      if (!cached || cached.mtimeMs !== st.mtimeMs || cached.size !== st.size) {
+        return false;
+      }
+      const stIno = typeof st.ino === "number" && st.ino > 0 ? st.ino : 0;
+      if (cached.ino > 0 && stIno > 0 && cached.ino !== stIno) {
+        return false;
+      }
+      if (cached.prefixLen > 0) {
+        try {
+          const cur = await readPrefixFingerprint(filePath, cached.prefixLen);
+          return cur.len === cached.prefixLen && cur.hash === cached.prefixHash;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
 
     // 1. Antigravity transcripts modified within 31 days
     const brainDir = this.options.getBrainDir();
@@ -855,7 +971,7 @@ export class UsageCollector {
       if (st.mtimeMs < scanCutoffMs) continue;
       seenPaths.add(tPath);
       const cached = this.fileCache.get(tPath);
-      if (unchanged(cached, st)) continue;
+      if (await unchanged(tPath, cached, st)) continue;
       this.fileCache.set(tPath, await this.parseBrainFile(tPath, st, knownModels, cached));
     }
 
@@ -870,7 +986,7 @@ export class UsageCollector {
       if (st.mtimeMs < scanCutoffMs) continue;
       seenPaths.add(cPath);
       const cached = this.fileCache.get(cPath);
-      if (unchanged(cached, st)) continue;
+      if (await unchanged(cPath, cached, st)) continue;
       this.fileCache.set(cPath, await this.parseCodexFile(cPath, st, codexStatus, cached));
     }
 

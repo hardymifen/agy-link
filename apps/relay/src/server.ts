@@ -21,8 +21,38 @@ const COMPRESSIBLE_EXTS = new Set([
   ".webmanifest"
 ]);
 
+export function acceptsGzipHeader(rawHeader: string | string[] | undefined): boolean {
+  const raw = Array.isArray(rawHeader) ? rawHeader.join(",") : String(rawHeader ?? "");
+  if (!raw.trim()) return false;
+  let gzipQ: number | null = null;
+  let wildcardQ: number | null = null;
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const segments = trimmed.split(";").map((s) => s.trim());
+    const coding = (segments[0] ?? "").toLowerCase();
+    if (!coding) continue;
+    let q = 1;
+    for (let i = 1; i < segments.length; i++) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(segments[i] ?? "");
+      if (m) {
+        const parsed = Number(m[1]);
+        q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+      }
+    }
+    if (coding === "gzip" || coding === "x-gzip") {
+      gzipQ = q;
+    } else if (coding === "*") {
+      wildcardQ = q;
+    }
+  }
+  if (gzipQ !== null) return gzipQ > 0;
+  if (wildcardQ !== null) return wildcardQ > 0;
+  return false;
+}
+
 function acceptsGzip(req: http.IncomingMessage): boolean {
-  return /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
+  return acceptsGzipHeader(req.headers["accept-encoding"]);
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -57,11 +87,29 @@ const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": "frame-ancestors 'none'"
 };
 
+function isLoopbackAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function isDirectLocalPeer(req: http.IncomingMessage): boolean {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
+  const hasForwarded =
+    Boolean(req.headers["x-forwarded-for"]) ||
+    Boolean(req.headers["x-forwarded-host"]) ||
+    Boolean(req.headers["x-forwarded-proto"]) ||
+    Boolean(req.headers["x-real-ip"]);
+  return !hasForwarded;
+}
+
 function clientIp(req: http.IncomingMessage, trustProxy: boolean): string {
   if (trustProxy) {
     const fwd = req.headers["x-forwarded-for"];
     const first = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(",")[0]?.trim();
     if (first) return first.slice(0, 64);
+    const realIp = req.headers["x-real-ip"];
+    const single = (Array.isArray(realIp) ? realIp[0] : realIp)?.trim();
+    if (single) return single.slice(0, 64);
   }
   return req.socket.remoteAddress ?? "unknown";
 }
@@ -414,15 +462,16 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
       return;
     }
     const ip = clientIp(req, config.trustProxy);
+    const exemptLocalDaemon = isDirectLocalPeer(req) && !req.headers.origin;
     if (
       hub.getSocketCount() >= config.maxConnections ||
-      hub.countSocketsForIp(ip) >= config.maxConnectionsPerIp
+      (!exemptLocalDaemon && hub.countSocketsForIp(ip) >= config.maxConnectionsPerIp)
     ) {
       reject("503 Service Unavailable");
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      hub.attachSocket(ws, ip);
+      hub.attachSocket(ws, exemptLocalDaemon ? "local-daemon" : ip);
     });
   });
 

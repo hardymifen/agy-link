@@ -233,6 +233,7 @@ export class DesktopBridgeClient {
     model?: string;
     prompt?: string;
     tags?: string[];
+    readOnly?: boolean;
   }): Promise<DesktopCreateConversationResult> {
     const lock = this.requireLock();
     return this.requestJson<DesktopCreateConversationResult>(
@@ -249,6 +250,7 @@ export class DesktopBridgeClient {
     text: string;
     model?: string;
     images?: PromptImage[];
+    readOnly?: boolean;
   }): Promise<DesktopSendMessageResult> {
     const lock = this.requireLock();
     return this.requestJson<DesktopSendMessageResult>(

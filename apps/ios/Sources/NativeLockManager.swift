@@ -21,8 +21,13 @@ final class NativeLockManager: ObservableObject {
     init() {
         let bioSupported = Self.checkHardwareBiometricSupport()
         let deviceOwnerSupported = Self.checkDeviceOwnerAuthSupport()
-        let savedRelock = UserDefaults.standard.integer(forKey: Self.relockMinutesKey)
-        let effectiveRelock = savedRelock > 0 ? min(savedRelock, 10_080) : 5
+        let effectiveRelock: Int
+        if UserDefaults.standard.object(forKey: Self.relockMinutesKey) != nil {
+            let savedRelock = UserDefaults.standard.integer(forKey: Self.relockMinutesKey)
+            effectiveRelock = max(0, min(savedRelock, 10_080))
+        } else {
+            effectiveRelock = 5
+        }
 
         let enabled: Bool
         if UserDefaults.standard.object(forKey: Self.bioEnabledKey) == nil {
@@ -85,8 +90,8 @@ final class NativeLockManager: ObservableObject {
         if let bgAt = backgroundedAt {
             backgroundedAt = nil
             if biometricEnabled {
-                let elapsed = Date().timeIntervalSince(bgAt)
-                if elapsed >= Double(relockMinutes * 60) {
+                let elapsed = max(0, Date().timeIntervalSince(bgAt))
+                if relockMinutes == 0 || elapsed >= Double(relockMinutes * 60) {
                     isLocked = true
                     lastErrorMessage = nil
                     shouldAutoPromptOnActive = true
@@ -214,7 +219,7 @@ final class NativeLockManager: ObservableObject {
     }
 
     func setRelockMinutesFromBridge(_ minutes: Int) -> Int {
-        let clamped = max(1, min(minutes, 10_080))
+        let clamped = max(0, min(minutes, 10_080))
         relockMinutes = clamped
         UserDefaults.standard.set(clamped, forKey: Self.relockMinutesKey)
         return clamped

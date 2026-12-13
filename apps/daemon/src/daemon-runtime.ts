@@ -77,6 +77,7 @@ import {
 import {
   CodexBridge,
   CodexTranscriptStore,
+  CodexTurnError,
   formatPriorContextForCodex,
   mergeChronologicalTranscripts
 } from "./codex-bridge.js";
@@ -84,7 +85,7 @@ import { NotifierService, type NotifyMessage } from "./notifier.js";
 import { WebPushService } from "./web-push.js";
 import { captureDesktopScreen } from "./screen-capture.js";
 import { scanInstalledSkills } from "./skills-scanner.js";
-import { WorkspaceService } from "./workspace.js";
+import { WorkspaceService, normalizeLocalFilePath } from "./workspace.js";
 import { AudioTranscriber } from "./audio-transcriber.js";
 import { UsageCollector } from "./usage-collector.js";
 
@@ -112,6 +113,8 @@ interface PairWindow {
   /** Random secret carried only in the QR code; the relay never sees it. */
   secret: string;
   expiresAt: number;
+  confirmedToRelay?: boolean;
+  failedProofs?: number;
   /** A phone that typed the code and now waits for the user to compare safety codes on the PC. */
   pending?: {
     clientId: string;
@@ -493,9 +496,21 @@ export class DaemonRuntime {
   private ws: WebSocket | null = null;
   private adminServer: http.Server | null = null;
   private lockPath = "";
+  private disableAcp = false;
+  private inFlightPrompts = new Set<string>();
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private pingTimer: NodeJS.Timeout | null = null;
+  private relayConnectTimer: NodeJS.Timeout | null = null;
+  private lastRelayInboundAt = 0;
+  private pendingRelayPingAt: number | null = null;
+  private relayConnectTimeoutMs = 12_000;
+  private relayHeartbeatIntervalMs = 25_000;
+  private relaySilenceDeadlineMs = 45_000;
+  private desktopPollIntervalMs = 1000;
+  private desktopPickupTimeoutMs = 28_000;
+  private desktopDisconnectTimeoutMs = 15_000;
+  private desktopMaxTurnDurationMs = 30 * 60 * 1000;
   private stopped = false;
   private rpcDedupCache = new Map<
     string,
@@ -556,6 +571,7 @@ export class DaemonRuntime {
     adminPort: number;
     relayUrl: string;
   }> {
+    this.disableAcp = Boolean(options.disableAcp);
     this.identity = await loadOrCreateDeviceIdentity(this.homeDir);
     this.config = loadOrCreateDaemonConfig(this.homeDir);
     this.metaStore = new SessionMetaStore(this.homeDir);
@@ -849,6 +865,12 @@ export class DaemonRuntime {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.relayConnectTimer) {
+      clearTimeout(this.relayConnectTimer);
+      this.relayConnectTimer = null;
+    }
+    this.pendingRelayPingAt = null;
+    this.inFlightPrompts.clear();
     for (const subMap of this.clientBrainSubs.values()) {
       for (const sub of subMap.values()) {
         sub.unsub();
@@ -888,8 +910,25 @@ export class DaemonRuntime {
     }
     this.acpBridges.clear();
     if (this.ws) {
-      this.ws.close(1000, "Daemon stopping");
+      const closingWs = this.ws;
       this.ws = null;
+      try {
+        closingWs.removeAllListeners?.();
+        closingWs.on?.("error", () => undefined);
+      } catch {
+        // ignore
+      }
+      try {
+        if (closingWs.readyState === WebSocket.OPEN) {
+          closingWs.close(1000, "Daemon stopping");
+        } else if (typeof closingWs.terminate === "function") {
+          closingWs.terminate();
+        } else {
+          closingWs.close?.();
+        }
+      } catch {
+        // ignore
+      }
     }
     if (this.adminServer) {
       await new Promise<void>((resolve) =>
@@ -1039,14 +1078,31 @@ export class DaemonRuntime {
     const w = this.pairWindow;
     if (!w?.pending || w.expiresAt <= Date.now()) return false;
     const p = w.pending;
+    const code = w.code;
+    const alreadyConfirmed = Boolean(w.confirmedToRelay);
     this.pairWindow = null;
     if (!accept) {
       this.lastPairOutcome = { state: "rejected", clientName: p.clientName, at: Date.now() };
       console.log(`[agy-link-daemon] pairing with "${p.clientName}" was refused on this computer`);
       return true;
     }
+    if (!alreadyConfirmed) {
+      this.sendPairConfirmed(code);
+    }
     this.commitPairedClient(p.clientId, p.clientName, p.publicJwk, p.safetyCode);
     return true;
+  }
+
+  private sendPairConfirmed(code?: string): void {
+    if (!code || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(
+      JSON.stringify({
+        kind: "control",
+        type: "pair.confirmed",
+        code,
+        deviceId: this.identity.deviceId
+      })
+    );
   }
 
   private commitPairedClient(
@@ -1120,11 +1176,15 @@ export class DaemonRuntime {
     }
     if (this.pairWindow !== w) return;
     if (viaQr) {
+      w.confirmedToRelay = true;
+      this.sendPairConfirmed(w.code);
       this.pairWindow = null;
       this.commitPairedClient(clientId, clientName, publicJwk, safety);
       return;
     }
     if (viaCode) {
+      w.confirmedToRelay = true;
+      this.sendPairConfirmed(w.code);
       w.pending = { clientId, clientName, publicJwk, safetyCode: safety };
       console.log(
         `[agy-link-daemon] "${clientName}" asks to pair with the typed code · Safety Code: ${safety}\n` +
@@ -1132,9 +1192,16 @@ export class DaemonRuntime {
       );
       return;
     }
-    this.pairWindow = null;
+    w.failedProofs = (w.failedProofs ?? 0) + 1;
+    if (w.failedProofs >= 5) {
+      this.pairWindow = null;
+    }
     this.lastPairOutcome = { state: "rejected", clientName, at: Date.now() };
     console.warn("[agy-link-daemon] rejected pairing request: proof does not match the pairing code");
+  }
+
+  protected generatePairingCode(): string {
+    return String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
   }
 
   async requestPairingCode(): Promise<{
@@ -1146,10 +1213,37 @@ export class DaemonRuntime {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("尚未连接到中继服务器，请确认中继地址可达");
     }
-    const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
     const secret = randomToken(16);
     const keyFingerprint = await publicKeyThumbprint(this.identity.identityKeyPair.publicJwk);
-    const registered = await this.registerPairingCode(code);
+    const maxRetries = 3;
+    const triedCodes = new Set<string>();
+    let registered: { code: string; expiresAt: number } | null = null;
+    let lastErr: unknown;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let code = this.generatePairingCode();
+      let guard = 0;
+      while (triedCodes.has(code) && guard < 10) {
+        code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+        guard++;
+      }
+      triedCodes.add(code);
+      try {
+        registered = await this.registerPairingCode(code);
+        break;
+      } catch (err) {
+        lastErr = err;
+        const errCode = (err as { code?: string } | undefined)?.code;
+        if (errCode === "CODE_COLLISION" && attempt < maxRetries) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!registered) {
+      throw lastErr instanceof Error ? lastErr : new Error("注册配对码失败");
+    }
     this.pairWindow = { code: registered.code, secret, expiresAt: registered.expiresAt };
     this.lastPairOutcome = null;
     return { ...registered, secret, keyFingerprint };
@@ -1187,19 +1281,135 @@ export class DaemonRuntime {
     });
   }
 
-  private connectRelay(): void {
-    if (this.stopped) return;
-    if (this.ws) {
-      this.ws.removeAllListeners();
-      this.ws.terminate();
-    }
-
-    const ws = new WebSocket(this.config.relayUrl, {
+  protected createRelayWebSocket(url: string): WebSocket {
+    return new WebSocket(url, {
       maxPayload: 15 * 1024 * 1024
     });
+  }
+
+  private markRelayInbound(now = Date.now()): void {
+    this.lastRelayInboundAt = now;
+    this.pendingRelayPingAt = null;
+  }
+
+  private forceDropRelaySocket(ws: WebSocket, reason: string): void {
+    if (this.ws !== ws) return;
+    console.warn(`[agy-link-daemon] ${reason}; reconnecting relay`);
+    if (this.relayConnectTimer) {
+      clearTimeout(this.relayConnectTimer);
+      this.relayConnectTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.helloFallbackTimer) {
+      clearTimeout(this.helloFallbackTimer);
+      this.helloFallbackTimer = null;
+    }
+    this.pendingRelayPingAt = null;
+    this.ws = null;
+    try {
+      ws.removeAllListeners?.();
+      ws.on?.("error", () => undefined);
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof ws.terminate === "function") {
+        ws.terminate();
+      } else {
+        ws.close?.();
+      }
+    } catch {
+      // ignore
+    }
+    if (!this.stopped) {
+      this.scheduleReconnect();
+    }
+  }
+
+  checkRelayHeartbeat(now = Date.now()): boolean {
+    const ws = this.ws;
+    if (!ws || this.stopped) return false;
+    if (ws.readyState !== WebSocket.OPEN) {
+      if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+        this.forceDropRelaySocket(ws, "relay socket is no longer open");
+      }
+      return false;
+    }
+    const silenceExceeded =
+      this.lastRelayInboundAt > 0 &&
+      now - this.lastRelayInboundAt > this.relaySilenceDeadlineMs;
+    const pongDeadlineMs = Math.max(
+      1000,
+      Math.min(
+        this.relaySilenceDeadlineMs,
+        this.relaySilenceDeadlineMs - this.relayHeartbeatIntervalMs
+      )
+    );
+    const pingUnanswered =
+      this.pendingRelayPingAt !== null && now - this.pendingRelayPingAt > pongDeadlineMs;
+    if (silenceExceeded || pingUnanswered) {
+      this.forceDropRelaySocket(ws, "relay heartbeat deadline exceeded");
+      return false;
+    }
+    if (this.pendingRelayPingAt === null) {
+      this.pendingRelayPingAt = now;
+    }
+    try {
+      ws.send(JSON.stringify({ kind: "control", type: "ping", ts: now }));
+      ws.ping?.();
+    } catch {
+      this.forceDropRelaySocket(ws, "relay ping send failed");
+      return false;
+    }
+    return true;
+  }
+
+  private connectRelay(): void {
+    if (this.stopped) return;
+    if (this.relayConnectTimer) {
+      clearTimeout(this.relayConnectTimer);
+      this.relayConnectTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.ws) {
+      const prevWs = this.ws;
+      this.ws = null;
+      try {
+        prevWs.removeAllListeners?.();
+        prevWs.on?.("error", () => undefined);
+        prevWs.terminate?.();
+      } catch {
+        // ignore
+      }
+    }
+
+    const ws = this.createRelayWebSocket(this.config.relayUrl);
     this.ws = ws;
+    this.pendingRelayPingAt = null;
+
+    if (this.relayConnectTimeoutMs > 0) {
+      this.relayConnectTimer = setTimeout(() => {
+        this.relayConnectTimer = null;
+        if (!this.stopped && this.ws === ws && ws.readyState !== WebSocket.OPEN) {
+          this.forceDropRelaySocket(ws, "relay connect establishment timeout");
+        }
+      }, this.relayConnectTimeoutMs);
+      this.relayConnectTimer.unref?.();
+    }
 
     ws.on("open", () => {
+      if (this.ws !== ws) return;
+      if (this.relayConnectTimer) {
+        clearTimeout(this.relayConnectTimer);
+        this.relayConnectTimer = null;
+      }
+      this.markRelayInbound();
       this.reconnectAttempt = 0;
       console.log(`[agy-link-daemon] connected to ${this.config.relayUrl}`);
       // A pairing code does not survive a relay reconnect (the relay drops it with the socket).
@@ -1211,25 +1421,41 @@ export class DaemonRuntime {
         this.helloFallbackTimer = null;
         this.sendDaemonHello(ws);
       }, 5000);
-      this.helloFallbackTimer.unref();
+      this.helloFallbackTimer.unref?.();
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ kind: "control", type: "ping", ts: Date.now() }));
+        if (this.ws === ws) {
+          this.checkRelayHeartbeat();
         }
-      }, 25_000);
-      this.pingTimer.unref();
+      }, this.relayHeartbeatIntervalMs);
+      this.pingTimer.unref?.();
     });
 
     ws.on("message", (raw) => {
+      if (this.ws === ws) {
+        this.markRelayInbound();
+      }
       void this.handleWsMessage(raw.toString("utf8"));
     });
 
+    ws.on("pong", () => {
+      if (this.ws === ws) {
+        this.markRelayInbound();
+      }
+    });
+
     ws.on("close", () => {
+      if (this.ws !== ws) return;
+      if (this.relayConnectTimer) {
+        clearTimeout(this.relayConnectTimer);
+        this.relayConnectTimer = null;
+      }
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
+      this.pendingRelayPingAt = null;
+      this.ws = null;
       if (!this.stopped) {
         this.scheduleReconnect();
       }
@@ -1695,15 +1921,49 @@ export class DaemonRuntime {
 
     if (msg.kind === "control") {
       if (msg.type === "ack" && msg.refType === "pair.register") {
-        const data = (msg.data ?? {}) as { code?: string; expiresAt?: number };
-        if (data.code) {
-          const waiter = this.pendingPairResolvers.get(data.code);
+        const data = (msg.data ?? {}) as {
+          code?: string;
+          expiresAt?: number;
+          error?: string;
+          errorCode?: string;
+        };
+        const targetPairCode =
+          typeof data.code === "string" && this.pendingPairResolvers.has(data.code)
+            ? data.code
+            : typeof msg.pairCode === "string" && this.pendingPairResolvers.has(msg.pairCode)
+              ? msg.pairCode
+              : this.pendingPairResolvers.size === 1
+                ? (this.pendingPairResolvers.keys().next().value as string | undefined)
+                : undefined;
+        if (targetPairCode) {
+          const waiter = this.pendingPairResolvers.get(targetPairCode);
           if (waiter) {
-            this.pendingPairResolvers.delete(data.code);
-            waiter.resolve({
-              code: data.code,
-              expiresAt: data.expiresAt ?? Date.now() + 300_000
-            });
+            this.pendingPairResolvers.delete(targetPairCode);
+            if (msg.ok === false) {
+              const errObj =
+                msg.error && typeof msg.error === "object"
+                  ? (msg.error as { code?: string; message?: string })
+                  : undefined;
+              const errCode =
+                (typeof msg.code === "string" ? msg.code : undefined) ??
+                errObj?.code ??
+                data.errorCode ??
+                "PAIR_REGISTER_FAILED";
+              const errMsg =
+                (typeof msg.message === "string" ? msg.message : undefined) ??
+                (typeof msg.error === "string" ? msg.error : undefined) ??
+                errObj?.message ??
+                data.error ??
+                `注册配对码失败 (${errCode})`;
+              const err = new Error(errMsg) as Error & { code?: string };
+              err.code = errCode;
+              waiter.reject(err);
+            } else {
+              waiter.resolve({
+                code: data.code ?? targetPairCode,
+                expiresAt: data.expiresAt ?? Date.now() + 300_000
+              });
+            }
           }
         }
         return;
@@ -2936,284 +3196,312 @@ export class DaemonRuntime {
 
       case "session.prompt": {
         const sessionId = String(params.sessionId ?? "");
-        const rawText = String(params.text ?? "");
-        const images = (params.images ?? []) as PromptImage[];
-        const attachments = (params.attachments ?? []) as PromptFileAttachment[];
-        const { promptText: text, displayText } = formatPromptWithAttachments(
-          rawText,
-          attachments
-        );
-        const cwd = typeof params.cwd === "string" ? params.cwd : this.config.defaultCwd;
-
-        // Approving a Plan/Artifact ("Proceed") automatically exits read-only "plan" mode
-        const currentMeta = this.metaStore.get(sessionId);
-        if (
-          !currentMeta.isSideQuestion &&
-          (currentMeta.execPolicy ?? this.config.defaultExecPolicy) === "plan" &&
-          isArtifactProceedPrompt(rawText)
-        ) {
-          // Back to what the session used before planning (or the configured default), not
-          // straight to "auto": approving a plan is not approving every later command unseen.
-          const afterPlan: ExecPolicy =
-            currentMeta.execPolicyBeforePlan && currentMeta.execPolicyBeforePlan !== "plan"
-              ? currentMeta.execPolicyBeforePlan
-              : this.config.defaultExecPolicy !== "plan"
-                ? this.config.defaultExecPolicy
-                : "ask";
-          this.metaStore.update(sessionId, { execPolicy: afterPlan });
-          for (const b of this.acpBridges.values()) {
-            if (b.hasSessionLoaded(sessionId)) {
-              await b
-                .setConfig(sessionId, { execPolicy: afterPlan }, { strictMode: false })
-                .catch(() => undefined);
-            }
-          }
-          void this.broadcastEvent("session.event", {
-            sessionId,
-            kind: "config_update",
-            config: this.buildDesktopSessionConfig(sessionId)
-          });
+        if (this.isSessionActivelyRunning(sessionId)) {
+          throw new Error(
+            "当前会话正在执行上一轮任务，请等待完成、加入排队或先点击停止"
+          );
         }
+        // Reserve synchronously BEFORE the first `await` so concurrent prompts on the same session
+        // cannot both pass `isSessionActivelyRunning` and race into `sendPromptSmart`.
+        this.inFlightPrompts.add(sessionId);
+        let handedOffInFlight = false;
+        try {
+          const rawText = String(params.text ?? "");
+          const images = (params.images ?? []) as PromptImage[];
+          const attachments = (params.attachments ?? []) as PromptFileAttachment[];
+          const { promptText: text, displayText } = formatPromptWithAttachments(
+            rawText,
+            attachments
+          );
+          const cwd = typeof params.cwd === "string" ? params.cwd : this.config.defaultCwd;
 
-        const sel = this.resolveSessionModelSelection(sessionId);
-        const alreadyStartedLocally =
-          this.liveTurns.has(sessionId) ||
-          this.desktopRunningSessions.has(sessionId) ||
-          this.isAnyBridgeRunning(sessionId) ||
-          Boolean(this.metaStore.get(sessionId).supersededBySessionId);
-
-        if (
-          !alreadyStartedLocally &&
-          (text.trim().length > 0 || images.length > 0) &&
-          !isCodexModel(sel.model) &&
-          UUID_RE.test(sessionId) &&
-          this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
-          (await this.desktopBridge.isAvailable())
-        ) {
-          try {
-            const st = await this.desktopBridge.getConversationState(sessionId);
-            if (st.exists && this.isRunStateActive(st.runState)) {
-              const ownPriorItems = this.readOwnMergedTranscript(sessionId, 250);
-              const fullPriorItems = this.prependContinuedAncestors(sessionId, ownPriorItems, 250);
-              const pendingQuestions = extractUnansweredAskQuestions(fullPriorItems);
-              if (pendingQuestions && pendingQuestions.length > 0) {
-                const origMeta = this.metaStore.get(sessionId);
-                const sqlMeta = this.brainWatcher.getSqliteSnapshot().summaries.get(sessionId);
-                const resolvedCwd = decodeCwd(
-                  origMeta.projectPath || sqlMeta?.projectPath || cwd || this.config.defaultCwd
-                );
-                const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
-                const projectId = st.projectId || sqlMeta?.projectId || fallbackProj?.projectId;
-                const projectName =
-                  origMeta.projectName ||
-                  sqlMeta?.projectName ||
-                  fallbackProj?.projectName ||
-                  (path.basename(resolvedCwd) || "未分类项目");
-                const origTitle =
-                  origMeta.customTitle ||
-                  st.title ||
-                  sqlMeta?.title ||
-                  (text.trim().replace(/\s+/g, " ").slice(0, 40) || "对话");
-
-                const created = await this.desktopBridge.createConversation({
-                  projectId,
-                  title: origTitle
-                });
-                if (UUID_RE.test(created.conversationId)) {
-                  const newSid = created.conversationId;
-                  const nowMs = Date.now();
-                  const nowIso = new Date(nowMs).toISOString();
-                  this.sessionAppDirs.set(newSid, "antigravity");
-
-                  const fullModel =
-                    sel.explicitFullModel ??
-                    resolveFullModelId(sel.model, sel.thoughtLevel, this.availableFullModelIds);
-                  this.desktopSessionModels.set(newSid, fullModel);
-
-                  const ancestorPrefix = `cont-${sessionId.slice(0, 8)}-`;
-                  const snapshotAncestors = fullPriorItems.map((it) => ({
-                    ...it,
-                    id: it.id.startsWith("cont-") ? it.id : `${ancestorPrefix}${it.id}`
-                  }));
-                  this.saveContinuedSnapshot(newSid, snapshotAncestors);
-
-                  this.metaStore.update(newSid, {
-                    customTitle: origMeta.customTitle,
-                    starred: origMeta.starred,
-                    pinned: origMeta.pinned,
-                    archived: false,
-                    execPolicy: origMeta.execPolicy ?? this.config.defaultExecPolicy,
-                    projectName,
-                    projectPath: resolvedCwd,
-                    lastModel: sel.model,
-                    lastThoughtLevel: sel.thoughtLevel,
-                    lastModelUpdatedAt: nowMs,
-                    lastViewedAt: nowIso,
-                    continuedFromSessionId: sessionId,
-                    continuedFromCount: ownPriorItems.length
-                  });
-
-                  this.brainWatcher.unwatch(sessionId);
-                  this.liveDesktopStates.delete(sessionId);
-                  this.promptedDesktopSessions.delete(sessionId);
-                  const oldRun = this.desktopRunningSessions.get(sessionId);
-                  if (oldRun?.timer) clearTimeout(oldRun.timer);
-                  this.desktopRunningSessions.delete(sessionId);
-
-                  let retiredPatch: Partial<SessionMeta> = {
-                    supersededBySessionId: newSid
-                  };
-                  try {
-                    await this.desktopBridge.deleteConversation(sessionId);
-                    retiredPatch = {
-                      supersededBySessionId: newSid,
-                      deleted: true,
-                      archived: true,
-                      pinned: false,
-                      starred: false,
-                      markedAsUnread: false
-                    };
-                  } catch (delErr) {
-                    console.warn(
-                      "[agy-link-daemon] Failed to delete superseded desktop session, falling back to archive:",
-                      delErr instanceof Error ? delErr.message : delErr
-                    );
-                    try {
-                      await this.desktopBridge.updateConversation(sessionId, {
-                        archived: true
-                      });
-                      retiredPatch = {
-                        supersededBySessionId: newSid,
-                        archived: true,
-                        markedAsUnread: false
-                      };
-                    } catch (archErr) {
-                      console.warn(
-                        "[agy-link-daemon] Failed to archive superseded desktop session:",
-                        archErr instanceof Error ? archErr.message : archErr
-                      );
-                    }
-                  }
-                  this.metaStore.update(sessionId, retiredPatch);
-
-                  this.promptedDesktopSessions.set(newSid, {
-                    cwd: resolvedCwd,
-                    projectId: created.projectId || projectId,
-                    projectName,
-                    title: origTitle,
-                    createdAt: nowIso
-                  });
-
-                  this.liveTurns.set(newSid, {
-                    id: `live-${nowMs}`,
-                    startedAt: nowMs,
-                    userMessage: {
-                      id: `live-u-${nowMs}`,
-                      text: displayText,
-                      images: images.length > 0 ? images : undefined,
-                      createdAt: nowIso
-                    },
-                    thinking: "",
-                    content: "",
-                    toolCalls: [],
-                    model: sel.model,
-                    via: "desktop"
-                  });
-
-                  void this.broadcastEvent("sessions.changed", { ts: nowMs });
-
-                  const contextBlock = formatRelayContextBlock(fullPriorItems, pendingQuestions);
-                  const relayedPrompt =
-                    `${text}\n\n` +
-                    `<AGY_LINK_CHANNEL>\n` +
-                    `[手机端 PWA 无缝续接上下文]\n` +
-                    `原桌面会话因 ask_question 弹窗挂起，用户已在手机端直接点选/输入作答并续接至本会话。请基于以下历史对话与待答问题，直接衔接用户上方的回答继续推进（不要重复寒暄）：\n\n` +
-                    `${contextBlock}\n` +
-                    `</AGY_LINK_CHANNEL>`;
-
-                  const relayTimer = setTimeout(() => {
-                    void this.sendPromptSmart(newSid, {
-                      text: relayedPrompt,
-                      displayText,
-                      images,
-                      cwd: resolvedCwd
-                    });
-                  }, 60);
-                  relayTimer.unref();
-
-                  return {
-                    started: true,
-                    sessionId: newSid,
-                    relayedFromSessionId: sessionId,
-                    config: this.buildDesktopSessionConfig(newSid)
-                  };
-                }
+          // Approving a Plan/Artifact ("Proceed") automatically exits read-only "plan" mode
+          const currentMeta = this.metaStore.get(sessionId);
+          if (
+            !currentMeta.isSideQuestion &&
+            (currentMeta.execPolicy ?? this.config.defaultExecPolicy) === "plan" &&
+            isArtifactProceedPrompt(rawText)
+          ) {
+            // Back to what the session used before planning (or the configured default), not
+            // straight to "auto": approving a plan is not approving every later command unseen.
+            const afterPlan: ExecPolicy =
+              currentMeta.execPolicyBeforePlan && currentMeta.execPolicyBeforePlan !== "plan"
+                ? currentMeta.execPolicyBeforePlan
+                : this.config.defaultExecPolicy !== "plan"
+                  ? this.config.defaultExecPolicy
+                  : "ask";
+            this.metaStore.update(sessionId, { execPolicy: afterPlan });
+            for (const b of this.acpBridges.values()) {
+              if (b.hasSessionLoaded(sessionId)) {
+                await b
+                  .setConfig(sessionId, { execPolicy: afterPlan }, { strictMode: false })
+                  .catch(() => undefined);
               }
             }
-          } catch (err) {
-            console.warn(
-              "[agy-link-daemon] Seamless relay for desktop ask_question failed, falling back:",
-              err instanceof Error ? err.message : err
-            );
-          }
-        }
-
-        if (UUID_RE.test(sessionId) && (text.trim().length > 0 || images.length > 0)) {
-          const created = this.createdDesktopMetadata.get(sessionId);
-          this.createdDesktopMetadata.delete(sessionId);
-          const alreadyInSql = this.brainWatcher.getSqliteSnapshot().summaries.has(sessionId);
-          if (!alreadyInSql && (created || (await this.desktopBridge.isAvailable()))) {
-            const resolvedCwd = created?.cwd || decodeCwd(cwd);
-            const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
-            const title =
-              displayText.trim().replace(/\s+/g, " ").slice(0, 40) || "图片对话";
-            this.promptedDesktopSessions.set(sessionId, {
-              cwd: resolvedCwd,
-              projectId: created?.projectId ?? fallbackProj?.projectId,
-              projectName:
-                created?.projectName ??
-                this.metaStore.get(sessionId).projectName ??
-                fallbackProj?.projectName ??
-                (path.basename(resolvedCwd) || "新项目"),
-              title,
-              createdAt: new Date().toISOString()
+            void this.broadcastEvent("session.event", {
+              sessionId,
+              kind: "config_update",
+              config: this.buildDesktopSessionConfig(sessionId)
             });
-            void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+          }
+
+          const sel = this.resolveSessionModelSelection(sessionId);
+          const alreadyStartedLocally =
+            this.liveTurns.has(sessionId) ||
+            this.desktopRunningSessions.has(sessionId) ||
+            this.isAnyBridgeRunning(sessionId) ||
+            Boolean(this.metaStore.get(sessionId).supersededBySessionId);
+
+          if (
+            !alreadyStartedLocally &&
+            (text.trim().length > 0 || images.length > 0) &&
+            !isCodexModel(sel.model) &&
+            UUID_RE.test(sessionId) &&
+            this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
+            (await this.desktopBridge.isAvailable())
+          ) {
+            try {
+              const st = await this.desktopBridge.getConversationState(sessionId);
+              if (st.exists && this.isRunStateActive(st.runState)) {
+                const ownPriorItems = this.readOwnMergedTranscript(sessionId, 250);
+                const fullPriorItems = this.prependContinuedAncestors(sessionId, ownPriorItems, 250);
+                const pendingQuestions = extractUnansweredAskQuestions(fullPriorItems);
+                if (pendingQuestions && pendingQuestions.length > 0) {
+                  const origMeta = this.metaStore.get(sessionId);
+                  const sqlMeta = this.brainWatcher.getSqliteSnapshot().summaries.get(sessionId);
+                  const resolvedCwd = decodeCwd(
+                    origMeta.projectPath || sqlMeta?.projectPath || cwd || this.config.defaultCwd
+                  );
+                  const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+                  const projectId = st.projectId || sqlMeta?.projectId || fallbackProj?.projectId;
+                  const projectName =
+                    origMeta.projectName ||
+                    sqlMeta?.projectName ||
+                    fallbackProj?.projectName ||
+                    (path.basename(resolvedCwd) || "未分类项目");
+                  const origTitle =
+                    origMeta.customTitle ||
+                    st.title ||
+                    sqlMeta?.title ||
+                    (text.trim().replace(/\s+/g, " ").slice(0, 40) || "对话");
+
+                  const created = await this.desktopBridge.createConversation({
+                    projectId,
+                    title: origTitle
+                  });
+                  if (UUID_RE.test(created.conversationId)) {
+                    const newSid = created.conversationId;
+                    const nowMs = Date.now();
+                    const nowIso = new Date(nowMs).toISOString();
+                    this.sessionAppDirs.set(newSid, "antigravity");
+
+                    const fullModel =
+                      sel.explicitFullModel ??
+                      resolveFullModelId(sel.model, sel.thoughtLevel, this.availableFullModelIds);
+                    this.desktopSessionModels.set(newSid, fullModel);
+
+                    const ancestorPrefix = `cont-${sessionId.slice(0, 8)}-`;
+                    const snapshotAncestors = fullPriorItems.map((it) => ({
+                      ...it,
+                      id: it.id.startsWith("cont-") ? it.id : `${ancestorPrefix}${it.id}`
+                    }));
+                    this.saveContinuedSnapshot(newSid, snapshotAncestors);
+
+                    this.metaStore.update(newSid, {
+                      customTitle: origMeta.customTitle,
+                      starred: origMeta.starred,
+                      pinned: origMeta.pinned,
+                      archived: false,
+                      execPolicy: origMeta.execPolicy ?? this.config.defaultExecPolicy,
+                      projectName,
+                      projectPath: resolvedCwd,
+                      lastModel: sel.model,
+                      lastThoughtLevel: sel.thoughtLevel,
+                      lastModelUpdatedAt: nowMs,
+                      lastViewedAt: nowIso,
+                      continuedFromSessionId: sessionId,
+                      continuedFromCount: ownPriorItems.length
+                    });
+
+                    this.brainWatcher.unwatch(sessionId);
+                    this.liveDesktopStates.delete(sessionId);
+                    this.promptedDesktopSessions.delete(sessionId);
+                    const oldRun = this.desktopRunningSessions.get(sessionId);
+                    if (oldRun?.timer) clearTimeout(oldRun.timer);
+                    this.desktopRunningSessions.delete(sessionId);
+
+                    let retiredPatch: Partial<SessionMeta> = {
+                      supersededBySessionId: newSid
+                    };
+                    try {
+                      await this.desktopBridge.deleteConversation(sessionId);
+                      retiredPatch = {
+                        supersededBySessionId: newSid,
+                        deleted: true,
+                        archived: true,
+                        pinned: false,
+                        starred: false,
+                        markedAsUnread: false
+                      };
+                    } catch (delErr) {
+                      console.warn(
+                        "[agy-link-daemon] Failed to delete superseded desktop session, falling back to archive:",
+                        delErr instanceof Error ? delErr.message : delErr
+                      );
+                      try {
+                        await this.desktopBridge.updateConversation(sessionId, {
+                          archived: true
+                        });
+                        retiredPatch = {
+                          supersededBySessionId: newSid,
+                          archived: true,
+                          markedAsUnread: false
+                        };
+                      } catch (archErr) {
+                        console.warn(
+                          "[agy-link-daemon] Failed to archive superseded desktop session:",
+                          archErr instanceof Error ? archErr.message : archErr
+                        );
+                      }
+                    }
+                    this.metaStore.update(sessionId, retiredPatch);
+
+                    this.promptedDesktopSessions.set(newSid, {
+                      cwd: resolvedCwd,
+                      projectId: created.projectId || projectId,
+                      projectName,
+                      title: origTitle,
+                      createdAt: nowIso
+                    });
+
+                    this.liveTurns.set(newSid, {
+                      id: `live-${nowMs}`,
+                      startedAt: nowMs,
+                      userMessage: {
+                        id: `live-u-${nowMs}`,
+                        text: displayText,
+                        images: images.length > 0 ? images : undefined,
+                        createdAt: nowIso
+                      },
+                      thinking: "",
+                      content: "",
+                      toolCalls: [],
+                      model: sel.model,
+                      via: "desktop"
+                    });
+
+                    void this.broadcastEvent("sessions.changed", { ts: nowMs });
+
+                    const contextBlock = formatRelayContextBlock(fullPriorItems, pendingQuestions);
+                    const relayedPrompt =
+                      `${text}\n\n` +
+                      `<AGY_LINK_CHANNEL>\n` +
+                      `[手机端 PWA 无缝续接上下文]\n` +
+                      `原桌面会话因 ask_question 弹窗挂起，用户已在手机端直接点选/输入作答并续接至本会话。请基于以下历史对话与待答问题，直接衔接用户上方的回答继续推进（不要重复寒暄）：\n\n` +
+                      `${contextBlock}\n` +
+                      `</AGY_LINK_CHANNEL>`;
+
+                    this.inFlightPrompts.add(newSid);
+                    const relayTimer = setTimeout(() => {
+                      void this.sendPromptSmart(newSid, {
+                        text: relayedPrompt,
+                        displayText,
+                        images,
+                        cwd: resolvedCwd
+                      }).finally(() => {
+                        this.inFlightPrompts.delete(newSid);
+                        if (!this.desktopRunningSessions.has(newSid) && !this.isAnyBridgeRunning(newSid)) {
+                          this.liveTurns.delete(newSid);
+                        }
+                      });
+                    }, 60);
+                    relayTimer.unref();
+
+                    return {
+                      started: true,
+                      sessionId: newSid,
+                      relayedFromSessionId: sessionId,
+                      config: this.buildDesktopSessionConfig(newSid)
+                    };
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn(
+                "[agy-link-daemon] Seamless relay for desktop ask_question failed, falling back:",
+                err instanceof Error ? err.message : err
+              );
+            }
+          }
+
+          if (UUID_RE.test(sessionId) && (text.trim().length > 0 || images.length > 0)) {
+            const created = this.createdDesktopMetadata.get(sessionId);
+            this.createdDesktopMetadata.delete(sessionId);
+            const alreadyInSql = this.brainWatcher.getSqliteSnapshot().summaries.has(sessionId);
+            if (!alreadyInSql && (created || (await this.desktopBridge.isAvailable()))) {
+              const resolvedCwd = created?.cwd || decodeCwd(cwd);
+              const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+              const title =
+                displayText.trim().replace(/\s+/g, " ").slice(0, 40) || "图片对话";
+              this.promptedDesktopSessions.set(sessionId, {
+                cwd: resolvedCwd,
+                projectId: created?.projectId ?? fallbackProj?.projectId,
+                projectName:
+                  created?.projectName ??
+                  this.metaStore.get(sessionId).projectName ??
+                  fallbackProj?.projectName ??
+                  (path.basename(resolvedCwd) || "新项目"),
+                title,
+                createdAt: new Date().toISOString()
+              });
+              void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+            }
+          }
+          const promptNow = Date.now();
+          this.liveTurns.set(sessionId, {
+            id: `live-${promptNow}`,
+            startedAt: promptNow,
+            userMessage: {
+              id: `live-u-${promptNow}`,
+              text: displayText,
+              images: images.length > 0 ? images : undefined,
+              createdAt: new Date(promptNow).toISOString()
+            },
+            thinking: "",
+            content: "",
+            toolCalls: [],
+            model: sel.model
+          });
+          // Broadcast user message to other paired clients for instant multi-device sync
+          void this.broadcastEvent("session.event", {
+            sessionId,
+            kind: "user_message",
+            text: displayText,
+            images,
+            originClientId: fromClientId,
+            createdAt: new Date().toISOString()
+          });
+          const effectivePrompt = this.prepareInteractivePrompt(sessionId, text);
+          handedOffInFlight = true;
+          const promptTask = this.sendPromptSmart(sessionId, {
+            text: effectivePrompt,
+            displayText,
+            images,
+            cwd
+          });
+          void promptTask.finally(() => {
+            this.inFlightPrompts.delete(sessionId);
+            if (!this.desktopRunningSessions.has(sessionId) && !this.isAnyBridgeRunning(sessionId)) {
+              this.liveTurns.delete(sessionId);
+            }
+          });
+          const { sessionId: _unused } = { sessionId };
+          return { started: true, sessionId };
+        } finally {
+          if (!handedOffInFlight) {
+            this.inFlightPrompts.delete(sessionId);
           }
         }
-        const promptNow = Date.now();
-        this.liveTurns.set(sessionId, {
-          id: `live-${promptNow}`,
-          startedAt: promptNow,
-          userMessage: {
-            id: `live-u-${promptNow}`,
-            text: displayText,
-            images: images.length > 0 ? images : undefined,
-            createdAt: new Date(promptNow).toISOString()
-          },
-          thinking: "",
-          content: "",
-          toolCalls: [],
-          model: sel.model
-        });
-        // Broadcast user message to other paired clients for instant multi-device sync
-        void this.broadcastEvent("session.event", {
-          sessionId,
-          kind: "user_message",
-          text: displayText,
-          images,
-          originClientId: fromClientId,
-          createdAt: new Date().toISOString()
-        });
-        const effectivePrompt = this.prepareInteractivePrompt(sessionId, text);
-        void this.sendPromptSmart(sessionId, {
-          text: effectivePrompt,
-          displayText,
-          images,
-          cwd
-        });
-        const { sessionId: _unused } = { sessionId };
-        return { started: true, sessionId };
       }
 
       case "session.btw": {
@@ -3349,93 +3637,118 @@ export class DaemonRuntime {
         }
 
         if (await this.desktopBridge.isAvailable()) {
-          let created: { conversationId: string; projectId?: string };
+          let created: { conversationId: string; projectId?: string } | null = null;
           try {
             created = await this.desktopBridge.createConversation({
               projectId: resolvedProjectId,
               title: shortTitle,
               model: fullModel,
               tags: ["side-question"],
+              readOnly: true,
               ...(images.length === 0 ? { prompt: wrappedPrompt } : {})
             });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            const isTagsUnsupported =
-              /\btags\b|unknown\s+field|invalid\s+argument|unrecognized|HTTP\s+400/i.test(
-                msg
-              );
-            if (!isTagsUnsupported) {
-              throw err;
-            }
-            created = await this.desktopBridge.createConversation({
-              projectId: resolvedProjectId,
-              title: shortTitle,
-              model: fullModel,
-              ...(images.length === 0 ? { prompt: wrappedPrompt } : {})
-            });
-          }
-          const sideSid = created.conversationId;
-          this.sessionAppDirs.set(sideSid, "antigravity");
-          this.desktopSessionModels.set(sideSid, fullModel);
-          this.metaStore.update(sideSid, {
-            isSideQuestion: true,
-            ...(UUID_RE.test(parentSessionId) ? { parentSessionId } : {}),
-            customTitle: shortTitle,
-            projectName: resolvedProjectName,
-            projectPath: resolvedCwd,
-            execPolicy: "plan",
-            lastModel: baseModel,
-            lastThoughtLevel: thoughtLevel,
-            lastModelUpdatedAt: nowMs,
-            lastViewedAt: new Date(nowMs).toISOString()
-          });
-
-          const entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string } = {
-            startedAt: nowMs,
-            timer: null,
-            model: fullModel
-          };
-          this.desktopRunningSessions.set(sideSid, entry);
-          if (!this.internalDesktopWatches.has(sideSid)) {
-            const sub = this.subscribeClientToBrainWatch("", sideSid, { skipInitial: true });
-            this.internalDesktopWatches.set(sideSid, sub.unsubscribe);
-          }
-          this.brainWatcher.setFastPoll(sideSid, true);
-
-          if (images.length > 0) {
-            void this.sendPromptViaDesktop(sideSid, { text: wrappedPrompt, images }).catch(
-              (err) => {
-                const msg = err instanceof Error ? err.message : String(err);
-                this.desktopRunningSessions.delete(sideSid);
-                this.brainWatcher.setFastPoll(sideSid, false);
-                const unsub = this.internalDesktopWatches.get(sideSid);
-                if (unsub) {
-                  this.internalDesktopWatches.delete(sideSid);
-                  unsub();
-                }
-                this.sideErrorTurns.set(sideSid, {
-                  id: `err-${Date.now()}`,
-                  role: "system",
-                  content: `旁路发送失败：${msg}`
-                });
-                void this.broadcastEvent("session.event", {
-                  sessionId: sideSid,
-                  kind: "error",
-                  message: msg
-                });
+            const isReadOnlyUnsupported =
+              /\bread-?only\b.*not\s+supported/i.test(msg);
+            if (isReadOnlyUnsupported && !this.disableAcp) {
+              // Fall back to sandboxed ACP `execPolicy: "plan"` rather than running writable on desktop
+              created = null;
+            } else {
+              const isTagsUnsupported =
+                /\btags\b|unknown\s+field|invalid\s+argument|unrecognized|HTTP\s+400/i.test(
+                  msg
+                );
+              if (!isTagsUnsupported) {
+                throw err;
               }
-            );
-          } else {
-            this.pollDesktopTurnCompletion(sideSid, entry, undefined, { notify: false });
+              try {
+                created = await this.desktopBridge.createConversation({
+                  projectId: resolvedProjectId,
+                  title: shortTitle,
+                  model: fullModel,
+                  readOnly: true,
+                  ...(images.length === 0 ? { prompt: wrappedPrompt } : {})
+                });
+              } catch (retryErr) {
+                const retryMsg =
+                  retryErr instanceof Error ? retryErr.message : String(retryErr);
+                if (/\bread-?only\b.*not\s+supported/i.test(retryMsg) && !this.disableAcp) {
+                  created = null;
+                } else {
+                  throw retryErr;
+                }
+              }
+            }
           }
+          if (created) {
+            const sideSid = created.conversationId;
+            this.sessionAppDirs.set(sideSid, "antigravity");
+            this.desktopSessionModels.set(sideSid, fullModel);
+            this.metaStore.update(sideSid, {
+              isSideQuestion: true,
+              ...(UUID_RE.test(parentSessionId) ? { parentSessionId } : {}),
+              customTitle: shortTitle,
+              projectName: resolvedProjectName,
+              projectPath: resolvedCwd,
+              execPolicy: "plan",
+              lastModel: baseModel,
+              lastThoughtLevel: thoughtLevel,
+              lastModelUpdatedAt: nowMs,
+              lastViewedAt: new Date(nowMs).toISOString()
+            });
 
-          void this.broadcastEvent("sessions.changed", { ts: Date.now() });
-          return {
-            sessionId: sideSid,
-            title: shortTitle,
-            parentSessionId: parentSessionId || undefined,
-            via: "desktop"
-          };
+            const entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string } = {
+              startedAt: nowMs,
+              timer: null,
+              model: fullModel
+            };
+            this.desktopRunningSessions.set(sideSid, entry);
+            if (!this.internalDesktopWatches.has(sideSid)) {
+              const sub = this.subscribeClientToBrainWatch("", sideSid, { skipInitial: true });
+              this.internalDesktopWatches.set(sideSid, sub.unsubscribe);
+            }
+            this.brainWatcher.setFastPoll(sideSid, true);
+
+            if (images.length > 0) {
+              void this.sendPromptViaDesktop(sideSid, {
+                text: wrappedPrompt,
+                images,
+                readOnly: true
+              }).catch(
+                (err) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  this.desktopRunningSessions.delete(sideSid);
+                  this.brainWatcher.setFastPoll(sideSid, false);
+                  const unsub = this.internalDesktopWatches.get(sideSid);
+                  if (unsub) {
+                    this.internalDesktopWatches.delete(sideSid);
+                    unsub();
+                  }
+                  this.sideErrorTurns.set(sideSid, {
+                    id: `err-${Date.now()}`,
+                    role: "system",
+                    content: `旁路发送失败：${msg}`
+                  });
+                  void this.broadcastEvent("session.event", {
+                    sessionId: sideSid,
+                    kind: "error",
+                    message: msg
+                  });
+                }
+              );
+            } else {
+              this.pollDesktopTurnCompletion(sideSid, entry, undefined, { notify: false });
+            }
+
+            void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+            return {
+              sessionId: sideSid,
+              title: shortTitle,
+              parentSessionId: parentSessionId || undefined,
+              via: "desktop"
+            };
+          }
         }
 
         const bridge = this.getAcpBridge("antigravity");
@@ -3582,7 +3895,17 @@ export class DaemonRuntime {
 
         const appDir = this.resolveSessionAppDataDir(sessionId);
         let bridge = this.getAcpBridge(appDir);
+        const targetPolicy =
+          requestedPolicy ?? existingMeta.execPolicy ?? this.config.defaultExecPolicy;
+        const forceAcpForPlan =
+          !existingMeta.isSideQuestion &&
+          (requestedPolicy === "plan" || targetPolicy === "plan") &&
+          !this.disableAcp;
+        const policyToApplyOnAcp =
+          forceAcpForPlan && !requestedPolicy ? ("plan" as ExecPolicy) : requestedPolicy;
+
         if (
+          !forceAcpForPlan &&
           !bridge.hasSessionLoaded(sessionId) &&
           UUID_RE.test(sessionId) &&
           appDir === "antigravity" &&
@@ -3651,7 +3974,7 @@ export class DaemonRuntime {
             ...((model || thoughtLevel) && supportedLevels.length > 0
               ? { thoughtLevel: nextThought }
               : {}),
-            ...(requestedPolicy ? { execPolicy: requestedPolicy } : {})
+            ...(policyToApplyOnAcp ? { execPolicy: policyToApplyOnAcp } : {})
           },
           { strictMode: true }
         );
@@ -3664,7 +3987,7 @@ export class DaemonRuntime {
             lastModelUpdatedAt: nowMs
           });
         }
-        if (requestedPolicy) {
+        if (policyToApplyOnAcp) {
           this.metaStore.update(sessionId, { execPolicy: cfg.execPolicy });
         }
 
@@ -3730,6 +4053,9 @@ export class DaemonRuntime {
         this.brainWatcher.unwatch(sessionId);
         this.deleteContinuedSnapshot(sessionId);
         this.codexBridge.cancelSession(sessionId);
+        for (const bridge of this.acpBridges.values()) {
+          await bridge.closeSession(sessionId).catch(() => undefined);
+        }
         this.codexTranscripts.deleteSession(sessionId);
         this.promptedDesktopSessions.delete(sessionId);
         this.createdDesktopMetadata.delete(sessionId);
@@ -4150,10 +4476,10 @@ export class DaemonRuntime {
           !path.isAbsolute(target) &&
           !/^[a-zA-Z]:[\\/]/.test(target)
         ) {
-          const hashIdx = target.indexOf("#");
-          const rawRel = hashIdx >= 0 ? target.slice(0, hashIdx) : target;
-          const rawFrag = hashIdx >= 0 ? target.slice(hashIdx) : "";
-          target = `${path.resolve(baseCwd, rawRel)}${rawFrag}`;
+          const parsedTarget = normalizeLocalFilePath(target);
+          target = `${path.resolve(baseCwd, parsedTarget.filePath)}${
+            parsedTarget.lineRange ? `#${parsedTarget.lineRange}` : ""
+          }`;
         }
         const lineRange =
           typeof params.lineRange === "string" ? params.lineRange : undefined;
@@ -4338,10 +4664,19 @@ export class DaemonRuntime {
   }
 
   private isAnyBridgeRunning(sessionId: string): boolean {
-    if (this.codexBridge.isRunningSession(sessionId)) return true;
+    if (this.codexBridge.isRunning(sessionId)) return true;
     for (const bridge of this.acpBridges.values()) {
       if (bridge.isRunningSession(sessionId)) return true;
     }
+    return false;
+  }
+
+  private isSessionActivelyRunning(sessionId: string): boolean {
+    if (!sessionId) return false;
+    if (this.inFlightPrompts.has(sessionId)) return true;
+    if (this.isAnyBridgeRunning(sessionId)) return true;
+    if (this.desktopRunningSessions.has(sessionId)) return true;
+    if (this.liveTurns.has(sessionId)) return true;
     return false;
   }
 
@@ -4390,19 +4725,93 @@ export class DaemonRuntime {
     return this.getAcpBridge(this.resolveSessionAppDataDir(sessionId));
   }
 
+  private async syncAcpSessionConfig(
+    bridge: AcpBridge,
+    sessionId: string
+  ): Promise<SessionConfigState | undefined> {
+    const sel = this.resolveSessionModelSelection(sessionId);
+    if (isCodexModel(sel.model)) {
+      return bridge.getSessionConfig(sessionId);
+    }
+    const meta = this.metaStore.get(sessionId);
+    const desiredPolicy: ExecPolicy = meta.isSideQuestion
+      ? "plan"
+      : (meta.execPolicy ?? this.config.defaultExecPolicy);
+    const supportedLevels = getSupportedThoughtLevels(
+      sel.model,
+      this.availableFullModelIds
+    );
+    const desiredThought = clampThoughtLevel(
+      sel.model,
+      sel.thoughtLevel,
+      this.availableFullModelIds
+    );
+    const fullModelId =
+      sel.explicitFullModel ??
+      resolveFullModelId(sel.model, desiredThought, this.availableFullModelIds);
+    const tx = this.brainWatcher.getConversationModelState(sessionId);
+    const hasSavedModel = Boolean(
+      (meta.lastModel && !isInternalWorkerModel(meta.lastModel)) ||
+        meta.lastThoughtLevel ||
+        this.desktopSessionModels.has(sessionId) ||
+        tx.model
+    );
+    const hasExplicitPolicy = Boolean(meta.isSideQuestion || meta.execPolicy);
+    const acpCfg = bridge.getSessionConfig(sessionId);
+    const needModel = hasSavedModel && acpCfg?.model !== fullModelId;
+    const needThought =
+      hasSavedModel && supportedLevels.length > 0 && acpCfg?.thoughtLevel !== desiredThought;
+    const appliedBackendPolicy = bridge.getAppliedBackendExecPolicy(sessionId);
+    const needPolicy =
+      (desiredPolicy === "plan" || hasExplicitPolicy) &&
+      (acpCfg?.execPolicy !== desiredPolicy || appliedBackendPolicy !== desiredPolicy);
+
+    if (!needModel && !needThought && !needPolicy) {
+      return acpCfg;
+    }
+
+    return bridge.setConfig(
+      sessionId,
+      {
+        ...(needModel ? { model: fullModelId } : {}),
+        ...(needThought ? { thoughtLevel: desiredThought } : {}),
+        ...(needPolicy ? { execPolicy: desiredPolicy } : {})
+      },
+      { strictMode: desiredPolicy === "plan" }
+    );
+  }
+
   private async loadSessionSmart(sessionId: string, cwd: string) {
     const preferred = this.resolveSessionAppDataDir(sessionId);
     try {
-      const cfg = await this.getAcpBridge(preferred).loadOrResumeSession(sessionId, cwd);
+      const bridge = this.getAcpBridge(preferred);
+      let cfg = await bridge.loadOrResumeSession(sessionId, cwd);
       this.sessionAppDirs.set(sessionId, preferred);
+      const meta = this.metaStore.get(sessionId);
+      const isPlan =
+        meta.isSideQuestion || (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan";
+      try {
+        cfg = (await this.syncAcpSessionConfig(bridge, sessionId)) ?? cfg;
+      } catch (syncErr) {
+        if (isPlan) throw syncErr;
+      }
       return { cfg, appDataDir: preferred };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const match = msg.match(/app data dir "([^"]+)"/i);
       if (match?.[1] && match[1] !== preferred) {
         const altDir = match[1];
-        const cfg = await this.getAcpBridge(altDir).loadOrResumeSession(sessionId, cwd);
+        const altBridge = this.getAcpBridge(altDir);
+        let cfg = await altBridge.loadOrResumeSession(sessionId, cwd);
         this.sessionAppDirs.set(sessionId, altDir);
+        const meta = this.metaStore.get(sessionId);
+        const isPlan =
+          meta.isSideQuestion || (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan";
+        try {
+          cfg = (await this.syncAcpSessionConfig(altBridge, sessionId)) ?? cfg;
+        } catch (syncErr) {
+          if (isPlan) throw syncErr;
+        }
         return { cfg, appDataDir: altDir };
       }
       throw err;
@@ -4680,7 +5089,7 @@ export class DaemonRuntime {
 
   private async sendPromptViaDesktop(
     sessionId: string,
-    input: { text: string; images?: PromptImage[] },
+    input: { text: string; images?: PromptImage[]; readOnly?: boolean },
     preUpdateTime?: string
   ): Promise<void> {
     if (!this.internalDesktopWatches.has(sessionId)) {
@@ -4695,6 +5104,12 @@ export class DaemonRuntime {
     }
 
     const t0 = Date.now();
+    const meta = this.metaStore.get(sessionId);
+    const effectiveReadOnly = Boolean(
+      input.readOnly ||
+        meta.isSideQuestion ||
+        (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan"
+    );
     const sel = this.resolveSessionModelSelection(sessionId);
     const explicitModel = sel.explicitFullModel;
     const entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string } = {
@@ -4716,7 +5131,8 @@ export class DaemonRuntime {
         conversationId: sessionId,
         text: input.text,
         images: input.images,
-        model: explicitModel
+        model: explicitModel,
+        ...(effectiveReadOnly ? { readOnly: true } : {})
       });
     } catch (err) {
       if (this.desktopRunningSessions.get(sessionId) === entry) {
@@ -4731,7 +5147,6 @@ export class DaemonRuntime {
       throw err;
     }
 
-    const meta = this.metaStore.get(sessionId);
     this.pollDesktopTurnCompletion(sessionId, entry, preUpdateTime, {
       notify: !meta.isSideQuestion
     });
@@ -4741,11 +5156,34 @@ export class DaemonRuntime {
     sessionId: string,
     entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string },
     preUpdateTime?: string,
-    options: { notify?: boolean } = {}
+    options: {
+      notify?: boolean;
+      pollIntervalMs?: number;
+      pickupTimeoutMs?: number;
+      disconnectTimeoutMs?: number;
+      maxDurationMs?: number;
+    } = {}
   ): void {
-    const maxDurationMs = 30 * 60 * 1000;
+    const pollIntervalMs = options.pollIntervalMs ?? this.desktopPollIntervalMs;
+    const pickupTimeoutMs = options.pickupTimeoutMs ?? this.desktopPickupTimeoutMs;
+    const disconnectTimeoutMs = options.disconnectTimeoutMs ?? this.desktopDisconnectTimeoutMs;
+    const maxDurationMs = options.maxDurationMs ?? this.desktopMaxTurnDurationMs;
     let sawRunning = false;
+    let sawUpdateMoved = false;
+    let sawTranscriptChange = false;
     let idleCount = 0;
+
+    const readTranscriptSig = (): { size: number; mtimeMs: number } => {
+      try {
+        const tPath = this.brainWatcher.getTranscriptPath(sessionId);
+        if (!fs.existsSync(tPath)) return { size: -1, mtimeMs: -1 };
+        const st = fs.statSync(tPath);
+        return { size: st.size, mtimeMs: st.mtimeMs };
+      } catch {
+        return { size: -1, mtimeMs: -1 };
+      }
+    };
+    const initialTranscript = readTranscriptSig();
 
     const finish = (stopReason: string) => {
       if (this.desktopRunningSessions.get(sessionId) !== entry) return;
@@ -4797,32 +5235,58 @@ export class DaemonRuntime {
         return;
       }
 
+      const curTranscript = readTranscriptSig();
+      if (
+        (initialTranscript.size < 0 && curTranscript.size > 0) ||
+        (initialTranscript.size >= 0 &&
+          (curTranscript.size !== initialTranscript.size ||
+            curTranscript.mtimeMs > initialTranscript.mtimeMs))
+      ) {
+        sawTranscriptChange = true;
+      }
+
       try {
         const st = await this.desktopBridge.getConversationState(sessionId);
         if (this.stopped || this.desktopRunningSessions.get(sessionId) !== entry) return;
+        const stMs = st.updateTime ? Date.parse(st.updateTime) : Number.NaN;
+        const preMs = preUpdateTime ? Date.parse(preUpdateTime) : Number.NaN;
+        const updateMoved =
+          (Boolean(preUpdateTime && st.updateTime && st.updateTime !== preUpdateTime) &&
+            (!Number.isFinite(stMs) || !Number.isFinite(preMs) || stMs > preMs)) ||
+          (Number.isFinite(stMs) &&
+            (Number.isFinite(preMs) ? stMs > preMs : stMs > entry.startedAt));
+        if (updateMoved) {
+          sawUpdateMoved = true;
+        }
+
         const stateStr = (st.runState ?? "").toUpperCase();
         if (st.exists && (stateStr.includes("RUNNING") || stateStr.includes("CANCELLING"))) {
           sawRunning = true;
           idleCount = 0;
         } else if (st.exists && Boolean(stateStr) && stateStr.includes("IDLE")) {
           idleCount++;
-          const stMs = st.updateTime ? Date.parse(st.updateTime) : Number.NaN;
-          const preMs = preUpdateTime ? Date.parse(preUpdateTime) : Number.NaN;
-          const updateMoved =
-            Number.isFinite(stMs) &&
-            (Number.isFinite(preMs) ? stMs > preMs : stMs > entry.startedAt);
-          if (
-            (sawRunning && idleCount >= 2) ||
-            (updateMoved && idleCount >= 2) ||
-            (idleCount >= 8 && elapsedMs >= 6000)
-          ) {
+          const hasEvidenceOfExecution =
+            sawRunning || sawUpdateMoved || sawTranscriptChange;
+          if (hasEvidenceOfExecution && idleCount >= 2) {
             finish("end_turn");
             return;
           }
+          if (!hasEvidenceOfExecution && elapsedMs >= pickupTimeoutMs) {
+            finish("pickup_timeout");
+            return;
+          }
+        } else if (
+          !sawRunning &&
+          !sawUpdateMoved &&
+          !sawTranscriptChange &&
+          elapsedMs >= pickupTimeoutMs
+        ) {
+          finish("pickup_timeout");
+          return;
         }
       } catch {
-        // Keep polling if desktop bridge is temporarily busy; exit if bridge is gone > 15s
-        if (!(await this.desktopBridge.isAvailable()) && elapsedMs >= 15_000) {
+        // Keep polling if desktop bridge is temporarily busy; exit if bridge is gone > disconnectTimeoutMs
+        if (!(await this.desktopBridge.isAvailable()) && elapsedMs >= disconnectTimeoutMs) {
           this.lastDesktopBridgeAvailable = false;
           finish("bridge_disconnected");
           return;
@@ -4832,13 +5296,13 @@ export class DaemonRuntime {
       if (this.stopped || this.desktopRunningSessions.get(sessionId) !== entry) return;
       entry.timer = setTimeout(() => {
         void tick();
-      }, 1000);
+      }, pollIntervalMs);
       entry.timer.unref();
     };
 
     entry.timer = setTimeout(() => {
       void tick();
-    }, 1000);
+    }, pollIntervalMs);
     entry.timer.unref();
   }
 
@@ -5020,23 +5484,40 @@ export class DaemonRuntime {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const partial = err instanceof CodexTurnError ? err.partialResult : undefined;
       const errEndTs = Math.max(userTs + 1, Date.now());
       const errCreatedAt = new Date(errEndTs).toISOString();
-      this.codexTranscripts.appendItems(sessionId, [
+      const errItems: TranscriptItem[] = [
         {
           id: `codex-u-${userTs}`,
           role: "user",
           content: input.displayText ?? input.text,
           images: input.images && input.images.length > 0 ? input.images : undefined,
           createdAt: userCreatedAt
-        },
-        {
-          id: `codex-err-${userTs}`,
-          role: "system",
-          content: `Codex 执行失败：${msg}`,
-          createdAt: errCreatedAt
         }
-      ]);
+      ];
+      if (
+        partial &&
+        (partial.assistantText || partial.thinkingText || partial.toolCalls.length > 0)
+      ) {
+        errItems.push({
+          id: `codex-a-${userTs}`,
+          role: "assistant",
+          content: partial.assistantText,
+          thinking: partial.thinkingText || undefined,
+          toolCalls: partial.toolCalls.length > 0 ? partial.toolCalls : undefined,
+          model: partial.modelLabel || CODEX_MODEL_ID,
+          usage: partial.usage,
+          createdAt: new Date(Math.max(userTs + 1, errEndTs - 1)).toISOString()
+        });
+      }
+      errItems.push({
+        id: `codex-err-${userTs}`,
+        role: "system",
+        content: `Codex 执行失败：${msg}`,
+        createdAt: errCreatedAt
+      });
+      this.codexTranscripts.appendItems(sessionId, errItems);
       const latestErrMeta = this.metaStore.get(sessionId);
       const modelSwitchedBeforeErr = Boolean(
         latestErrMeta.lastModel &&
@@ -5045,6 +5526,7 @@ export class DaemonRuntime {
       );
       this.metaStore.update(sessionId, {
         codexUpdatedAt: errCreatedAt,
+        ...(partial?.threadId ? { codexThreadId: partial.threadId } : {}),
         ...(modelSwitchedBeforeErr
           ? {}
           : {
@@ -5093,8 +5575,16 @@ export class DaemonRuntime {
     let usedDesktop = false;
     let acpBridge: AcpBridge | null = null;
     try {
+      const meta = this.metaStore.get(sessionId);
+      const desiredPolicy: ExecPolicy = meta.isSideQuestion
+        ? "plan"
+        : (meta.execPolicy ?? this.config.defaultExecPolicy);
+      const forceAcpForPlan =
+        !meta.isSideQuestion && desiredPolicy === "plan" && !this.disableAcp;
+
       const preferred = this.resolveSessionAppDataDir(sessionId);
       if (
+        !forceAcpForPlan &&
         UUID_RE.test(sessionId) &&
         preferred === "antigravity" &&
         (await this.desktopBridge.isAvailable())
@@ -5103,7 +5593,14 @@ export class DaemonRuntime {
           const st = await this.desktopBridge.getConversationState(sessionId);
           if (st.exists) {
             usedDesktop = true;
-            await this.sendPromptViaDesktop(sessionId, input, st.updateTime);
+            await this.sendPromptViaDesktop(
+              sessionId,
+              {
+                ...input,
+                ...(desiredPolicy === "plan" ? { readOnly: true } : {})
+              },
+              st.updateTime
+            );
             return;
           }
         } catch (err) {
@@ -5117,6 +5614,7 @@ export class DaemonRuntime {
         const loaded = await this.loadSessionSmart(sessionId, input.cwd);
         bridge = this.getAcpBridge(loaded.appDataDir);
       }
+      await this.syncAcpSessionConfig(bridge, sessionId);
       acpBridge = bridge;
       await bridge.sendPrompt(sessionId, input);
     } catch (err) {

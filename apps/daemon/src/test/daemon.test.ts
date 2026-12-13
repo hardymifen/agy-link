@@ -1394,6 +1394,8 @@ test("DaemonRuntime deduplicates retried encrypted session.prompt RPCs with iden
         }>;
       };
       desktopBridge: unknown;
+      desktopRunningSessions: Map<string, { timer: NodeJS.Timeout | null }>;
+      liveTurns: Map<string, unknown>;
       sendEncryptedToClient: (clientId: string, payload: unknown) => Promise<void>;
       handleWsMessage: (text: string) => Promise<void>;
     };
@@ -1462,7 +1464,12 @@ test("DaemonRuntime deduplicates retried encrypted session.prompt RPCs with iden
     assert.equal(resFrames[1]?.ok, true);
     assert.deepEqual(resFrames[0]?.result, resFrames[1]?.result);
 
-    // A genuinely new reqId still runs normally
+    // Once the first turn finishes, a genuinely new reqId runs normally
+    const activeDesktopTurn = priv.desktopRunningSessions.get(sid);
+    if (activeDesktopTurn?.timer) clearTimeout(activeDesktopTurn.timer);
+    priv.desktopRunningSessions.delete(sid);
+    priv.liveTurns.delete(sid);
+
     const frame2 = await makeFrame("req-fresh-2", "第二条指令");
     await priv.handleWsMessage(frame2);
     await new Promise((r) => setTimeout(r, 80));
@@ -2518,13 +2525,18 @@ test("daemon only pairs inside an open window and with a proof bound to the pair
     await priv.handleWsMessage(accepted("c-injected", phone, await proofFor(phone, "c-injected", "")));
     assert.deepEqual(paired(), []);
 
-    // 2. Window open but no / wrong proof: rejected, and the window is spent.
+    // 2. Window open but no / wrong proof: rejected; single bad proof keeps window alive up to 5 attempts.
     open();
     await priv.handleWsMessage(accepted("c-noproof", phone));
     assert.deepEqual(paired(), []);
     open();
     await priv.handleWsMessage(accepted("c-bad", phone, await proofFor(phone, "c-bad", "", "000000")));
     assert.deepEqual(paired(), []);
+    assert.ok(priv.pairWindow !== null, "single bad proof does not burn the open pairing window");
+    assert.equal(runtime.getPairStatus().state, "waiting");
+    for (let i = 0; i < 4; i++) {
+      await priv.handleWsMessage(accepted(`c-bad-${i}`, phone, await proofFor(phone, `c-bad-${i}`, "", "000000")));
+    }
     assert.equal(priv.pairWindow, null);
     assert.equal(runtime.getPairStatus().state, "rejected");
 

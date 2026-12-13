@@ -51,10 +51,17 @@ export const PairRegisterSchema = z.object({
   kind: z.literal("control"),
   type: z.literal("pair.register"),
   code: z.string().min(4).max(16),
-  deviceId: z.string().min(1),
-  deviceName: z.string().min(1),
+  deviceId: z.string().min(1).max(128),
+  deviceName: z.string().min(1).max(128),
   platform: PlatformSchema,
   publicJwk: JwkSchema
+});
+
+export const PairConfirmedSchema = z.object({
+  kind: z.literal("control"),
+  type: z.literal("pair.confirmed"),
+  code: z.string().min(4).max(16),
+  deviceId: z.string().min(1).max(128)
 });
 
 export const PairClaimSchema = z.object({
