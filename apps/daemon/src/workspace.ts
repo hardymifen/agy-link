@@ -202,6 +202,28 @@ export function normalizeLocalFilePath(rawPath: string): {
   return { filePath: trimmed, lineRange };
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i;
+
+function resolveWithRealAncestor(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  if (fs.existsSync(resolved)) {
+    return fs.realpathSync(resolved);
+  }
+  const tail: string[] = [];
+  let cur = resolved;
+  for (;;) {
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return resolved;
+    }
+    tail.unshift(path.basename(cur));
+    if (fs.existsSync(parent)) {
+      return path.join(fs.realpathSync(parent), ...tail);
+    }
+    cur = parent;
+  }
+}
+
 export function assertSafePath(
   targetPath: string,
   allowedRoots: string[]
@@ -210,7 +232,7 @@ export function assertSafePath(
   if (isSensitivePath(resolved)) {
     throw new Error("Access denied: sensitive credential file");
   }
-  const realTarget = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  const realTarget = resolveWithRealAncestor(resolved);
   if (isSensitivePath(realTarget)) {
     throw new Error("Access denied: sensitive credential file");
   }
@@ -219,12 +241,17 @@ export function assertSafePath(
     .filter((r) => fs.existsSync(r))
     .map((r) => fs.realpathSync(path.resolve(r)));
 
-  const allowed = normalizedRoots.some(
-    (root) =>
-      realTarget === root ||
-      realTarget.startsWith(root + path.sep) ||
-      (root === path.parse(root).root && realTarget.startsWith(root))
-  );
+  const cmp = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const cmpTarget = cmp(realTarget);
+
+  const allowed = normalizedRoots.some((root) => {
+    const cmpRoot = cmp(root);
+    return (
+      cmpTarget === cmpRoot ||
+      cmpTarget.startsWith(cmpRoot + path.sep) ||
+      (cmpRoot === cmp(path.parse(root).root) && cmpTarget.startsWith(cmpRoot))
+    );
+  });
 
   if (!allowed) {
     throw new Error(`Access denied: path is outside workspaceRoots (${realTarget})`);
@@ -303,6 +330,45 @@ export class WorkspaceService {
 
   getAllowedRoots(): string[] {
     return this.getRoots().filter((r) => fs.existsSync(r));
+  }
+
+  createProjectDirectory(
+    parentDir: string,
+    folderName: string
+  ): { path: string; created: boolean } {
+    const allowedRoots = this.getAllowedRoots();
+    const safeParent = assertSafePath(parentDir, allowedRoots);
+    if (!fs.existsSync(safeParent) || !fs.statSync(safeParent).isDirectory()) {
+      throw new Error("Parent directory does not exist");
+    }
+
+    const trimmedName = folderName.trim();
+    if (!trimmedName || trimmedName.length > 120) {
+      throw new Error("Invalid project folder name");
+    }
+    if (
+      trimmedName === "." ||
+      trimmedName === ".." ||
+      trimmedName.includes("..") ||
+      /[\\/<>:"|?*\x00-\x1f]/.test(trimmedName) ||
+      /[. ]$/.test(trimmedName) ||
+      WINDOWS_RESERVED_NAME_RE.test(trimmedName)
+    ) {
+      throw new Error("Invalid project folder name");
+    }
+
+    const targetPath = path.join(safeParent, trimmedName);
+    const safeTarget = assertSafePath(targetPath, allowedRoots);
+
+    if (fs.existsSync(safeTarget)) {
+      if (fs.statSync(safeTarget).isDirectory()) {
+        return { path: fs.realpathSync(safeTarget), created: false };
+      }
+      throw new Error("A file with that name already exists");
+    }
+
+    fs.mkdirSync(safeTarget, { recursive: false });
+    return { path: fs.realpathSync(safeTarget), created: true };
   }
 
   listTree(dirPath: string): WorkspaceEntry[] {

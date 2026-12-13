@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   BarChart3,
+  Check,
   ChevronDown,
   ChevronRight,
   Ellipsis,
@@ -62,6 +63,7 @@ interface SessionDrawerProps {
   /** Session ID currently visible for reading (null when mobile list is shown). */
   readingSessionId?: string | null;
   workspaceRoots: string[];
+  projectParentRoots?: string[];
   defaultCwd: string;
   loading: boolean;
   modelUsage?: ModelUsageReport | null;
@@ -74,6 +76,7 @@ interface SessionDrawerProps {
     projectId?: string,
     projectName?: string
   ) => Promise<void> | void;
+  onCreateProject?: (parentDir: string, name: string) => Promise<void>;
   onUpdateMeta: (sessionId: string, patch: Partial<SessionMeta>) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   /** Opens the device / settings screen (avatar button in the nav bar). */
@@ -128,6 +131,17 @@ function pathTail(p: string | undefined | null, segments = 2): string {
   const parts = p.split(/[\\/]/).filter(Boolean);
   if (parts.length === 0) return p;
   return parts.slice(-segments).join("/");
+}
+
+function joinPreviewPath(parentDir: string, folderName: string): string {
+  const sep = parentDir.includes("\\") ? "\\" : "/";
+  const base =
+    parentDir.length > 1 && (parentDir.endsWith("\\") || parentDir.endsWith("/"))
+      ? parentDir.slice(0, -1)
+      : parentDir === "/"
+        ? ""
+        : parentDir;
+  return `${base}${sep}${folderName}`;
 }
 
 function formatTokens(n?: number): string | null {
@@ -381,6 +395,7 @@ export function SessionDrawer({
   activeSessionId,
   readingSessionId,
   workspaceRoots,
+  projectParentRoots = [],
   defaultCwd,
   loading,
   modelUsage = null,
@@ -389,6 +404,7 @@ export function SessionDrawer({
   onClose,
   onSelectSession,
   onCreateSession,
+  onCreateProject,
   onUpdateMeta,
   onDeleteSession,
   onOpenDevices,
@@ -419,6 +435,11 @@ export function SessionDrawer({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [createProjectMode, setCreateProjectMode] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const [selectedParentDir, setSelectedParentDir] = useState("");
+  const [creatingNewProject, setCreatingNewProject] = useState(false);
+  const [createProjectError, setCreateProjectError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -438,8 +459,19 @@ export function SessionDrawer({
     setRenamingId(null);
     setConfirmDeleteId(null);
     setProjectPickerOpen(false);
+    setCreateProjectMode(false);
+    setNewProjectName("");
+    setCreateProjectError(null);
     setQuery("");
   }, [activeDeviceId]);
+
+  useEffect(() => {
+    if (!projectPickerOpen) {
+      setCreateProjectMode(false);
+      setNewProjectName("");
+      setCreateProjectError(null);
+    }
+  }, [projectPickerOpen]);
 
   const [remoteSearchState, setRemoteSearchState] = useState<{
     query: string;
@@ -488,6 +520,30 @@ export function SessionDrawer({
       window.clearTimeout(timer);
     };
   }, [query, client, activeDeviceId, deviceOnline]);
+
+  const parentDirOptions = useMemo(() => {
+    const raw =
+      projectParentRoots.length > 0
+        ? projectParentRoots
+        : workspaceRoots.length > 0
+          ? workspaceRoots.slice(0, 8)
+          : [defaultCwd];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const r of raw) {
+      const trimmed = (r ?? "").trim();
+      if (!trimmed || trimmed === "." || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+    return out;
+  }, [projectParentRoots, workspaceRoots, defaultCwd]);
+
+  useEffect(() => {
+    if (parentDirOptions.length > 0 && !parentDirOptions.includes(selectedParentDir)) {
+      setSelectedParentDir(parentDirOptions[0]);
+    }
+  }, [parentDirOptions, selectedParentDir]);
 
   const createOptions = useMemo(() => {
     const map = new Map<
@@ -699,6 +755,23 @@ export function SessionDrawer({
       if (isOverlay) onClose();
     } finally {
       setCreatingProject(null);
+    }
+  };
+
+  const handleSubmitCreateProject = async () => {
+    if (!onCreateProject || creatingNewProject) return;
+    const trimmedName = newProjectName.trim();
+    if (!trimmedName || !selectedParentDir) return;
+    setCreatingNewProject(true);
+    setCreateProjectError(null);
+    try {
+      await onCreateProject(selectedParentDir, trimmedName);
+      setProjectPickerOpen(false);
+      if (isOverlay) onClose();
+    } catch (err) {
+      setCreateProjectError(err instanceof Error ? err.message : "创建项目失败");
+    } finally {
+      setCreatingNewProject(false);
     }
   };
 
@@ -1452,45 +1525,160 @@ export function SessionDrawer({
       <IOSSheet
         open={projectPickerOpen}
         onClose={() => setProjectPickerOpen(false)}
-        title="新建对话到…"
+        title={createProjectMode ? "新建项目" : "新建对话到…"}
         grouped
         maxHeight="80dvh"
-        left={<SheetTextButton onClick={() => setProjectPickerOpen(false)}>取消</SheetTextButton>}
+        left={
+          createProjectMode ? (
+            <SheetTextButton
+              disabled={creatingNewProject}
+              onClick={() => {
+                setCreateProjectMode(false);
+                setCreateProjectError(null);
+              }}
+            >
+              返回
+            </SheetTextButton>
+          ) : (
+            <SheetTextButton onClick={() => setProjectPickerOpen(false)}>取消</SheetTextButton>
+          )
+        }
+        right={
+          createProjectMode ? (
+            <SheetTextButton
+              bold
+              disabled={creatingNewProject || !newProjectName.trim() || !selectedParentDir}
+              onClick={() => void handleSubmitCreateProject()}
+            >
+              {creatingNewProject ? "创建中…" : "创建"}
+            </SheetTextButton>
+          ) : undefined
+        }
       >
         <div className="pt-2 pb-2">
-          {createOptions.length === 0 ? (
-            <div className="px-8 py-10 text-center ios-footnote text-[var(--label-2)]">
-              暂无可用项目目录
-            </div>
+          {createProjectMode ? (
+            <>
+              <ListSection
+                header="项目名称"
+                footer={
+                  createProjectError ? (
+                    <span className="text-[var(--ios-red)]">{createProjectError}</span>
+                  ) : (
+                    "将在所选存放位置下创建同名文件夹，并自动允许移动端浏览该目录文件。"
+                  )
+                }
+              >
+                <div className="ios-list-row flex items-center pl-4 min-h-[44px]">
+                  <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-2 pr-3 self-stretch">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={newProjectName}
+                      onChange={(e) => {
+                        setNewProjectName(e.target.value);
+                        if (createProjectError) setCreateProjectError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSubmitCreateProject();
+                        }
+                      }}
+                      placeholder="输入新项目文件夹名"
+                      disabled={creatingNewProject}
+                      className="flex-1 min-w-0 h-[44px] bg-transparent text-[17px] text-[var(--label)] placeholder:text-[var(--label-3)] outline-none"
+                    />
+                  </span>
+                </div>
+              </ListSection>
+
+              <ListSection
+                header="存放位置"
+                footer={
+                  selectedParentDir
+                    ? `将创建目录：${joinPreviewPath(
+                        selectedParentDir,
+                        newProjectName.trim() || "<项目名>"
+                      )}`
+                    : undefined
+                }
+              >
+                {parentDirOptions.map((dir) => {
+                  const dirTitle = pathTail(dir, 1) || dir;
+                  const selected = dir === selectedParentDir;
+                  return (
+                    <ListRow
+                      key={dir}
+                      icon={<Folder className="w-[17px] h-[17px]" strokeWidth={2.2} />}
+                      iconBg={selected ? "bg-[var(--ios-blue)]" : "bg-[var(--ios-gray)]"}
+                      title={dirTitle}
+                      subtitle={dir}
+                      disabled={creatingNewProject}
+                      accessory={
+                        selected ? (
+                          <Check className="w-[17px] h-[17px] text-[var(--ios-blue)] shrink-0" />
+                        ) : undefined
+                      }
+                      onClick={() => setSelectedParentDir(dir)}
+                    />
+                  );
+                })}
+              </ListSection>
+            </>
           ) : (
-            <ListSection header="选择项目" footer="新对话将在所选项目目录下启动。">
-              {createOptions.map((opt) => (
-                <ListRow
-                  key={opt.cwd}
-                  icon={<Folder className="w-[17px] h-[17px]" strokeWidth={2.2} />}
-                  iconBg="bg-[var(--ios-blue)]"
-                  title={opt.projectName}
-                  subtitle={opt.cwd}
-                  disabled={creatingProject !== null}
-                  accessory={
-                    creatingProject === opt.cwd ? (
-                      <Loader2 className="w-[17px] h-[17px] text-[var(--label-2)] animate-spin shrink-0" />
-                    ) : opt.cwd === selectedCwd ? (
-                      <span className="ios-footnote text-[var(--label-2)] shrink-0">上次</span>
-                    ) : undefined
-                  }
-                  chevron
-                  onClick={async () => {
-                    setSelectedCwd(opt.cwd);
-                    try {
-                      await createIn(opt.cwd, opt.projectId, opt.projectName);
-                    } finally {
-                      setProjectPickerOpen(false);
-                    }
-                  }}
-                />
-              ))}
-            </ListSection>
+            <>
+              {onCreateProject && parentDirOptions.length > 0 && (
+                <ListSection>
+                  <ListRow
+                    icon={<FolderPlus className="w-[17px] h-[17px]" strokeWidth={2.2} />}
+                    iconBg="bg-[var(--ios-green)]"
+                    title="新建项目…"
+                    subtitle="在电脑上创建新项目目录并开始对话"
+                    disabled={creatingProject !== null}
+                    chevron
+                    onClick={() => {
+                      setCreateProjectError(null);
+                      setNewProjectName("");
+                      setCreateProjectMode(true);
+                    }}
+                  />
+                </ListSection>
+              )}
+              {createOptions.length === 0 ? (
+                <div className="px-8 py-10 text-center ios-footnote text-[var(--label-2)]">
+                  暂无可用项目目录
+                </div>
+              ) : (
+                <ListSection header="选择项目" footer="新对话将在所选项目目录下启动。">
+                  {createOptions.map((opt) => (
+                    <ListRow
+                      key={opt.cwd}
+                      icon={<Folder className="w-[17px] h-[17px]" strokeWidth={2.2} />}
+                      iconBg="bg-[var(--ios-blue)]"
+                      title={opt.projectName}
+                      subtitle={opt.cwd}
+                      disabled={creatingProject !== null}
+                      accessory={
+                        creatingProject === opt.cwd ? (
+                          <Loader2 className="w-[17px] h-[17px] text-[var(--label-2)] animate-spin shrink-0" />
+                        ) : opt.cwd === selectedCwd ? (
+                          <span className="ios-footnote text-[var(--label-2)] shrink-0">上次</span>
+                        ) : undefined
+                      }
+                      chevron
+                      onClick={async () => {
+                        setSelectedCwd(opt.cwd);
+                        try {
+                          await createIn(opt.cwd, opt.projectId, opt.projectName);
+                        } finally {
+                          setProjectPickerOpen(false);
+                        }
+                      }}
+                    />
+                  ))}
+                </ListSection>
+              )}
+            </>
           )}
         </div>
       </IOSSheet>

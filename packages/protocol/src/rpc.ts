@@ -69,6 +69,8 @@ export interface DeviceInfo {
   agyVersion: string | null;
   defaultCwd: string;
   workspaceRoots: string[];
+  /** Explicit parent roots configured for creating new project directories from PWA. */
+  projectParentRoots?: string[];
   defaultExecPolicy: ExecPolicy;
   uptimeSec: number;
   desktopBridgeConnected?: boolean;
@@ -404,6 +406,14 @@ export interface ModelUsageReport {
     week: ModelUsageWindowSummary;
     month: ModelUsageWindowSummary;
   };
+}
+
+export interface CreateProjectResult {
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  workspaceRoots: string[];
+  created: boolean;
 }
 
 export interface TranscriptHistoryResult {

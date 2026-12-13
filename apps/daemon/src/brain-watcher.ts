@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import type {
   ArtifactItem,
@@ -1649,6 +1650,7 @@ export class BrainWatcher {
       readNew: () => void;
     }
   >();
+  private prewarming = false;
 
   constructor(brainDir?: string, projectsDir?: string) {
     this.brainDir =
@@ -1730,9 +1732,12 @@ export class BrainWatcher {
   getProjectForPath(cwd: string): ProjectConfigInfo | null {
     if (!cwd || isTempWorkspacePath(cwd)) return null;
     const resolved = path.resolve(cwd);
+    const norm = (p: string) =>
+      process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+    const targetNorm = norm(resolved);
     const configs = this.listProjects();
     for (const p of configs) {
-      if (p.paths.some((cand) => path.resolve(cand) === resolved)) {
+      if (p.paths.some((cand) => norm(cand) === targetNorm)) {
         return p;
       }
     }
@@ -1742,7 +1747,7 @@ export class BrainWatcher {
       for (const cand of p.paths) {
         const candRes = path.resolve(cand);
         if (
-          resolved.startsWith(candRes + path.sep) &&
+          targetNorm.startsWith(norm(candRes) + path.sep) &&
           (!bestNested || candRes.length > bestNested.len)
         ) {
           bestNested = { proj: p, len: candRes.length };
@@ -1769,7 +1774,7 @@ export class BrainWatcher {
       const candRes = path.resolve(pKey);
       if (
         entry.projectId &&
-        resolved.startsWith(candRes + path.sep) &&
+        targetNorm.startsWith(norm(candRes) + path.sep) &&
         (!bestDb || candRes.length > bestDb.pathKey.length)
       ) {
         bestDb = { pathKey: candRes, entry };
@@ -1786,6 +1791,49 @@ export class BrainWatcher {
     return null;
   }
 
+  registerProjectConfig(projectPath: string, projectName?: string): ProjectConfigInfo {
+    const resolved = fs.existsSync(projectPath)
+      ? fs.realpathSync(path.resolve(projectPath))
+      : path.resolve(projectPath);
+    const norm = (p: string) =>
+      process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+    const targetNorm = norm(resolved);
+    for (const existing of this.listProjects()) {
+      if (existing.paths.some((cand) => norm(cand) === targetNorm)) {
+        return existing;
+      }
+    }
+
+    fs.mkdirSync(this.projectsDir, { recursive: true });
+    const id = crypto.randomUUID();
+    const cleanName = (projectName ?? "").trim() || path.basename(resolved) || "新项目";
+    const record = {
+      id,
+      name: cleanName,
+      projectResources: {
+        resources: [
+          {
+            folderUri: pathToFileURL(resolved).toString()
+          }
+        ]
+      },
+      settings: {},
+      updatedAt: new Date().toISOString(),
+      isWorkspaceOnly: false
+    };
+    fs.writeFileSync(
+      path.join(this.projectsDir, `${id}.json`),
+      JSON.stringify(record, null, 2),
+      "utf8"
+    );
+    return {
+      projectId: id,
+      projectName: cleanName,
+      projectPath: resolved,
+      paths: [resolved]
+    };
+  }
+
   getTranscriptPath(convId: string): string {
     const logsDir = path.join(
       this.brainDir,
@@ -1796,6 +1844,18 @@ export class BrainWatcher {
     const fullPath = path.join(logsDir, "transcript_full.jsonl");
     if (fs.existsSync(fullPath)) return fullPath;
     return path.join(logsDir, "transcript.jsonl");
+  }
+
+  private getCompactTranscriptPath(convId: string): string {
+    const logsDir = path.join(
+      this.brainDir,
+      path.basename(convId),
+      ".system_generated",
+      "logs"
+    );
+    const compactPath = path.join(logsDir, "transcript.jsonl");
+    if (fs.existsSync(compactPath)) return compactPath;
+    return path.join(logsDir, "transcript_full.jsonl");
   }
 
   readAnnotationMeta(convId: string): AnnotationMeta {
@@ -2351,31 +2411,69 @@ export class BrainWatcher {
     return this.readSqliteSnapshot().summaries;
   }
 
+  private isSafeAutoProjectPath(candidate: string): string | null {
+    if (!candidate || isTempWorkspacePath(candidate)) return null;
+    const resolved = path.resolve(candidate);
+    if (isSensitivePath(resolved) || !fs.existsSync(resolved)) return null;
+    let realPath = resolved;
+    try {
+      if (!fs.statSync(resolved).isDirectory()) return null;
+      realPath = fs.realpathSync(resolved);
+    } catch {
+      return null;
+    }
+    if (isSensitivePath(realPath)) return null;
+    const root = path.parse(realPath).root;
+    if (realPath === root) return null;
+
+    if (process.platform === "win32") {
+      if (!/^[A-Za-z]:\\/.test(realPath)) return null;
+      const lower = realPath.toLowerCase();
+      const driveRoot = root.toLowerCase();
+      const blockedPrefixes = [
+        `${driveRoot}windows`,
+        `${driveRoot}program files`,
+        `${driveRoot}program files (x86)`,
+        `${driveRoot}programdata`,
+        `${driveRoot}$recycle.bin`,
+        `${driveRoot}system volume information`
+      ];
+      for (const envDir of [process.env.SystemRoot, process.env.WINDIR]) {
+        if (envDir) blockedPrefixes.push(path.resolve(envDir).toLowerCase());
+      }
+      if (blockedPrefixes.some((p) => lower === p || lower.startsWith(p + "\\"))) {
+        return null;
+      }
+      return realPath;
+    }
+
+    const home = os.homedir();
+    if (realPath === home || realPath.startsWith(home + path.sep)) {
+      return realPath;
+    }
+    return null;
+  }
+
   getKnownProjectPaths(): string[] {
     const { summaries } = this.readSqliteSnapshot();
-    const home = os.homedir();
-    const set = new Set<string>();
+    const byKey = new Map<string, string>();
+    const addCandidate = (candidate?: string) => {
+      if (!candidate) return;
+      const safe = this.isSafeAutoProjectPath(candidate);
+      if (!safe) return;
+      const key = process.platform === "win32" ? safe.toLowerCase() : safe;
+      if (!byKey.has(key)) byKey.set(key, safe);
+    };
     for (const p of this.listProjects()) {
       for (const candidate of p.paths) {
-        if (
-          (candidate === home || candidate.startsWith(home + path.sep)) &&
-          fs.existsSync(candidate)
-        ) {
-          set.add(candidate);
-        }
+        addCandidate(candidate);
       }
     }
     for (const s of summaries.values()) {
-      if (s.isChild || s.isEmptyPlaceholder || s.isCliTemp || !s.projectPath) continue;
-      if (isTempWorkspacePath(s.projectPath)) continue;
-      if (
-        (s.projectPath === home || s.projectPath.startsWith(home + path.sep)) &&
-        fs.existsSync(s.projectPath)
-      ) {
-        set.add(s.projectPath);
-      }
+      if (s.isChild || s.isEmptyPlaceholder || s.isCliTemp) continue;
+      addCandidate(s.projectPath);
     }
-    return Array.from(set);
+    return Array.from(byKey.values());
   }
 
   private enrichFromBrainFiles(
@@ -2383,7 +2481,7 @@ export class BrainWatcher {
     sqlMeta?: BrainConversationSummary,
     fallbackMtimeMs?: number
   ): BrainConversationSummary {
-    const tPath = this.getTranscriptPath(id);
+    const tPath = this.getCompactTranscriptPath(id);
     let fileMtime = 0;
     let fileSize = 0;
     if (fs.existsSync(tPath)) {
@@ -2528,8 +2626,50 @@ export class BrainWatcher {
     return built;
   }
 
-  listConversations(limit = 200): BrainConversationSummary[] {
-    const { summaries } = this.readSqliteSnapshot();
+  prewarmEnrichCache(limit = 200): void {
+    if (this.prewarming) return;
+    this.prewarming = true;
+    try {
+      const { summaries } = this.readSqliteSnapshot();
+      if (summaries.size === 0) {
+        this.prewarming = false;
+        return;
+      }
+      const queue = Array.from(summaries.values())
+        .filter(
+          (s) =>
+            !s.isChild &&
+            !s.isEmptyPlaceholder &&
+            UUID_RE.test(s.sessionId)
+        )
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, limit);
+      let idx = 0;
+      const step = () => {
+        const end = Math.min(idx + 8, queue.length);
+        for (; idx < end; idx++) {
+          const s = queue[idx];
+          this.enrichFromBrainFiles(s.sessionId, s);
+        }
+        if (idx < queue.length) {
+          const t = setTimeout(step, 15);
+          t.unref();
+        } else {
+          this.prewarming = false;
+        }
+      };
+      const t = setTimeout(step, 0);
+      t.unref();
+    } catch {
+      this.prewarming = false;
+    }
+  }
+
+  listConversations(
+    limit = 200,
+    preloadedSummaries?: Map<string, BrainConversationSummary>
+  ): BrainConversationSummary[] {
+    const summaries = preloadedSummaries ?? this.readSqliteSnapshot().summaries;
 
     // Primary truth source: Antigravity conversation_summaries.db
     if (summaries.size > 0) {

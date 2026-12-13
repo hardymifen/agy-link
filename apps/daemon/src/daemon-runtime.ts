@@ -21,6 +21,7 @@ import {
   randomToken,
   sealHandshake,
   RpcRequestPayloadSchema,
+  type CreateProjectResult,
   type EncryptedEnvelope,
   type DeviceInfo,
   type ExecPolicy,
@@ -635,6 +636,10 @@ export class DaemonRuntime {
     this.startDesktopStateSync();
     const adminPort = await this.startAdminServer();
     this.connectRelay();
+    const warmupTimer = setTimeout(() => {
+      if (!this.stopped) this.brainWatcher.prewarmEnrichCache(200);
+    }, 2000);
+    warmupTimer.unref();
 
     return {
       deviceId: this.identity.deviceId,
@@ -850,6 +855,9 @@ export class DaemonRuntime {
   private startDesktopStateSync(): void {
     if (this.desktopSyncTimer) clearInterval(this.desktopSyncTimer);
     this.desktopSyncTick = 0;
+    if (this.identity.pairedClients.length > 0) {
+      void this.syncDesktopStatesNow();
+    }
     this.desktopSyncTimer = setInterval(() => {
       if (this.stopped || this.identity.pairedClients.length === 0) return;
       this.desktopSyncTick++;
@@ -1238,7 +1246,7 @@ export class DaemonRuntime {
       this.helloFallbackTimer = setTimeout(() => {
         this.helloFallbackTimer = null;
         this.sendDaemonHello(ws);
-      }, 1500);
+      }, 5000);
       this.helloFallbackTimer.unref();
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
@@ -2005,6 +2013,9 @@ export class DaemonRuntime {
         const desktopBridgeConnected = await this.desktopBridge.isAvailable();
         this.lastDesktopBridgeAvailable = desktopBridgeConnected;
         this.codexBridge.detectStatus(true);
+        const configuredParents = this.config.workspaceRoots
+          .map((r) => path.resolve(r))
+          .filter((r, i, arr) => arr.indexOf(r) === i && fs.existsSync(r));
         const info: DeviceInfo = {
           deviceId: this.identity.deviceId,
           deviceName: this.identity.deviceName,
@@ -2013,6 +2024,8 @@ export class DaemonRuntime {
           agyVersion: this.cachedAgyVersion,
           defaultCwd: this.config.defaultCwd,
           workspaceRoots: this.workspace.getAllowedRoots(),
+          projectParentRoots:
+            configuredParents.length > 0 ? configuredParents : [this.config.defaultCwd],
           defaultExecPolicy: this.config.defaultExecPolicy,
           uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
           desktopBridgeConnected,
@@ -2071,7 +2084,7 @@ export class DaemonRuntime {
           activeSubagentsByParent,
           projectByPath
         } = this.brainWatcher.getSqliteSnapshot();
-        const brainList = this.brainWatcher.listConversations(200);
+        const brainList = this.brainWatcher.listConversations(200, sqlIndex);
         const merged = new Map<string, SessionSummary>();
 
         for (const s of acpList) {
@@ -3946,6 +3959,25 @@ export class DaemonRuntime {
           defaultCwd: this.config.defaultCwd,
           roots: this.workspace.getAllowedRoots()
         };
+
+      case "project.create": {
+        const parentDir = decodeCwd(String(params.parentDir ?? "").trim());
+        const name = String(params.name ?? "").trim();
+        if (!parentDir || !name) {
+          throw new Error("Missing parentDir or project name");
+        }
+        const dirRes = this.workspace.createProjectDirectory(parentDir, name);
+        const proj = this.brainWatcher.registerProjectConfig(dirRes.path, name);
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        const result: CreateProjectResult = {
+          projectId: proj.projectId,
+          projectName: proj.projectName,
+          projectPath: proj.projectPath,
+          workspaceRoots: this.workspace.getAllowedRoots(),
+          created: dirRes.created
+        };
+        return result;
+      }
 
       case "workspace.tree": {
         const target = String(params.path ?? this.config.defaultCwd);

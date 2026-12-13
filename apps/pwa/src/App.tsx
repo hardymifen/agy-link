@@ -10,6 +10,7 @@ import {
 } from "react";
 import type {
   ConversationOverview,
+  CreateProjectResult,
   DeviceInfo,
   ExecPolicy,
   FilePreviewResult,
@@ -2842,6 +2843,32 @@ export function App() {
     });
   }
 
+  async function handleCreateProject(parentDir: string, name: string): Promise<void> {
+    if (!client || !activeDevice) {
+      throw new Error("当前设备未连接");
+    }
+    const devId = activeDevice.deviceId;
+    const res = await client.call<CreateProjectResult>(devId, "project.create", {
+      parentDir,
+      name
+    });
+    const prevInfo = deviceInfoRef.current;
+    if (prevInfo) {
+      const nextInfo: DeviceInfo = {
+        ...prevInfo,
+        workspaceRoots: res.workspaceRoots
+      };
+      setDeviceInfo(nextInfo);
+      saveCachedDevice(devId, { deviceInfo: nextInfo });
+    }
+    handleStartNewDraft(res.projectPath, res.projectId, res.projectName);
+    showToast(
+      res.created
+        ? `已新建项目「${res.projectName}」`
+        : `已关联已有目录「${res.projectName}」`
+    );
+  }
+
   async function handleCreateSession(
     cwd: string,
     projectId?: string,
@@ -4730,6 +4757,7 @@ export function App() {
           sessions={sessions}
           activeSessionId={activeSessionId}
           workspaceRoots={deviceInfo?.workspaceRoots ?? []}
+          projectParentRoots={deviceInfo?.projectParentRoots ?? []}
           defaultCwd={deviceInfo?.defaultCwd ?? "."}
           loading={loadingSessions}
           modelUsage={modelUsage}
@@ -4752,6 +4780,7 @@ export function App() {
           onCreateSession={(cwd, projectId, projectName) => {
             handleStartNewDraft(cwd, projectId, projectName);
           }}
+          onCreateProject={handleCreateProject}
           onUpdateMeta={handleUpdateMeta}
           onDeleteSession={handleDeleteSession}
         />
@@ -4782,6 +4811,7 @@ export function App() {
             activeSessionId={activeSessionId}
             readingSessionId={effectiveMobileView === "chat" ? activeSessionId : null}
             workspaceRoots={deviceInfo?.workspaceRoots ?? []}
+            projectParentRoots={deviceInfo?.projectParentRoots ?? []}
             defaultCwd={deviceInfo?.defaultCwd ?? "."}
             loading={loadingSessions}
             modelUsage={modelUsage}
@@ -4804,6 +4834,7 @@ export function App() {
             onCreateSession={(cwd, projectId, projectName) => {
               handleStartNewDraft(cwd, projectId, projectName);
             }}
+            onCreateProject={handleCreateProject}
             onUpdateMeta={handleUpdateMeta}
             onDeleteSession={handleDeleteSession}
           />

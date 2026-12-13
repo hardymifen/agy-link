@@ -211,7 +211,7 @@ export class DesktopBridgeClient {
       "GET",
       `/list-conversations?limit=${limit}&includeArchived=true`,
       undefined,
-      8000
+      20_000
     );
     return Array.isArray(res.conversations) ? res.conversations : [];
   }
