@@ -11,6 +11,7 @@ import {
   Folder,
   FolderPlus,
   GitBranch,
+  Laptop,
   Loader2,
   Mail,
   MailOpen,
@@ -29,7 +30,8 @@ import {
   X
 } from "lucide-react";
 import { getShortGroupLabel } from "../utils/usage-utils";
-import type { AgyLinkClient } from "../store/link-client";
+import type { PairedDevice } from "../store/crypto-store";
+import type { AgyLinkClient, DevicePresence } from "../store/link-client";
 import {
   GlassMenu,
   IOSButton,
@@ -88,6 +90,12 @@ interface SessionDrawerProps {
   deviceName?: string | null;
   deviceOnline?: boolean;
   relayConnected?: boolean;
+  /** All paired computers so the user can switch devices directly from the top-left header. */
+  devices?: PairedDevice[];
+  presence?: Record<string, DevicePresence>;
+  revokedDeviceIds?: readonly string[];
+  onSwitchDevice?: (deviceId: string) => void;
+  onOpenPair?: () => void;
   /** Conversations with an approval request that is waiting for an answer. */
   pendingApprovalSessionIds?: ReadonlySet<string>;
   /** Opens a child /btw side-question conversation directly. */
@@ -491,6 +499,11 @@ export function SessionDrawer({
   deviceName = null,
   deviceOnline,
   relayConnected,
+  devices = [],
+  presence,
+  revokedDeviceIds,
+  onSwitchDevice,
+  onOpenPair,
   pendingApprovalSessionIds,
   onSelectSideQuestion
 }: SessionDrawerProps) {
@@ -510,6 +523,8 @@ export function SessionDrawer({
     anchor: MenuAnchor;
     align: "left" | "right";
   } | null>(null);
+  const [deviceMenuAnchor, setDeviceMenuAnchor] = useState<MenuAnchor | null>(null);
+  const deviceBtnRef = useRef<HTMLButtonElement>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -536,6 +551,7 @@ export function SessionDrawer({
     setExpandedGroups({});
     setShowAllByGroup({});
     setMenu(null);
+    setDeviceMenuAnchor(null);
     setRenamingId(null);
     setConfirmDeleteId(null);
     setProjectPickerOpen(false);
@@ -856,6 +872,92 @@ export function SessionDrawer({
 
   const composeLongPress = useLongPressSafe(() => setProjectPickerOpen(true));
 
+  const otherOnlineCount = useMemo(
+    () =>
+      devices.filter(
+        (d) =>
+          d.deviceId !== activeDeviceId &&
+          Boolean(presence?.[d.deviceId]?.online) &&
+          relayConnected !== false &&
+          !(revokedDeviceIds && revokedDeviceIds.includes(d.deviceId))
+      ).length,
+    [devices, activeDeviceId, presence, relayConnected, revokedDeviceIds]
+  );
+
+  const deviceSwitcherItems = useMemo<GlassMenuItem[]>(() => {
+    const items: GlassMenuItem[] = devices.map((d) => {
+      const isRevoked = Boolean(revokedDeviceIds && revokedDeviceIds.includes(d.deviceId));
+      const isOn = Boolean(presence?.[d.deviceId]?.online) && relayConnected !== false && !isRevoked;
+      const isCurrent = d.deviceId === activeDeviceId;
+      return {
+        key: `dev-${d.deviceId}`,
+        label: d.deviceName,
+        checked: isCurrent,
+        detail: (
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className={cx(
+                "w-1.5 h-1.5 rounded-full",
+                isRevoked
+                  ? "bg-[var(--ios-red)]"
+                  : relayConnected === false
+                    ? "bg-[var(--ios-orange)]"
+                    : isOn
+                      ? "bg-[var(--ios-green)]"
+                      : "bg-[var(--ios-gray)]"
+              )}
+            />
+            <span>
+              {isRevoked
+                ? "需重配"
+                : relayConnected === false
+                  ? "连接中"
+                  : isOn
+                    ? "在线"
+                    : "离线"}
+            </span>
+          </span>
+        ),
+        onSelect: () => {
+          if (!isCurrent && onSwitchDevice) {
+            onSwitchDevice(d.deviceId);
+          } else if (isRevoked && onOpenPair) {
+            onOpenPair();
+          }
+        }
+      };
+    });
+
+    if (onOpenPair) {
+      items.push({
+        key: "pair-new-device",
+        label: "配对新电脑…",
+        icon: <Plus className="w-[18px] h-[18px]" />,
+        dividerBefore: items.length > 0,
+        onSelect: onOpenPair
+      });
+    }
+    if (onOpenDevices) {
+      items.push({
+        key: "open-device-settings",
+        label: "设备管理与安全设置…",
+        icon: <Laptop className="w-[18px] h-[18px]" />,
+        dividerBefore: !onOpenPair && items.length > 0,
+        onSelect: onOpenDevices
+      });
+    }
+    return items;
+  }, [
+    devices,
+    revokedDeviceIds,
+    presence,
+    relayConnected,
+    activeDeviceId,
+    onSwitchDevice,
+    onOpenPair,
+    onOpenDevices
+  ]);
+
   if (mode === "drawer" && !open) return null;
 
   /* ---------------- actions ---------------- */
@@ -1000,28 +1102,63 @@ export function SessionDrawer({
   })();
 
   /* ---------------- nav bar ---------------- */
-  const online = Boolean(deviceOnline) && relayConnected !== false;
-  const deviceInitial = deviceName?.trim().charAt(0).toUpperCase() || "";
+  const activeRevoked = Boolean(
+    activeDeviceId && revokedDeviceIds && revokedDeviceIds.includes(activeDeviceId)
+  );
+  const online = Boolean(deviceOnline) && relayConnected !== false && !activeRevoked;
 
+  const canOpenDeviceMenu = deviceSwitcherItems.length > 0;
   const px = isSidebar ? "px-3" : "px-4";
   const iconButton =
     "ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)] shrink-0";
 
-  // The bar says which computer this is and whether it is reachable; the list below is its
-  // conversations, so it needs no title of its own.
-  const deviceLabel = deviceName?.trim() || "对话";
+  // Top-left device identity & quick switcher capsule
+  const deviceLabel = deviceName?.trim() || "选择电脑";
+  const statusText = activeRevoked
+    ? "已取消配对"
+    : relayConnected === false
+      ? "连接中"
+      : online
+        ? "在线"
+        : "离线";
+
   const deviceIdentity = (
     <>
       <span
         aria-hidden
-        className="w-2.5 h-2.5 rounded-full shrink-0"
-        style={{ background: online ? "var(--ios-green)" : "var(--ios-gray)" }}
+        className={cx(
+          "w-2 h-2 rounded-full shrink-0",
+          activeRevoked
+            ? "bg-[var(--ios-red)]"
+            : relayConnected === false
+              ? "bg-[var(--ios-orange)]"
+              : online
+                ? "bg-[var(--ios-green)]"
+                : "bg-[var(--ios-gray)]"
+        )}
       />
-      <span className="min-w-0 truncate text-[17px] leading-[22px] font-semibold text-[var(--label)]">
+      <span className="min-w-0 truncate text-[15px] leading-[20px] font-semibold text-[var(--label)]">
         {deviceLabel}
       </span>
-      {onOpenDevices && !online && (
-        <span className="shrink-0 text-[12.5px] text-[var(--label-2)]">离线</span>
+      {!online && (
+        <span className="hidden min-[345px]:inline shrink-0 text-[11px] font-medium text-[var(--label-2)]">
+          {activeRevoked ? "未配对" : relayConnected === false ? "连接中" : "离线"}
+        </span>
+      )}
+      {!online && otherOnlineCount > 0 && !isSidebar && (
+        <span className="hidden min-[390px]:inline-flex shrink-0 px-1.5 py-0.5 rounded-full bg-[rgba(22,163,74,0.12)] text-[var(--ios-green)] text-[10.5px] leading-none font-semibold tabular-nums">
+          {otherOnlineCount} 在线
+        </span>
+      )}
+      {canOpenDeviceMenu && (
+        <ChevronDown
+          className={cx(
+            "w-3.5 h-3.5 text-[var(--label-2)] shrink-0 transition-transform duration-150",
+            Boolean(deviceMenuAnchor) && "rotate-180"
+          )}
+          strokeWidth={2.3}
+          aria-hidden
+        />
       )}
     </>
   );
@@ -1034,20 +1171,38 @@ export function SessionDrawer({
       )}
       style={{ paddingTop: isSidebar ? undefined : "env(safe-area-inset-top, 0px)" }}
     >
-      <div className="h-12 pl-4 pr-2.5 flex items-center gap-1.5">
-        {onOpenDevices ? (
-          <button
-            type="button"
-            onClick={onOpenDevices}
-            aria-label={deviceName ? `设备：${deviceName}（${online ? "在线" : "离线"}）` : "设备与设置"}
-            title={deviceName ? `${deviceName} · ${online ? "在线" : "离线"}` : "设备与设置"}
-            className="ios-press flex-1 min-w-0 h-full flex items-center gap-2 text-left"
-          >
-            {deviceIdentity}
-          </button>
-        ) : (
-          <h2 className="flex-1 min-w-0 flex items-center gap-2">{deviceIdentity}</h2>
-        )}
+      <div className={cx("h-12 pr-2.5 flex items-center gap-1.5", isSidebar ? "pl-3" : "pl-3.5")}>
+        <div className="flex-1 min-w-0 flex items-center">
+          {canOpenDeviceMenu ? (
+            <button
+              ref={deviceBtnRef}
+              type="button"
+              data-testid="drawer-device-switcher"
+              aria-haspopup="menu"
+              aria-expanded={Boolean(deviceMenuAnchor)}
+              aria-label={`切换电脑，当前：${deviceLabel}（${statusText}）`}
+              title={`${deviceLabel} · ${statusText}（点击切换受控电脑）`}
+              onClick={() => {
+                const el = deviceBtnRef.current;
+                if (!el) return;
+                const r = el.getBoundingClientRect();
+                setDeviceMenuAnchor({ x: r.left, y: r.top, bottom: r.bottom + 6 });
+              }}
+              className={cx(
+                "ios-press min-w-0 max-w-full overflow-hidden h-9 pl-2.5 pr-2 rounded-full flex items-center gap-1.5 text-left transition-colors ring-[0.5px] ring-inset",
+                deviceMenuAnchor
+                  ? "bg-[var(--fill-3)] ring-[var(--border-strong)]"
+                  : "bg-[var(--bg-grouped-2)] ring-[var(--border-subtle)]"
+              )}
+            >
+              {deviceIdentity}
+            </button>
+          ) : (
+            <h2 className="min-w-0 max-w-full overflow-hidden h-9 px-2.5 flex items-center gap-1.5">
+              {deviceIdentity}
+            </h2>
+          )}
+        </div>
 
         <button
           type="button"
@@ -1587,6 +1742,20 @@ export function SessionDrawer({
   /* ---------------- sheets & menus (portals) ---------------- */
   const overlays = (
     <>
+      <GlassMenu
+        open={Boolean(deviceMenuAnchor && canOpenDeviceMenu)}
+        onClose={() => setDeviceMenuAnchor(null)}
+        anchor={deviceMenuAnchor}
+        align="left"
+        width={268}
+        header={
+          devices.length > 1
+            ? `切换受控电脑（${devices.length} 台）`
+            : "受控电脑"
+        }
+        items={deviceSwitcherItems}
+      />
+
       <GlassMenu
         open={Boolean(menu && menuSession)}
         onClose={() => setMenu(null)}

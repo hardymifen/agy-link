@@ -726,13 +726,21 @@ export function GlassMenu({
     if (!open || !anchor) return;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const h = menuRef.current?.offsetHeight ?? 300;
+    const effectiveWidth = Math.min(width, Math.max(160, vw - 16));
+    const minTop = 12 + (window.visualViewport?.offsetTop ?? 0);
+    const maxMenuHeight = Math.max(180, vh - minTop - 12);
+    const h = Math.min(menuRef.current?.offsetHeight ?? 300, maxMenuHeight);
     let left =
-      align === "right" ? anchor.x - width : align === "center" ? anchor.x - width / 2 : anchor.x;
-    left = Math.max(8, Math.min(vw - width - 8, left));
+      align === "right"
+        ? anchor.x - effectiveWidth
+        : align === "center"
+          ? anchor.x - effectiveWidth / 2
+          : anchor.x;
+    left = Math.max(8, Math.min(vw - effectiveWidth - 8, left));
     let top = anchor.bottom ?? anchor.y;
     if (top + h > vh - 12) {
-      top = Math.max(12 + (window.visualViewport?.offsetTop ?? 0), anchor.y - h - 6);
+      const flippedTop = anchor.y - h - 6;
+      top = flippedTop >= minTop ? flippedTop : Math.max(minTop, vh - h - 12);
     }
     setPos({ left, top });
   }, [open, anchor, width, align, items.length]);
@@ -754,49 +762,52 @@ export function GlassMenu({
       <div
         ref={menuRef}
         role="menu"
-        className="absolute ios-menu-glass rounded-[13px] overflow-hidden ios-anim-pop"
+        className="absolute ios-menu-glass rounded-[13px] overflow-hidden flex flex-col ios-anim-pop"
         style={{
-          width,
+          width: `min(${width}px, calc(100vw - 16px))`,
+          maxHeight: "min(74dvh, calc(100dvh - 24px))",
           left: pos?.left ?? -9999,
           top: pos?.top ?? -9999,
           transformOrigin: align === "right" ? "top right" : align === "center" ? "top center" : "top left"
         }}
       >
         {header && (
-          <div className="px-4 py-2.5 ios-footnote text-[var(--label-2)] border-b-[0.5px] border-[var(--separator)]">
+          <div className="px-4 py-2.5 ios-footnote text-[var(--label-2)] border-b-[0.5px] border-[var(--separator)] shrink-0">
             {header}
           </div>
         )}
-        {items.map((it, i) => (
-          <div key={it.key}>
-            {it.dividerBefore && i > 0 && <div className="h-[7px] bg-[var(--fill-4)]" />}
-            {!it.dividerBefore && i > 0 && <div className="ios-sep ml-0" />}
-            <button
-              type="button"
-              role="menuitem"
-              disabled={it.disabled}
-              onClick={() => {
-                onClose();
-                it.onSelect();
-              }}
-              className={cx(
-                "w-full min-h-[44px] px-4 flex items-center justify-between gap-3 text-left ios-body active:bg-[var(--fill-2)] disabled:opacity-35",
-                it.destructive ? "text-[var(--ios-red)]" : "text-[var(--label)]"
-              )}
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                {it.checked !== undefined && (
-                  <span className="w-4 text-[var(--label)] shrink-0">{it.checked ? "✓" : ""}</span>
+        <div className="overflow-y-auto overscroll-contain min-h-0">
+          {items.map((it, i) => (
+            <div key={it.key}>
+              {it.dividerBefore && i > 0 && <div className="h-[7px] bg-[var(--fill-4)]" />}
+              {!it.dividerBefore && i > 0 && <div className="ios-sep ml-0" />}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={it.disabled}
+                onClick={() => {
+                  onClose();
+                  it.onSelect();
+                }}
+                className={cx(
+                  "w-full min-h-[44px] px-4 flex items-center justify-between gap-3 text-left ios-body active:bg-[var(--fill-2)] disabled:opacity-35",
+                  it.destructive ? "text-[var(--ios-red)]" : "text-[var(--label)]"
                 )}
-                <span className="truncate">{it.label}</span>
-              </span>
-              <span className="flex items-center gap-2 shrink-0">
-                {it.detail && <span className="ios-footnote text-[var(--label-2)]">{it.detail}</span>}
-                {it.icon && <span className="w-5 h-5 flex items-center justify-center">{it.icon}</span>}
-              </span>
-            </button>
-          </div>
-        ))}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  {it.checked !== undefined && (
+                    <span className="w-4 text-[var(--label)] shrink-0">{it.checked ? "✓" : ""}</span>
+                  )}
+                  <span className="truncate">{it.label}</span>
+                </span>
+                <span className="flex items-center gap-2 shrink-0">
+                  {it.detail && <span className="ios-footnote text-[var(--label-2)]">{it.detail}</span>}
+                  {it.icon && <span className="w-5 h-5 flex items-center justify-center">{it.icon}</span>}
+                </span>
+              </button>
+            </div>
+          ))}
+        </div>
       </div>
     </div>,
     document.body

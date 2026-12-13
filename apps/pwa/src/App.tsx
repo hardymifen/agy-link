@@ -148,6 +148,14 @@ import { isNativeIOSApp } from "./utils/native-bridge";
 
 const LAST_MOBILE_VIEW_KEY = "agy_link_last_mobile_view_v1";
 
+function readLastMobileView(): "list" | "chat" {
+  try {
+    return localStorage.getItem(LAST_MOBILE_VIEW_KEY) === "chat" ? "chat" : "list";
+  } catch {
+    return "list";
+  }
+}
+
 function persistLastMobileView(view: "list" | "chat"): void {
   try {
     localStorage.setItem(LAST_MOBILE_VIEW_KEY, view);
@@ -256,8 +264,8 @@ export function App() {
   const [pairOpen, setPairOpen] = useState(false);
   const [initialPairCode, setInitialPairCode] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [mobileView, setMobileView] = useState<"list" | "chat">("list");
-  const mobileViewRef = useRef<"list" | "chat">("list");
+  const [mobileView, setMobileView] = useState<"list" | "chat">(() => readLastMobileView());
+  const mobileViewRef = useRef<"list" | "chat">(readLastMobileView());
   const [chatPushAnim, setChatPushAnim] = useState(false);
   const [edgeSwipeX, setEdgeSwipeX] = useState(0);
   const edgeSwipeRef = useRef<{ x: number; y: number; t: number; locked: boolean | null } | null>(
@@ -931,9 +939,10 @@ export function App() {
           hasMoreHistory: cached.hasMoreHistory,
           oldestLineIdx: cached.oldestLineIdx
         });
-        mobileViewRef.current = "chat";
-        persistLastMobileView("chat");
-        setMobileView("chat");
+        if (readLastMobileView() === "chat") {
+          mobileViewRef.current = "chat";
+          setMobileView("chat");
+        }
         setLoadingSession(false);
         setSyncingSession(false);
         pendingOnlineSyncRef.current = {
@@ -4829,6 +4838,15 @@ export function App() {
           deviceName={activeDevice?.deviceName ?? null}
           deviceOnline={activeOnline}
           relayConnected={relayConnected}
+          devices={devices}
+          presence={presence}
+          revokedDeviceIds={revokedDeviceIds}
+          onSwitchDevice={(devId) => {
+            handleSwitchDevice(devId);
+            const target = devices.find((d) => d.deviceId === devId);
+            if (target) showToast(`已切换至「${target.deviceName}」`);
+          }}
+          onOpenPair={() => setPairOpen(true)}
           pendingApprovalSessionIds={pendingApprovalSessionIds}
           onOpenDevices={() => setDevicesOpen(true)}
           onQuickNewSession={() =>
@@ -4890,6 +4908,15 @@ export function App() {
             deviceName={activeDevice.deviceName}
             deviceOnline={activeOnline}
             relayConnected={relayConnected}
+            devices={devices}
+            presence={presence}
+            revokedDeviceIds={revokedDeviceIds}
+            onSwitchDevice={(devId) => {
+              handleSwitchDevice(devId);
+              const target = devices.find((d) => d.deviceId === devId);
+              if (target) showToast(`已切换至「${target.deviceName}」`);
+            }}
+            onOpenPair={() => setPairOpen(true)}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
             onOpenDevices={() => setDevicesOpen(true)}
             onQuickNewSession={() =>
