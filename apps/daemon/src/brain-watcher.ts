@@ -1651,16 +1651,19 @@ export class BrainWatcher {
     }
   >();
   private prewarming = false;
+  private readonly isIsolatedRoot: boolean;
 
   constructor(brainDir?: string, projectsDir?: string) {
+    const customBrainDir = brainDir ?? process.env.AGY_BRAIN_DIR;
+    const customProjectsDir = projectsDir ?? process.env.AGY_PROJECTS_DIR;
+    this.isIsolatedRoot = Boolean(customBrainDir || customProjectsDir);
     this.brainDir =
-      brainDir ??
-      process.env.AGY_BRAIN_DIR ??
+      customBrainDir ??
       path.join(os.homedir(), ".gemini", "antigravity", "brain");
     this.antigravityRoot = path.dirname(this.brainDir);
     this.projectsDir =
-      projectsDir ??
-      (brainDir
+      customProjectsDir ??
+      (customBrainDir
         ? path.join(path.dirname(this.antigravityRoot), "config", "projects")
         : path.join(os.homedir(), ".gemini", "config", "projects"));
   }
@@ -1707,7 +1710,7 @@ export class BrainWatcher {
                 ? r.gitFolder.folderUri
                 : "";
           const decoded = decodeFileUri(uri);
-          if (decoded && !isTempWorkspacePath(decoded)) {
+          if (decoded && (this.isIsolatedRoot || !isTempWorkspacePath(decoded))) {
             paths.push(path.resolve(decoded));
           }
         }
@@ -1730,14 +1733,34 @@ export class BrainWatcher {
   }
 
   getProjectForPath(cwd: string): ProjectConfigInfo | null {
-    if (!cwd || isTempWorkspacePath(cwd)) return null;
+    if (!cwd || (!this.isIsolatedRoot && isTempWorkspacePath(cwd))) return null;
     const resolved = path.resolve(cwd);
+    let realResolved = resolved;
+    try {
+      if (fs.existsSync(resolved)) {
+        realResolved = fs.realpathSync(resolved);
+      }
+    } catch {
+      realResolved = resolved;
+    }
     const norm = (p: string) =>
       process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
     const targetNorm = norm(resolved);
+    const targetRealNorm = norm(realResolved);
+    const matchesTarget = (cand: string) => {
+      const cNorm = norm(cand);
+      return cNorm === targetNorm || cNorm === targetRealNorm;
+    };
+    const isParentOfTarget = (cand: string) => {
+      const cNorm = norm(cand);
+      return (
+        targetNorm.startsWith(cNorm + path.sep) ||
+        targetRealNorm.startsWith(cNorm + path.sep)
+      );
+    };
     const configs = this.listProjects();
     for (const p of configs) {
-      if (p.paths.some((cand) => norm(cand) === targetNorm)) {
+      if (p.paths.some((cand) => matchesTarget(cand))) {
         return p;
       }
     }
@@ -1747,7 +1770,7 @@ export class BrainWatcher {
       for (const cand of p.paths) {
         const candRes = path.resolve(cand);
         if (
-          targetNorm.startsWith(norm(candRes) + path.sep) &&
+          isParentOfTarget(candRes) &&
           (!bestNested || candRes.length > bestNested.len)
         ) {
           bestNested = { proj: p, len: candRes.length };
@@ -1759,7 +1782,7 @@ export class BrainWatcher {
     }
 
     const { projectByPath } = this.readSqliteSnapshot();
-    const fromDb = projectByPath.get(resolved);
+    const fromDb = projectByPath.get(resolved) ?? projectByPath.get(realResolved);
     if (fromDb?.projectId) {
       return {
         projectId: fromDb.projectId,
@@ -1774,7 +1797,7 @@ export class BrainWatcher {
       const candRes = path.resolve(pKey);
       if (
         entry.projectId &&
-        targetNorm.startsWith(norm(candRes) + path.sep) &&
+        isParentOfTarget(candRes) &&
         (!bestDb || candRes.length > bestDb.pathKey.length)
       ) {
         bestDb = { pathKey: candRes, entry };
