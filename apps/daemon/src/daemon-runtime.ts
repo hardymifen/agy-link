@@ -2797,11 +2797,19 @@ export class DaemonRuntime {
           (currentMeta.execPolicy ?? this.config.defaultExecPolicy) === "plan" &&
           isArtifactProceedPrompt(rawText)
         ) {
-          this.metaStore.update(sessionId, { execPolicy: "auto" });
+          // Back to what the session used before planning (or the configured default), not
+          // straight to "auto": approving a plan is not approving every later command unseen.
+          const afterPlan: ExecPolicy =
+            currentMeta.execPolicyBeforePlan && currentMeta.execPolicyBeforePlan !== "plan"
+              ? currentMeta.execPolicyBeforePlan
+              : this.config.defaultExecPolicy !== "plan"
+                ? this.config.defaultExecPolicy
+                : "ask";
+          this.metaStore.update(sessionId, { execPolicy: afterPlan });
           for (const b of this.acpBridges.values()) {
             if (b.hasSessionLoaded(sessionId)) {
               await b
-                .setConfig(sessionId, { execPolicy: "auto" }, { strictMode: false })
+                .setConfig(sessionId, { execPolicy: afterPlan }, { strictMode: false })
                 .catch(() => undefined);
             }
           }
@@ -3948,7 +3956,10 @@ export class DaemonRuntime {
         const target = String(params.path ?? this.config.defaultCwd);
         const query = String(params.query ?? "");
         const limit = typeof params.limit === "number" ? params.limit : 60;
-        return { path: target, entries: this.workspace.searchFiles(target, query, limit) };
+        return {
+          path: target,
+          entries: await this.workspace.searchFilesAsync(target, query, limit)
+        };
       }
 
       case "workspace.readFile": {

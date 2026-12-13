@@ -9,7 +9,6 @@ import {
   Ellipsis,
   Folder,
   FolderPlus,
-  Laptop,
   Loader2,
   Mail,
   MailOpen,
@@ -19,6 +18,7 @@ import {
   PinOff,
   Plus,
   Search,
+  Settings,
   ShieldAlert,
   SquarePen,
   Star,
@@ -34,7 +34,6 @@ import {
   IOSSheet,
   ListRow,
   ListSection,
-  SegmentedControl,
   SheetTextButton,
   SwipeableRow,
   cx,
@@ -252,6 +251,11 @@ function SessionRow({
       </span>
     );
   }
+  secondary.push(
+    <span key="time" className="tabular-nums">
+      {formatListTime(s.updatedAt)}
+    </span>
+  );
   if (s.isCliTemp) secondary.push(<span key="cli">CLI 临时会话</span>);
   const tail = pathTail(s.cwd || s.projectPath);
   if (tail) secondary.push(<span key="path">{tail}</span>);
@@ -259,7 +263,7 @@ function SessionRow({
   if (tok) secondary.push(<span key="tok" className="tabular-nums">{tok}</span>);
 
   return (
-    <SwipeableRow leadingActions={leading} trailingActions={trailing}>
+    <SwipeableRow leadingActions={leading} trailingActions={trailing} className="rounded-xl">
       <div
         role="button"
         tabIndex={0}
@@ -277,72 +281,67 @@ function SessionRow({
           }
         }}
         className={cx(
-          "group relative flex items-stretch min-h-[64px] select-none cursor-default outline-none transition-colors",
+          "group relative flex items-center min-h-[56px] rounded-xl select-none cursor-default outline-none transition-colors",
           "focus-visible:bg-[var(--fill-4)]",
-          highlighted ? "bg-[var(--fill-3)]" : "ios-row-press"
+          highlighted ? "bg-[var(--accent-soft)]" : "ios-row-press"
         )}
         style={{ WebkitTouchCallout: "none" }}
       >
-        {/* Leading status slot */}
-        <span className="w-[26px] shrink-0 flex justify-center pt-[17px]" aria-hidden>
+        {/* Leading status slot: one small mark per row, in a fixed column */}
+        <span className="w-[26px] shrink-0 flex items-center justify-center" aria-hidden>
           {needsApproval ? (
             <ShieldAlert className="w-[15px] h-[15px] text-[var(--ios-orange)]" strokeWidth={2.4} />
           ) : s.running ? (
-            <Loader2 className="w-[14px] h-[14px] text-[var(--ios-green)] animate-spin" strokeWidth={2.6} />
+            <span className="w-2 h-2 rounded-full bg-[var(--ios-green)] animate-pulse" />
           ) : unread ? (
-            <span className="mt-[2px] w-[10px] h-[10px] rounded-full bg-[var(--ios-blue)]" />
+            <span className="w-2 h-2 rounded-full bg-[var(--ios-blue)]" />
           ) : hasBackgroundActivity ? (
-            <Loader2 className="w-[14px] h-[14px] text-[var(--ios-indigo)] animate-spin" strokeWidth={2.4} />
+            <span className="w-2 h-2 rounded-full bg-[var(--ios-indigo)] animate-pulse" />
           ) : null}
         </span>
 
-        <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-1 py-[10px] pr-1.5">
+        <span className="flex-1 min-w-0 flex items-center gap-0.5 py-2 pr-1">
           <span className="flex-1 min-w-0">
-            <span className="flex items-baseline gap-2 min-w-0">
+            <span className="flex items-center gap-1.5 min-w-0">
               <span
                 className={cx(
-                  "flex-1 min-w-0 truncate text-[17px] leading-[22px] tracking-[-0.02em] text-[var(--label)]",
+                  "min-w-0 truncate text-[15.5px] leading-[21px] text-[var(--label)]",
                   unread ? "font-semibold" : "font-normal"
                 )}
               >
                 {s.title}
               </span>
-              <span className="shrink-0 flex items-center gap-1 text-[15px] leading-[20px] text-[var(--label-2)] tabular-nums">
-                {s.meta.pinned && (
-                  <Pin
-                    className="w-[12px] h-[12px] text-[var(--label-3)] -rotate-45"
-                    strokeWidth={2.4}
-                    aria-label="已置顶"
-                  />
-                )}
-                {s.meta.starred && (
-                  <Star
-                    className="w-[12px] h-[12px] text-[var(--ios-orange)]"
-                    fill="currentColor"
-                    strokeWidth={2}
-                    aria-label="已收藏"
-                  />
-                )}
-                <span>{formatListTime(s.updatedAt)}</span>
-              </span>
+              {s.meta.pinned && (
+                <Pin
+                  className="w-[12px] h-[12px] text-[var(--label-3)] -rotate-45 shrink-0"
+                  strokeWidth={2.4}
+                  aria-label="已置顶"
+                />
+              )}
+              {s.meta.starred && (
+                <Star
+                  className="w-[12px] h-[12px] text-[var(--ios-orange)] shrink-0"
+                  fill="currentColor"
+                  strokeWidth={2}
+                  aria-label="已收藏"
+                />
+              )}
             </span>
             {searchSnippet && (
-              <span className="mt-[2px] block text-[13.5px] leading-[18px] text-[var(--ios-blue)] line-clamp-1">
+              <span className="mt-[1px] block text-[12.5px] leading-[17px] text-[var(--ios-blue)] line-clamp-1">
                 {searchSnippet}
               </span>
             )}
-            {secondary.length > 0 && (
-              <span className="mt-[2px] flex items-center gap-1 min-w-0 text-[15px] leading-[20px] text-[var(--label-2)]">
-                <span className="truncate">
-                  {secondary.map((node, i) => (
-                    <span key={i}>
-                      {i > 0 && <span className="text-[var(--label-3)]"> · </span>}
-                      {node}
-                    </span>
-                  ))}
-                </span>
+            <span className="mt-[1px] flex items-center min-w-0 text-[12.5px] leading-[17px] text-[var(--label-2)]">
+              <span className="truncate">
+                {secondary.map((node, i) => (
+                  <span key={i}>
+                    {i > 0 && <span className="text-[var(--label-3)]"> · </span>}
+                    {node}
+                  </span>
+                ))}
               </span>
-            )}
+            </span>
           </span>
 
           <button
@@ -356,7 +355,7 @@ function SessionRow({
               onOpenMenu({ x: r.right, y: r.top, bottom: r.bottom + 4 }, "right");
             }}
             className={cx(
-              "ios-press shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-[var(--label-3)] active:bg-[var(--fill-3)]",
+              "ios-press shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)]",
               hoverOnlyMore &&
                 "[@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
             )}
@@ -820,93 +819,117 @@ export function SessionDrawer({
   const online = Boolean(deviceOnline) && relayConnected !== false;
   const deviceInitial = deviceName?.trim().charAt(0).toUpperCase() || "";
 
-  const avatarButton = onOpenDevices ? (
-    <button
-      type="button"
-      onClick={onOpenDevices}
-      aria-label={deviceName ? `设备：${deviceName}（${online ? "在线" : "离线"}）` : "设备与设置"}
-      title={deviceName ? `${deviceName} · ${online ? "在线" : "离线"}` : "设备与设置"}
-      className="ios-press relative w-11 h-11 flex items-center justify-center shrink-0"
-    >
-      <span
-        className="w-[30px] h-[30px] rounded-full flex items-center justify-center text-white text-[13px] font-semibold"
-        style={{ background: "linear-gradient(180deg, #A6ABB7 0%, #868A96 100%)" }}
-      >
-        {deviceInitial || <Laptop className="w-[16px] h-[16px]" strokeWidth={2.2} />}
-      </span>
+  const px = isSidebar ? "px-3" : "px-4";
+  const iconButton =
+    "ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)] shrink-0";
+
+  // The bar says which computer this is and whether it is reachable; the list below is its
+  // conversations, so it needs no title of its own.
+  const deviceLabel = deviceName?.trim() || "对话";
+  const deviceIdentity = (
+    <>
       <span
         aria-hidden
-        className="absolute right-[6px] bottom-[7px] w-[11px] h-[11px] rounded-full border-2 border-[var(--bg-grouped)]"
+        className="w-2.5 h-2.5 rounded-full shrink-0"
         style={{ background: online ? "var(--ios-green)" : "var(--ios-gray)" }}
       />
-    </button>
-  ) : null;
-
-  const composeButton = (
-    <button
-      type="button"
-      aria-label="新建对话"
-      title="新建对话（长按选择项目）"
-      disabled={creatingProject !== null}
-      {...composeLongPress.handlers}
-      onClick={() => {
-        if (composeLongPress.consumeClick()) return;
-        handleCompose();
-      }}
-      className="ios-press w-11 h-11 rounded-full flex items-center justify-center text-[var(--ios-blue)] disabled:opacity-35 shrink-0"
-      style={{ WebkitTouchCallout: "none" }}
-    >
-      {creatingProject !== null ? (
-        <Loader2 className="w-[20px] h-[20px] animate-spin" />
-      ) : (
-        <SquarePen className="w-[22px] h-[22px]" strokeWidth={1.9} />
+      <span className="min-w-0 truncate text-[17px] leading-[22px] font-semibold text-[var(--label)]">
+        {deviceLabel}
+      </span>
+      {onOpenDevices && !online && (
+        <span className="shrink-0 text-[12.5px] text-[var(--label-2)]">离线</span>
       )}
-    </button>
+    </>
   );
-
-  const showGlassBar = isSidebar || collapsed;
 
   const navBar = (
     <header
       className={cx(
-        "absolute top-0 inset-x-0 z-20 transition-[background-color,box-shadow] duration-200 bg-[var(--bg-grouped)]",
-        showGlassBar && "ios-hairline-b"
+        "absolute top-0 inset-x-0 z-20 transition-[box-shadow] duration-200 bg-[var(--bg-grouped)]",
+        collapsed && "ios-hairline-b"
       )}
       style={{ paddingTop: isSidebar ? undefined : "env(safe-area-inset-top, 0px)" }}
     >
-      <div className="relative h-11 px-1.5 flex items-center justify-between gap-1">
-        <div className="flex items-center min-w-0">
-          {isOverlay ? (
-            <SheetTextButton onClick={onClose}>关闭</SheetTextButton>
-          ) : isSidebar ? (
-            <h2 className="pl-2.5 ios-headline text-[var(--label)] truncate">对话</h2>
-          ) : null}
-        </div>
-        {!isSidebar && (
-          <div
-            className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 ios-headline text-[var(--label)] transition-opacity duration-200"
-            style={{ opacity: collapsed ? 1 : 0 }}
-            aria-hidden={!collapsed}
+      <div className="h-12 pl-4 pr-1.5 flex items-center gap-1">
+        {onOpenDevices ? (
+          <button
+            type="button"
+            onClick={onOpenDevices}
+            aria-label={deviceName ? `设备：${deviceName}（${online ? "在线" : "离线"}）` : "设备与设置"}
+            title={deviceName ? `${deviceName} · ${online ? "在线" : "离线"}` : "设备与设置"}
+            className="ios-press flex-1 min-w-0 h-full flex items-center gap-2 text-left"
           >
-            对话
-          </div>
+            {deviceIdentity}
+          </button>
+        ) : (
+          <h2 className="flex-1 min-w-0 flex items-center gap-2">{deviceIdentity}</h2>
         )}
-        <div className="flex items-center justify-end shrink-0">
-          {avatarButton}
-          {composeButton}
-        </div>
+        {onOpenDevices && (
+          <button
+            type="button"
+            onClick={onOpenDevices}
+            aria-label="电脑与设置"
+            title="电脑与设置"
+            className={iconButton}
+          >
+            <Settings className="w-[20px] h-[20px]" strokeWidth={1.9} />
+          </button>
+        )}
+        {isOverlay && (
+          <button type="button" onClick={onClose} aria-label="关闭" title="关闭" className={iconButton}>
+            <X className="w-[21px] h-[21px]" strokeWidth={2} />
+          </button>
+        )}
       </div>
     </header>
   );
 
+  // The one thing most visits are for gets the one full-width button. A tap starts a
+  // conversation in the current project; a long press, or the folder button beside it,
+  // chooses the project first.
+  const newConversation = (
+    <div className={cx("flex items-center gap-2 pt-1 pb-3", px)}>
+      <button
+        type="button"
+        aria-label="新建对话"
+        title="新建对话（长按选择项目）"
+        disabled={creatingProject !== null}
+        {...composeLongPress.handlers}
+        onClick={() => {
+          if (composeLongPress.consumeClick()) return;
+          handleCompose();
+        }}
+        className="ios-press flex-1 min-w-0 h-11 rounded-xl bg-[var(--label)] text-[var(--bg-system)] text-[15.5px] font-semibold flex items-center justify-center gap-2 disabled:opacity-45"
+        style={{ WebkitTouchCallout: "none" }}
+      >
+        {creatingProject !== null ? (
+          <Loader2 className="w-[18px] h-[18px] animate-spin" />
+        ) : (
+          <SquarePen className="w-[18px] h-[18px]" strokeWidth={2.1} />
+        )}
+        新建对话
+      </button>
+      <button
+        type="button"
+        onClick={() => setProjectPickerOpen(true)}
+        disabled={creatingProject !== null}
+        aria-label="新建到项目…"
+        title="新建到项目…"
+        className="ios-press w-11 h-11 rounded-xl bg-[var(--fill-3)] text-[var(--label)] flex items-center justify-center shrink-0 disabled:opacity-40"
+      >
+        <FolderPlus className="w-[19px] h-[19px]" strokeWidth={2} />
+      </button>
+    </div>
+  );
+
   /* ---------------- list content ---------------- */
-  const sectionMx = isSidebar ? "mx-3" : "mx-4";
+  const sectionMx = isSidebar ? "mx-1.5" : "mx-2";
   const hasQuery = Boolean(query.trim());
   const showSearchCancel = !isSidebar && (searchFocused || hasQuery);
 
   const searchField = (
-    <div className={cx("flex items-center gap-2 pb-2.5", isSidebar ? "px-3 pt-2" : "px-4")}>
-      <label className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--fill-3)] flex items-center gap-1.5 pl-2 pr-1 cursor-text">
+    <div className={cx("flex items-center gap-2 pb-2.5", px)}>
+      <label className="flex-1 min-w-0 h-10 rounded-xl bg-[var(--fill-3)] flex items-center gap-1.5 pl-2.5 pr-1 cursor-text focus-within:ring-2 focus-within:ring-[var(--ios-blue)]">
         <Search className="w-[17px] h-[17px] text-[var(--label-2)] shrink-0" strokeWidth={2.2} />
         <input
           ref={searchRef}
@@ -919,7 +942,7 @@ export function SessionDrawer({
           onBlur={() => setSearchFocused(false)}
           placeholder="搜索标题、项目或对话内容"
           aria-label="搜索对话"
-          className="flex-1 min-w-0 h-full bg-transparent outline-none border-0 text-[17px] leading-[22px] tracking-[-0.02em] text-[var(--label)] placeholder:text-[var(--label-2)] [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
+          className="flex-1 min-w-0 h-full bg-transparent outline-none border-0 text-[16px] leading-[22px] text-[var(--label)] placeholder:text-[var(--label-2)] [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
         />
         {query && (
           <button
@@ -952,45 +975,57 @@ export function SessionDrawer({
     </div>
   );
 
+  const filterOptions: Array<{ value: FilterTab; label: string; badge?: number }> = [
+    { value: "all", label: "全部" },
+    { value: "unread", label: "未读", badge: unreadCount },
+    { value: "starred", label: "收藏" },
+    { value: "archived", label: "归档" }
+  ];
   const filterControl = (
-    <div className={cx("pb-2", isSidebar ? "px-3" : "px-4")}>
-      <SegmentedControl<FilterTab>
-        value={tab}
-        onChange={setTab}
-        options={[
-          { value: "all", label: "全部" },
-          { value: "unread", label: "未读", badge: unreadCount },
-          { value: "starred", label: "收藏" },
-          { value: "archived", label: "归档" }
-        ]}
-      />
-    </div>
-  );
-
-  const newInProjectRow = (
-    <div className={cx("pb-1", isSidebar ? "px-3" : "px-4")}>
-      <button
-        type="button"
-        onClick={() => setProjectPickerOpen(true)}
-        disabled={creatingProject !== null}
-        className="ios-press h-9 -ml-0.5 px-0.5 inline-flex items-center gap-1.5 text-[15px] text-[var(--ios-blue)] disabled:opacity-40"
-      >
-        <FolderPlus className="w-[17px] h-[17px]" strokeWidth={2} />
-        <span>新建到项目…</span>
-      </button>
+    <div className={cx("flex gap-1.5 pb-2.5", px)} role="tablist" aria-label="筛选">
+      {filterOptions.map((f) => {
+        const on = tab === f.value;
+        return (
+          <button
+            key={f.value}
+            type="button"
+            role="tab"
+            aria-selected={on}
+            onClick={() => setTab(f.value)}
+            className={cx(
+              "ios-press h-9 px-3.5 rounded-full inline-flex items-center gap-1 text-[14px] whitespace-nowrap transition-colors",
+              on
+                ? "bg-[var(--ios-blue)] text-white font-semibold"
+                : "bg-[var(--fill-3)] text-[var(--label-2)]"
+            )}
+          >
+            {f.label}
+            {f.badge ? (
+              <span
+                className={cx(
+                  "min-w-[18px] h-[18px] px-1 rounded-full text-[12px] leading-[18px] font-semibold text-center tabular-nums",
+                  on ? "bg-white/25 text-white" : "bg-[var(--ios-blue)] text-white"
+                )}
+              >
+                {f.badge > 99 ? "99+" : f.badge}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
     </div>
   );
 
   const skeleton = (
     <section className={cx(sectionMx, "mt-4")} aria-busy="true" aria-label="正在加载对话">
-      <div className="px-4 pb-1.5 pt-1">
+      <div className="px-2.5 pb-1.5 pt-1">
         <span className="block h-3 w-24 rounded agy-skeleton" />
       </div>
-      <div className="rounded-[10px] bg-[var(--bg-grouped-2)] overflow-hidden ios-list-group">
+      <div>
         {Array.from({ length: 6 }).map((_, i) => (
-          <div key={i} className="flex items-stretch min-h-[64px]">
+          <div key={i} className="flex items-stretch min-h-[56px]">
             <span className="w-[26px] shrink-0" />
-            <span className="ios-list-row-body flex-1 min-w-0 py-3 pr-4 flex flex-col justify-center gap-2">
+            <span className="flex-1 min-w-0 py-2.5 pr-4 flex flex-col justify-center gap-2">
               <span className="flex items-center gap-3">
                 <span
                   className="h-[14px] rounded-full agy-skeleton"
@@ -1017,7 +1052,7 @@ export function SessionDrawer({
         ? "长按对话并选择“收藏”即可在这里找到"
         : tab === "archived"
           ? "向左轻扫对话即可归档"
-          : "轻点右上角的新建按钮开始一段对话";
+          : "轻点上方的“新建对话”开始一段对话";
 
   const emptyState = (
     <div className="flex flex-col items-center text-center px-10 pt-16 pb-10 ios-anim-fade">
@@ -1069,15 +1104,16 @@ export function SessionDrawer({
     const showFoldRow = canFoldSessions && (!isShowingAll ? hiddenSessions.length > 0 : true);
 
     return (
-      <section key={g.key} className={cx(sectionMx, gIdx === 0 ? "mt-3" : expanded ? "mt-5" : "mt-1")}>
-        <div className="flex items-center h-11 -mb-1">
+      <section key={g.key} className={cx(sectionMx, gIdx === 0 ? "mt-1" : expanded ? "mt-3" : "mt-0")}>
+        <div className="flex items-center h-10">
           <button
             type="button"
             onClick={() => toggleGroup(g.key, expanded)}
             aria-expanded={expanded}
-            className="flex-1 min-w-0 h-full pl-4 flex items-center gap-1.5 text-left"
+            title={g.cwd}
+            className="flex-1 min-w-0 h-full pl-2.5 flex items-center gap-1.5 text-left"
           >
-            <span className="ios-section-header truncate" style={{ textTransform: "none" }}>
+            <span className="truncate text-[13px] leading-[18px] font-semibold text-[var(--label)]">
               {g.name}
             </span>
             {g.hasRunning ? (
@@ -1105,18 +1141,18 @@ export function SessionDrawer({
             aria-label={`在「${g.name}」下新建对话`}
             title={`在「${g.name}」下新建对话`}
             onClick={() => void createIn(g.cwd, g.projectId, g.name)}
-            className="ios-press w-11 h-11 -mr-1.5 flex items-center justify-center text-[var(--ios-blue)] disabled:opacity-35 shrink-0"
+            className="ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)] disabled:opacity-35 shrink-0"
           >
             {creatingProject === g.cwd ? (
               <Loader2 className="w-[18px] h-[18px] animate-spin" />
             ) : (
-              <Plus className="w-[20px] h-[20px]" strokeWidth={2.2} />
+              <Plus className="w-[19px] h-[19px]" strokeWidth={2.1} />
             )}
           </button>
         </div>
 
         {expanded && (
-          <div className="rounded-[10px] bg-[var(--bg-grouped-2)] overflow-hidden ios-list-group">
+          <div className="flex flex-col gap-0.5">
             {visibleSessions.map((s) => {
               const unread = isSessionUnread(s, effectiveReadingId);
               return (
@@ -1143,27 +1179,22 @@ export function SessionDrawer({
                 onClick={() =>
                   setShowAllByGroup((prev) => ({ ...prev, [g.key]: !isShowingAll }))
                 }
-                className="ios-list-row ios-row-press w-full min-h-[44px] pl-[26px] flex items-center text-left"
+                className="ios-press self-start ml-[18px] min-h-[36px] px-2 rounded-lg inline-flex items-center gap-1 text-left text-[13.5px] text-[var(--ios-blue)] active:bg-[var(--fill-3)]"
               >
-                <span className="ios-list-row-body flex-1 min-w-0 flex items-center gap-1.5 pr-4 py-[11px] self-stretch text-[15px] text-[var(--ios-blue)]">
-                  {!isShowingAll ? (
-                    <>
-                      <span className="truncate">展开其余 {hiddenSessions.length} 个对话</span>
-                      {hiddenUnreadCount > 0 && (
-                        <span className="shrink-0 inline-flex items-center gap-1 text-[var(--label-2)] tabular-nums">
-                          <span className="w-[7px] h-[7px] rounded-full bg-[var(--ios-blue)]" />
-                          {hiddenUnreadCount} 未读
-                        </span>
-                      )}
-                      <ChevronDown className="ml-auto w-[16px] h-[16px] shrink-0" strokeWidth={2.4} />
-                    </>
-                  ) : (
-                    <>
-                      <span className="truncate">收起，仅显示最近 {DEFAULT_VISIBLE_SESSIONS} 条</span>
-                      <ChevronDown className="ml-auto w-[16px] h-[16px] shrink-0 rotate-180" strokeWidth={2.4} />
-                    </>
-                  )}
-                </span>
+                {!isShowingAll ? (
+                  <>
+                    <span>
+                      展开其余 {hiddenSessions.length} 个对话
+                      {hiddenUnreadCount > 0 ? `（${hiddenUnreadCount} 条未读）` : ""}
+                    </span>
+                    <ChevronDown className="w-[15px] h-[15px] shrink-0" strokeWidth={2.4} />
+                  </>
+                ) : (
+                  <>
+                    <span>收起，仅显示最近 {DEFAULT_VISIBLE_SESSIONS} 条</span>
+                    <ChevronDown className="w-[15px] h-[15px] shrink-0 rotate-180" strokeWidth={2.4} />
+                  </>
+                )}
               </button>
             )}
           </div>
@@ -1228,7 +1259,7 @@ export function SessionDrawer({
     </div>
   ) : null;
 
-  const topPad = isSidebar ? "44px" : "calc(env(safe-area-inset-top, 0px) + 44px)";
+  const topPad = isSidebar ? "48px" : "calc(env(safe-area-inset-top, 0px) + 48px)";
   const bottomPad = onOpenUsage
     ? isSidebar
       ? "64px"
@@ -1248,7 +1279,7 @@ export function SessionDrawer({
   const waitingCount = pendingApprovalSessionIds?.size ?? 0;
   const approvalBanner =
     waitingCount > 0 ? (
-      <div className="px-4 pb-2">
+      <div className={cx("pb-2.5", px)}>
         <button
           type="button"
           disabled={waitingSessions.length === 0}
@@ -1289,20 +1320,16 @@ export function SessionDrawer({
       <div
         ref={scrollRef}
         onScroll={(e) => {
-          if (isSidebar) return;
-          const next = e.currentTarget.scrollTop > 36;
+          const next = e.currentTarget.scrollTop > 4;
           if (next !== collapsed) setCollapsed(next);
         }}
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
         style={{ paddingTop: topPad, paddingBottom: bottomPad }}
       >
-        {!isSidebar && (
-          <h1 className="px-4 pt-0.5 pb-2 ios-large-title text-[var(--label)]">对话</h1>
-        )}
+        {newConversation}
         {searchField}
         {filterControl}
         {approvalBanner}
-        {newInProjectRow}
 
         {showSkeleton && skeleton}
         {showEmpty && emptyState}
