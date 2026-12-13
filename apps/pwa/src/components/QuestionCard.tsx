@@ -239,7 +239,7 @@ function OptionRow({
           showSep && "border-t-[0.5px] border-[var(--separator)]"
         )}
       >
-        <span className="flex-1 min-w-0 text-[17px] leading-[22px] text-[var(--label)] break-words">
+        <span className="flex-1 min-w-0 text-[15.5px] leading-[21px] text-[var(--label)] break-words">
           {label}
         </span>
         {recommended && <RecommendedBadge />}
@@ -265,15 +265,61 @@ function AnsweredView({
   questions: AskQuestionItem[];
   answers: string[];
 }) {
+  const [receiptExpanded, setReceiptExpanded] = useState(false);
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
+  const summaryPreview = useMemo(
+    () =>
+      answers
+        .map((a) => stripRecommended(a || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean)
+        .join(" · "),
+    [answers]
+  );
+
+  if (!receiptExpanded) {
+    return (
+      <button
+        type="button"
+        onClick={() => setReceiptExpanded(true)}
+        aria-expanded={false}
+        className="ios-press w-full min-h-[36px] px-3.5 py-2 flex items-center justify-between gap-2 text-left bg-[var(--fill-4)]"
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          <CircleCheck className="w-4 h-4 shrink-0 text-[var(--ios-green)]" strokeWidth={2.3} />
+          <span className="text-[13px] font-medium text-[var(--label-2)] shrink-0 tabular-nums">
+            已确认 {questions.length} 项选择
+          </span>
+          {summaryPreview && (
+            <span className="text-[13px] font-medium text-[var(--label)] truncate">
+              · {summaryPreview}
+            </span>
+          )}
+        </span>
+        <span className="shrink-0 inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--ios-blue)]">
+          展开
+          <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.3} />
+        </span>
+      </button>
+    );
+  }
+
   return (
     <div className="ios-anim-fade">
-      <div className="flex items-center gap-1.5 px-4 pt-3 pb-1 text-[13px] text-[var(--label-2)]">
-        <CircleCheck className="w-4 h-4 text-[var(--ios-blue)]" strokeWidth={2.2} />
-        <span className="font-medium">已回答</span>
-        {questions.length > 1 && (
-          <span className="tabular-nums text-[var(--label-3)]">· {questions.length} 个问题</span>
-        )}
+      <div className="flex items-center justify-between gap-2 px-4 pt-2.5 pb-1 text-[13px] text-[var(--label-2)]">
+        <span className="flex items-center gap-1.5">
+          <CircleCheck className="w-4 h-4 text-[var(--ios-green)]" strokeWidth={2.2} />
+          <span className="font-medium">已确认选择</span>
+          {questions.length > 1 && (
+            <span className="tabular-nums text-[var(--label-3)]">· {questions.length} 个问题</span>
+          )}
+        </span>
+        <button
+          type="button"
+          onClick={() => setReceiptExpanded(false)}
+          className="ios-press text-[12px] font-medium text-[var(--ios-blue)]"
+        >
+          收起
+        </button>
       </div>
       {questions.map((q, i) => {
         const answer = (answers[i] || "").trim();
@@ -287,7 +333,7 @@ function AnsweredView({
         return (
           <div
             key={i}
-            className={cx("px-4 py-2.5", i > 0 && "border-t-[0.5px] border-[var(--separator)]")}
+            className={cx("px-4 py-2", i > 0 && "border-t-[0.5px] border-[var(--separator)]")}
           >
             <button
               type="button"
@@ -296,11 +342,11 @@ function AnsweredView({
               className="w-full text-left flex items-start gap-2"
             >
               <span className="flex-1 min-w-0">
-                <span className="block text-[15px] leading-[20px] text-[var(--label-2)] break-words">
+                <span className="block text-[14px] leading-[19px] text-[var(--label-2)] break-words">
                   {q.question}
                 </span>
-                <span className="mt-1 flex items-start gap-1.5 text-[17px] leading-[22px] text-[var(--ios-blue)] font-medium break-words">
-                  <Check className="w-[18px] h-[18px] mt-[2px] shrink-0" strokeWidth={2.6} />
+                <span className="mt-1 flex items-start gap-1.5 text-[15px] leading-[21px] text-[var(--ios-blue)] font-medium break-words">
+                  <Check className="w-4 h-4 mt-[2px] shrink-0" strokeWidth={2.6} />
                   <span className="min-w-0 whitespace-pre-wrap">{answer || "（未作答）"}</span>
                 </span>
               </span>
@@ -322,7 +368,7 @@ function AnsweredView({
                     <li
                       key={oi}
                       className={cx(
-                        "px-3 py-2 flex items-center gap-2 text-[15px]",
+                        "px-3 py-2 flex items-center gap-2 text-[14px]",
                         oi > 0 && "border-t-[0.5px] border-[var(--separator)]",
                         hit ? "text-[var(--ios-blue)] font-medium" : "text-[var(--label-2)]"
                       )}
@@ -474,7 +520,10 @@ export function QuestionCard({
 
   if (effectiveAnswer !== null && effectiveAnswer !== undefined && hasStructuredAnswer) {
     return (
-      <div className={cx(cardCls, "my-2")} data-question-card={toolCallId}>
+      <div
+        className="my-1 rounded-[11px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] overflow-hidden"
+        data-question-card={toolCallId}
+      >
         <AnsweredView questions={questions} answers={parsedAnswers} />
       </div>
     );
@@ -523,7 +572,7 @@ export function QuestionCard({
       {/* Question */}
       <div key={safeIndex} className="ios-anim-fade">
         <div className="px-4 pt-1.5 pb-1">
-          <p className="text-[17px] leading-[23px] font-semibold text-[var(--label)] break-words whitespace-pre-wrap">
+          <p className="text-[16px] leading-[22px] font-semibold text-[var(--label)] break-words whitespace-pre-wrap">
             {q.question}
           </p>
           {q.isMultiSelect && (

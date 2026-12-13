@@ -706,30 +706,70 @@ export function TurnStepsCard({
   isStreaming: boolean;
 }): JSX.Element | null {
   const steps = useMemo(() => findLastSteps(toolCalls), [toolCalls]);
+  const [expandedWhenDone, setExpandedWhenDone] = useState(false);
   if (!steps) return null;
   const done = steps.filter((s) => s.status === "done").length;
+  const failedSteps = steps.filter((s) => s.status === "failed").length;
+  const allFinishedCleanly =
+    !isStreaming &&
+    failedSteps === 0 &&
+    steps.every((s) => s.status === "done" || s.status === "skipped");
+
+  if (allFinishedCleanly && !expandedWhenDone) {
+    return (
+      <button
+        type="button"
+        onClick={() => setExpandedWhenDone(true)}
+        aria-expanded={false}
+        className="ios-press my-1 w-full min-h-[34px] rounded-[11px] bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] px-3 py-1.5 flex items-center justify-between gap-2 text-left"
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          <CircleCheck className="w-4 h-4 shrink-0 text-[var(--ios-green)]" strokeWidth={2.3} />
+          <span className="text-[13px] font-medium text-[var(--label-2)] truncate tabular-nums">
+            已完成全部 {done}/{steps.length} 项任务步骤
+          </span>
+        </span>
+        <span className="shrink-0 inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--ios-blue)]">
+          展开
+          <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.3} />
+        </span>
+      </button>
+    );
+  }
+
   return (
-    <div className="my-2 rounded-[14px] bg-[var(--fill-4)] px-4 pt-2.5 pb-2">
+    <div className="my-1.5 rounded-[13px] bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] px-3.5 pt-2.5 pb-2">
       <div className="flex items-center justify-between pb-1">
-        <span className="text-[13px] font-medium text-[var(--label-2)]">任务进度</span>
-        <span className="text-[13px] tabular-nums text-[var(--label-2)]">
-          {done}/{steps.length}
+        <span className="text-[12.5px] font-semibold text-[var(--label-2)]">任务进度</span>
+        <span className="flex items-center gap-2">
+          <span className="text-[12.5px] tabular-nums text-[var(--label-2)]">
+            {done}/{steps.length}
+          </span>
+          {allFinishedCleanly && (
+            <button
+              type="button"
+              onClick={() => setExpandedWhenDone(false)}
+              className="ios-press text-[12px] font-medium text-[var(--ios-blue)]"
+            >
+              收起
+            </button>
+          )}
         </span>
       </div>
       <ol>
         {steps.map((s, i) => (
-          <li key={`${i}-${s.title}`} className="flex items-start gap-3 py-[7px]">
+          <li key={`${i}-${s.title}`} className="flex items-start gap-2.5 py-[5px]">
             <span className="pt-[1px]">
               <StepGlyph status={s.status} live={isStreaming} />
             </span>
             <span
               className={cx(
-                "flex-1 min-w-0 text-[15px] leading-[21px] break-words",
+                "flex-1 min-w-0 text-[14px] leading-[20px] break-words",
                 s.status === "done" && "text-[var(--label)]",
                 s.status === "in_progress" && "text-[var(--label)] font-medium",
                 s.status === "pending" && "text-[var(--label-2)]",
                 s.status === "skipped" && "text-[var(--label-3)] line-through",
-                s.status === "failed" && "text-[var(--ios-red)]"
+                s.status === "failed" && "text-[var(--ios-red)] font-medium"
               )}
             >
               {s.title}
@@ -767,13 +807,26 @@ type Entry =
   | { kind: "tool"; name: string; status?: ToolStatus; input?: unknown; output?: unknown };
 
 const OUTPUT_PREVIEW_CHARS = 900;
+const OUTPUT_PREVIEW_LINES = 10;
 
 function MonoBlock({ text, tone = "normal" }: { text: string; tone?: "normal" | "muted" }) {
   const [full, setFull] = useState(false);
-  const long = text.length > OUTPUT_PREVIEW_CHARS;
-  const shown = long && !full ? `${text.slice(0, OUTPUT_PREVIEW_CHARS)}…` : text;
+  const lines = useMemo(() => text.split("\n"), [text]);
+  const long = text.length > OUTPUT_PREVIEW_CHARS || lines.length > OUTPUT_PREVIEW_LINES;
+  const shown = useMemo(() => {
+    if (!long || full) return text;
+    const byLines =
+      lines.length > OUTPUT_PREVIEW_LINES
+        ? lines.slice(0, OUTPUT_PREVIEW_LINES).join("\n")
+        : text;
+    const clipped =
+      byLines.length > OUTPUT_PREVIEW_CHARS
+        ? byLines.slice(0, OUTPUT_PREVIEW_CHARS)
+        : byLines;
+    return `${clipped}…`;
+  }, [full, lines, long, text]);
   return (
-    <div className="rounded-[10px] bg-[var(--fill-4)] overflow-hidden">
+    <div className="rounded-[10px] bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] overflow-hidden">
       <pre
         className={cx(
           "px-3 py-2 text-[12px] leading-[17px] whitespace-pre-wrap break-words overflow-x-auto",
@@ -788,7 +841,7 @@ function MonoBlock({ text, tone = "normal" }: { text: string; tone?: "normal" | 
         <button
           type="button"
           onClick={() => setFull((v) => !v)}
-          className="w-full h-8 text-[13px] font-medium text-[var(--ios-blue)] border-t-[0.5px] border-[var(--separator)]"
+          className="w-full h-8 text-[12.5px] font-medium text-[var(--ios-blue)] border-t-[0.5px] border-[var(--separator)]"
         >
           {full ? "收起" : "显示更多"}
         </button>
@@ -801,10 +854,10 @@ function ThoughtBlock({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   const long = text.length > 160 || text.split("\n").length > 4;
   return (
-    <div className="py-1.5">
+    <div className="py-1">
       <p
         className={cx(
-          "text-[15px] leading-[22px] text-[var(--label-2)] whitespace-pre-wrap break-words",
+          "text-[13.5px] leading-[20px] text-[var(--label-2)] whitespace-pre-wrap break-words",
           long && !open && "line-clamp-4"
         )}
       >
@@ -814,7 +867,7 @@ function ThoughtBlock({ text }: { text: string }) {
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="mt-0.5 text-[13px] font-medium text-[var(--ios-blue)]"
+          className="mt-0.5 text-[12.5px] font-medium text-[var(--ios-blue)]"
         >
           {open ? "收起" : "展开"}
         </button>
@@ -844,30 +897,30 @@ function ActionRow({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="ios-row-press -mx-1 px-1 w-[calc(100%+0.5rem)] min-h-[36px] py-1.5 rounded-[8px] flex items-center gap-2 text-left"
+        className="ios-row-press -mx-1 px-1 w-[calc(100%+0.5rem)] min-h-[32px] py-1 rounded-[8px] flex items-center gap-2 text-left"
       >
         {running && <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[var(--label-3)]" aria-label="运行中" />}
         {failed && (
-          <span className="shrink-0 w-[15px] h-[15px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center" aria-label="失败">
+          <span className="shrink-0 w-[14px] h-[14px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center" aria-label="失败">
             <X className="w-2.5 h-2.5" strokeWidth={3.4} />
           </span>
         )}
         <span
           className={cx(
-            "flex-1 min-w-0 truncate text-[15px] leading-[20px]",
-            failed ? "text-[var(--ios-red)]" : "text-[var(--label-2)]"
+            "flex-1 min-w-0 truncate text-[13.5px] leading-[19px]",
+            failed ? "text-[var(--ios-red)] font-medium" : "text-[var(--label-2)]"
           )}
         >
           {info.label}
           {info.lineRange && (
-            <span className="ml-1 text-[13px] text-[var(--label-3)] tabular-nums">
+            <span className="ml-1 text-[12px] text-[var(--label-3)] tabular-nums">
               {info.lineRange.replace(/L/g, "")}
             </span>
           )}
         </span>
         <ChevronRight
           className={cx(
-            "w-4 h-4 shrink-0 text-[var(--label-3)] transition-transform duration-200",
+            "w-3.5 h-3.5 shrink-0 text-[var(--label-3)] transition-transform duration-200",
             open && "rotate-90"
           )}
           strokeWidth={2.2}
@@ -956,6 +1009,7 @@ export function TurnProcess({
   if (entries.length === 0) return null;
 
   const actionCount = entries.filter((e) => e.kind === "tool").length;
+  const failedCount = entries.filter((e) => e.kind === "tool" && e.status === "failed").length;
   const hasThought = entries.some((e) => e.kind === "thought");
   const last = entries[entries.length - 1];
 
@@ -965,6 +1019,9 @@ export function TurnProcess({
       last.kind === "tool" && (last.status === "running" || last.status === "pending")
         ? toLiveLabel(describeAction(last.name, last.input).label)
         : "正在思考…";
+  } else if (failedCount > 0) {
+    summary =
+      actionCount > 0 ? `执行了 ${actionCount} 个步骤 · ${failedCount} 步异常` : "思考完成";
   } else {
     const parts: string[] = [];
     if (hasThought) parts.push("已思考");
@@ -972,22 +1029,40 @@ export function TurnProcess({
     summary = parts.join(" · ");
   }
 
+  const hasFailure = !isStreaming && failedCount > 0;
+
   return (
-    <div className="mb-2">
+    <div className="mb-0.5">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="ios-press min-h-[32px] max-w-full py-1 flex items-center gap-1.5 text-left text-[15px] leading-[20px] text-[var(--label-2)]"
+        className={cx(
+          "ios-press min-h-[28px] max-w-full px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-left text-[13px] leading-[18px] transition-colors",
+          hasFailure
+            ? "bg-[rgba(220,38,38,0.08)] text-[var(--ios-red)] ring-[0.5px] ring-inset ring-[rgba(220,38,38,0.22)]"
+            : "bg-[var(--fill-4)] text-[var(--label-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)]"
+        )}
       >
-        {isStreaming && <ThinkingDots size={5} className="shrink-0 text-[var(--label-3)]" />}
-        <span className="min-w-0 truncate">{summary}</span>
+        {isStreaming ? (
+          <ThinkingDots size={4.5} className="shrink-0 text-[var(--ios-blue)]" />
+        ) : hasFailure ? (
+          <span
+            className="shrink-0 w-3.5 h-3.5 rounded-full bg-[var(--ios-red)] text-white inline-flex items-center justify-center"
+            aria-hidden
+          >
+            <X className="w-2.5 h-2.5" strokeWidth={3.2} />
+          </span>
+        ) : (
+          <Check className="w-3.5 h-3.5 shrink-0 text-[var(--ios-green)]" strokeWidth={2.6} aria-hidden />
+        )}
+        <span className="min-w-0 truncate font-medium">{summary}</span>
         {isStreaming && actionCount > 0 && (
-          <span className="shrink-0 text-[13px] text-[var(--label-3)] tabular-nums">· {actionCount} 步</span>
+          <span className="shrink-0 text-[12px] text-[var(--label-3)] tabular-nums">· {actionCount} 步</span>
         )}
         <ChevronRight
           className={cx(
-            "w-4 h-4 shrink-0 text-[var(--label-3)] transition-transform duration-200",
+            "w-3.5 h-3.5 shrink-0 text-[var(--label-3)] transition-transform duration-200",
             open && "rotate-90"
           )}
           strokeWidth={2.2}
@@ -996,7 +1071,7 @@ export function TurnProcess({
       </button>
 
       {open && (
-        <div className="mt-1 ml-[3px] pl-3 border-l-[1.5px] border-[var(--fill-3)] ios-anim-fade">
+        <div className="mt-1.5 ml-2.5 pl-3 border-l-[1.5px] border-[var(--fill-3)] ios-anim-fade">
           {entries.map((e, i) =>
             e.kind === "thought" ? (
               <ThoughtBlock key={`t-${i}`} text={e.text} />
@@ -1008,7 +1083,7 @@ export function TurnProcess({
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className="mt-1 h-8 text-[13px] font-medium text-[var(--ios-blue)]"
+              className="mt-0.5 h-7 text-[12.5px] font-medium text-[var(--ios-blue)]"
             >
               收起
             </button>
@@ -1089,6 +1164,7 @@ export function SubagentCalloutCards({
       typeName: string;
       prompt: string;
       running: boolean;
+      failed: boolean;
       latestActivity?: string;
     }> = [];
     const seen = new Set<string>();
@@ -1105,9 +1181,13 @@ export function SubagentCalloutCards({
         .trim();
       const conversationId = extractSubagentIdFromOutput(entry.output);
       const liveSa = conversationId ? overviewById.get(conversationId) : undefined;
+      const upperState = liveSa ? liveSa.state.toUpperCase() : "";
       const running = liveSa
-        ? Boolean(liveSa.running || liveSa.state.toUpperCase().includes("RUNNING"))
+        ? Boolean(liveSa.running || upperState.includes("RUNNING"))
         : entry.status === "running" || entry.status === "pending";
+      const failed = liveSa
+        ? upperState.includes("FAIL") || upperState.includes("ERROR")
+        : entry.status === "failed";
       const key = conversationId || `${i}-${role}-${typeName}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1118,6 +1198,7 @@ export function SubagentCalloutCards({
         typeName: liveSa?.typeName || typeName,
         prompt,
         running,
+        failed,
         latestActivity: liveSa?.latestActivity
       });
     }
@@ -1127,42 +1208,71 @@ export function SubagentCalloutCards({
   if (cards.length === 0) return null;
 
   return (
-    <div className="my-2 flex flex-col gap-2">
+    <div className="my-1 flex flex-col gap-1.5">
       {cards.map((card) => {
         const clickable = Boolean(
           (card.conversationId && onOpenSubsessionTab) || onOpenOverviewTab
         );
+        const handleOpen = () => {
+          if (card.conversationId && onOpenSubsessionTab) {
+            onOpenSubsessionTab(
+              card.conversationId,
+              card.role,
+              "subagent",
+              card.typeName
+            );
+          } else {
+            onOpenOverviewTab?.();
+          }
+        };
+
+        if (!card.running && !card.failed) {
+          return (
+            <button
+              key={card.key}
+              type="button"
+              disabled={!clickable}
+              onClick={handleOpen}
+              data-testid="done-subagent-card"
+              className="w-full min-h-[34px] text-left rounded-[11px] px-3 py-1.5 bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] ios-press flex items-center justify-between gap-2"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <CircleCheck className="w-4 h-4 shrink-0 text-[var(--ios-green)]" strokeWidth={2.3} />
+                <span className="text-[13px] font-medium text-[var(--label-2)] truncate">
+                  子助手「{card.role}」已完成
+                </span>
+                <span className="px-1.5 py-0.5 rounded-full bg-[var(--fill-3)] text-[10px] leading-none font-mono text-[var(--label-3)] shrink-0">
+                  {card.typeName}
+                </span>
+              </span>
+              {clickable && (
+                <span className="shrink-0 inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--ios-blue)]">
+                  查看记录
+                  <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.3} />
+                </span>
+              )}
+            </button>
+          );
+        }
+
         return (
           <button
             key={card.key}
             type="button"
             disabled={!clickable}
-            onClick={() => {
-              if (card.conversationId && onOpenSubsessionTab) {
-                onOpenSubsessionTab(
-                  card.conversationId,
-                  card.role,
-                  "subagent",
-                  card.typeName
-                );
-              } else {
-                onOpenOverviewTab?.();
-              }
-            }}
+            onClick={handleOpen}
             data-testid={card.running ? "running-subagent-card" : "done-subagent-card"}
             className={cx(
-              "w-full text-left rounded-[14px] px-3.5 py-2.5 transition-colors ios-press flex items-center gap-3",
+              "w-full text-left rounded-[13px] px-3.5 py-2.5 transition-colors ios-press flex items-center gap-3",
               card.running
-                ? "bg-[rgba(88,86,214,0.10)] dark:bg-[rgba(94,92,230,0.18)] ring-1 ring-inset ring-[rgba(88,86,214,0.35)]"
-                : "bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--separator)]"
+                ? "bg-[rgba(79,70,229,0.08)] dark:bg-[rgba(99,102,241,0.18)] ring-1 ring-inset ring-[rgba(79,70,229,0.28)]"
+                : "bg-[rgba(220,38,38,0.08)] ring-1 ring-inset ring-[rgba(220,38,38,0.25)]"
             )}
           >
             <span
               className={cx(
-                "w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0",
-                card.running
-                  ? "bg-[var(--ios-indigo)] text-white"
-                  : "bg-[var(--fill-3)] text-[var(--label-2)]"
+                "w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0 text-white",
+                card.running ? "bg-[var(--ios-indigo)]" : "bg-[var(--ios-red)]"
               )}
             >
               {card.running ? (
@@ -1174,7 +1284,7 @@ export function SubagentCalloutCards({
 
             <span className="flex-1 min-w-0">
               <span className="flex items-center gap-1.5 min-w-0">
-                <span className="ios-subhead font-semibold text-[var(--label)] truncate">
+                <span className="text-[14px] font-semibold text-[var(--label)] truncate">
                   {card.role}
                 </span>
                 <span className="px-1.5 py-0.5 rounded-full bg-[var(--fill-3)] text-[10.5px] leading-none font-mono text-[var(--label-2)] shrink-0">
@@ -1182,7 +1292,7 @@ export function SubagentCalloutCards({
                 </span>
               </span>
               {(card.latestActivity || card.prompt) && (
-                <span className="block ios-footnote text-[var(--label-2)] truncate mt-0.5">
+                <span className="block text-[12.5px] text-[var(--label-2)] truncate mt-0.5">
                   {card.latestActivity ? `实时：${card.latestActivity}` : card.prompt}
                 </span>
               )}
@@ -1190,13 +1300,13 @@ export function SubagentCalloutCards({
 
             <span className="shrink-0 flex items-center gap-1">
               {card.running ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[rgba(52,199,89,0.18)] text-[var(--ios-green)] text-[11px] font-semibold">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[rgba(22,163,74,0.14)] text-[var(--ios-green)] text-[11px] font-semibold">
                   <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-green)] animate-pulse" />
                   运行中
                 </span>
               ) : (
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--fill-3)] text-[var(--label-2)] text-[11px] font-medium">
-                  已完成
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[rgba(220,38,38,0.14)] text-[var(--ios-red)] text-[11px] font-semibold">
+                  执行异常
                 </span>
               )}
               {clickable && (

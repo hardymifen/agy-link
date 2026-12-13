@@ -110,25 +110,41 @@ export async function enrollBiometricLock(): Promise<BiometricLockRecord> {
   const challenge = crypto.getRandomValues(new Uint8Array(32));
   const userId = new TextEncoder().encode("agy-link-phone-lock-v1");
 
-  const cred = (await navigator.credentials.create({
-    publicKey: {
-      challenge,
-      rp: { name: "AGY Link", id: rpId },
-      user: {
-        id: userId,
-        name: "agy-link-phone",
-        displayName: "AGY Link 手机锁屏"
-      },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-      authenticatorSelection: {
-        authenticatorAttachment: "platform",
-        residentKey: "preferred",
-        userVerification: "required"
-      },
-      attestation: "none",
-      timeout: 90000
+  const createWithResidentKey = (residentKey: ResidentKeyRequirement) =>
+    navigator.credentials.create({
+      publicKey: {
+        challenge,
+        rp: { name: "AGY Link", id: rpId },
+        user: {
+          id: userId,
+          name: "agy-link-phone",
+          displayName: "AGY Link 手机锁屏"
+        },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          residentKey,
+          requireResidentKey: false,
+          userVerification: "required"
+        },
+        attestation: "none",
+        timeout: 90000
+      }
+    }) as Promise<PublicKeyCredential | null>;
+
+  let cred: PublicKeyCredential | null = null;
+  try {
+    cred = await createWithResidentKey("discouraged");
+  } catch (err) {
+    const errName =
+      err && typeof err === "object" && "name" in err
+        ? String((err as { name?: unknown }).name || "")
+        : "";
+    if (errName === "NotAllowedError" || errName === "AbortError") {
+      throw err;
     }
-  })) as PublicKeyCredential | null;
+    cred = await createWithResidentKey("preferred");
+  }
 
   if (!cred || !cred.response) {
     throw new Error("未获取到面容 ID 凭证");
@@ -166,7 +182,8 @@ export async function verifyBiometricUnlock(): Promise<boolean> {
       allowCredentials: [
         {
           type: "public-key",
-          id: toArrayBuffer(b64uToBuf(saved.credIdB64))
+          id: toArrayBuffer(b64uToBuf(saved.credIdB64)),
+          transports: ["internal"] as AuthenticatorTransport[]
         }
       ],
       userVerification: "required",

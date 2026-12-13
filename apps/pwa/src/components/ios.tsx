@@ -198,7 +198,7 @@ export function SegmentedControl<T extends string>({
     >
       <span
         aria-hidden
-        className="absolute top-[2px] bottom-[2px] rounded-[7px] bg-[var(--bg-grouped-2)] dark:bg-[#636366] shadow-[0_3px_8px_rgba(0,0,0,0.12),0_3px_1px_rgba(0,0,0,0.04)] transition-transform duration-300"
+        className="absolute top-[2px] bottom-[2px] rounded-[7px] bg-[var(--bg-grouped-2)] dark:bg-[var(--bg-grouped-3)] shadow-[0_3px_8px_rgba(15,23,42,0.10),0_1px_2px_rgba(15,23,42,0.05)] transition-transform duration-300"
         style={{
           left: 2,
           width: `calc((100% - 4px) / ${options.length})`,

@@ -1,5 +1,5 @@
 export type TopOverlayKind = "sheet" | "drawer-full" | "slideover-dim" | "lightbox";
-export type BaseTopColor = "#ffffff" | "#f2f2f7" | "#000000";
+export type BaseTopColor = "#ffffff" | "#f4f6fa" | "#0b0e14";
 
 const OVERLAY_WEIGHT: Record<TopOverlayKind, number> = {
   "drawer-full": 0.3,
@@ -47,7 +47,7 @@ function getStrongestOverlayAlpha(): number {
 }
 
 function dimHexOverBlack(baseHex: BaseTopColor, alpha: number): string {
-  if (alpha >= 1 || baseHex === "#000000") return "#000000";
+  if (alpha >= 1) return "#000000";
   if (alpha <= 0) return baseHex;
   const raw = baseHex.slice(1);
   const r = Number.parseInt(raw.slice(0, 2), 16);

@@ -524,6 +524,7 @@ export function ChatView({
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelMoreOpen, setModelMoreOpen] = useState(false);
+  const [sidePopoverOpen, setSidePopoverOpen] = useState(false);
   const [moreMenuAnchor, setMoreMenuAnchor] = useState<MenuAnchor | null>(null);
   const [deviceMenuAnchor, setDeviceMenuAnchor] = useState<MenuAnchor | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
@@ -541,6 +542,7 @@ export function ChatView({
   const [paletteMaxH, setPaletteMaxH] = useState<number>(260);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [activeUserActionMsgId, setActiveUserActionMsgId] = useState<string | null>(null);
   const [expandedFileCards, setExpandedFileCards] = useState<Record<string, boolean>>({});
   const [sending, setSending] = useState(false);
   const [respondingPerm, setRespondingPerm] = useState(false);
@@ -641,14 +643,15 @@ export function ChatView({
     return () => window.clearInterval(id);
   }, []);
 
-  // Close the "+" attachment panel and model popover on outside tap / Escape
+  // Close the "+" attachment panel, model popover and side-question popover on outside tap / Escape
   useEffect(() => {
-    if (!attachOpen && !modelPopoverOpen) return;
+    if (!attachOpen && !modelPopoverOpen && !sidePopoverOpen) return;
     const onDown = (e: PointerEvent) => {
       if (composerRef.current && !composerRef.current.contains(e.target as Node)) {
         setAttachOpen(false);
         setModelPopoverOpen(false);
         setModelMoreOpen(false);
+        setSidePopoverOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
@@ -656,6 +659,7 @@ export function ChatView({
         setAttachOpen(false);
         setModelPopoverOpen(false);
         setModelMoreOpen(false);
+        setSidePopoverOpen(false);
       }
     };
     window.addEventListener("pointerdown", onDown);
@@ -664,7 +668,7 @@ export function ChatView({
       window.removeEventListener("pointerdown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [attachOpen, modelPopoverOpen]);
+  }, [attachOpen, modelPopoverOpen, sidePopoverOpen]);
 
   // Measure the floating glass composer so the message list can scroll beneath it
   const hasComposer = Boolean(activeDevice);
@@ -756,10 +760,12 @@ export function ChatView({
     setMentionOpen(false);
     setModelPopoverOpen(false);
     setModelMoreOpen(false);
+    setSidePopoverOpen(false);
     setInspectingSkill(null);
     setSubmittingQuestionId(null);
     setLocalAnswers({});
     setCopiedMsgId(null);
+    setActiveUserActionMsgId(null);
     setEditingQueueId(null);
     setEditingQueueText("");
     const el = scrollRef.current;
@@ -777,12 +783,12 @@ export function ChatView({
   }, []);
 
   useLayoutEffect(() => {
-    if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen) return;
+    if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen && !sidePopoverOpen) return;
     updatePaletteMaxH();
-  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, modelMoreOpen, composerH, text, updatePaletteMaxH]);
+  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, modelMoreOpen, sidePopoverOpen, composerH, text, updatePaletteMaxH]);
 
   useEffect(() => {
-    if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen) return;
+    if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen && !sidePopoverOpen) return;
     const onResize = () => updatePaletteMaxH();
     window.addEventListener("resize", onResize);
     const vv = window.visualViewport;
@@ -793,7 +799,7 @@ export function ChatView({
       vv?.removeEventListener("resize", onResize);
       vv?.removeEventListener("scroll", onResize);
     };
-  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, updatePaletteMaxH]);
+  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, sidePopoverOpen, updatePaletteMaxH]);
 
   // Auto-resize textarea cleanly
   useEffect(() => {
@@ -804,6 +810,22 @@ export function ChatView({
     ta.style.height = `${Math.min(ta.scrollHeight, 168)}px`;
   }, [text]);
 
+  const mergedSideQuestions = useMemo(() => {
+    const byId = new Map<
+      string,
+      { conversationId: string; title: string; running?: boolean; updatedAt?: string }
+    >();
+    for (const sq of activeSession?.sideQuestions ?? []) {
+      if (!sq.conversationId) continue;
+      byId.set(sq.conversationId, { ...sq });
+    }
+    for (const sq of activeOverview?.sideQuestions ?? []) {
+      if (!sq.conversationId) continue;
+      byId.set(sq.conversationId, { ...byId.get(sq.conversationId), ...sq });
+    }
+    return Array.from(byId.values());
+  }, [activeSession?.sideQuestions, activeOverview?.sideQuestions]);
+
   const runningSubagents = useMemo(
     () => (activeOverview ? activeOverview.subagents.filter((sa) => sa.running) : []),
     [activeOverview]
@@ -812,10 +834,11 @@ export function ChatView({
     () => (activeOverview ? activeOverview.backgroundTasks.filter((t) => t.running) : []),
     [activeOverview]
   );
-  const runningSideCount = useMemo(
-    () => (activeOverview ? activeOverview.sideQuestions.filter((sq) => sq.running).length : 0),
-    [activeOverview]
+  const runningSideQuestions = useMemo(
+    () => mergedSideQuestions.filter((sq) => sq.running),
+    [mergedSideQuestions]
   );
+  const runningSideCount = runningSideQuestions.length;
   const runningSubCount =
     activeOverview !== null ? runningSubagents.length : (activeSession?.activeSubagentCount ?? 0);
   const runningTaskCount =
@@ -826,10 +849,14 @@ export function ChatView({
   const liveActivityParts: string[] = [];
   if (runningSubCount > 0) liveActivityParts.push(`${runningSubCount} 个子代理`);
   if (runningTaskCount > 0) liveActivityParts.push(`${runningTaskCount} 个后台任务`);
-  if (runningSideCount > 0) liveActivityParts.push(`${runningSideCount} 个分支`);
+  if (runningSideCount > 0) liveActivityParts.push(`${runningSideCount} 个旁路对话`);
   const liveActivityHeadline = `${liveActivityParts.join(" · ")}运行中`;
   const liveActivityDetail =
-    runningSubagents[0]?.role || runningTasks[0]?.title || runningTasks[0]?.taskId || "";
+    runningSubagents[0]?.role ||
+    runningSideQuestions[0]?.title ||
+    runningTasks[0]?.title ||
+    runningTasks[0]?.taskId ||
+    "";
 
   const activeToken = useMemo(
     () => extractActiveComposerToken(text, caretPos),
@@ -1685,6 +1712,27 @@ export function ChatView({
 
   const menuIcon = "w-[18px] h-[18px]";
   const moreMenuItems: GlassMenuItem[] = [];
+  if (!parentSessionReturn && mergedSideQuestions.length > 0 && (onOpenSubsessionTab || onOpenOverviewTab)) {
+    const latestSq = mergedSideQuestions[0]!;
+    moreMenuItems.push({
+      key: "side-questions",
+      label:
+        mergedSideQuestions.length === 1
+          ? `旁路对话：${latestSq.title || "查看记录"}`
+          : `旁路对话（${mergedSideQuestions.length} 条）`,
+      icon: <GitBranch className={menuIcon} />,
+      disabled: deviceOffline,
+      onSelect: () => {
+        if (mergedSideQuestions.length === 1 && onOpenSubsessionTab) {
+          onOpenSubsessionTab(latestSq.conversationId, latestSq.title, "side_question");
+        } else if (mergedSideQuestions.length > 1) {
+          setSidePopoverOpen(true);
+        } else {
+          onOpenOverviewTab?.();
+        }
+      }
+    });
+  }
   if (onOpenOverviewTab) {
     moreMenuItems.push({
       key: "overview",
@@ -1981,11 +2029,11 @@ export function ChatView({
         </div>
       )}
 
-      {/* Live Subagent / Background Task Activity Banner */}
-      {hasLiveActivityBanner && (runningSubCount > 0 ? (
+      {/* Live Subagent / Side Question / Background Task Activity Banner */}
+      {hasLiveActivityBanner && (runningSubCount > 0 || runningSideCount > 0 ? (
         <div
           data-testid="live-activity-banner"
-          className="ios-hairline-b w-full px-3.5 py-2 bg-[rgba(88,86,214,0.11)] dark:bg-[rgba(94,92,230,0.22)] shrink-0 flex flex-col gap-1.5"
+          className="ios-hairline-b w-full px-3.5 py-2 bg-[rgba(37,99,235,0.06)] dark:bg-[rgba(59,130,246,0.16)] shrink-0 flex flex-col gap-1.5"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-2 min-w-0">
@@ -1993,8 +2041,12 @@ export function ChatView({
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--ios-green)] opacity-75" />
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[var(--ios-green)]" />
               </span>
-              <Bot className="w-4 h-4 shrink-0 text-[var(--ios-indigo)]" strokeWidth={2.2} />
-              <span className="ios-subhead font-semibold text-[var(--label)] truncate">
+              {runningSideCount > 0 && runningSubCount === 0 ? (
+                <GitBranch className="w-4 h-4 shrink-0 text-[var(--ios-orange)]" strokeWidth={2.2} />
+              ) : (
+                <Bot className="w-4 h-4 shrink-0 text-[var(--ios-blue)]" strokeWidth={2.2} />
+              )}
+              <span className="text-[13.5px] font-semibold text-[var(--label)] truncate">
                 {liveActivityHeadline}
               </span>
             </span>
@@ -2002,7 +2054,7 @@ export function ChatView({
               <button
                 type="button"
                 onClick={onOpenOverviewTab}
-                className="ios-press inline-flex items-center gap-0.5 ios-footnote font-semibold text-[var(--ios-indigo)] shrink-0"
+                className="ios-press inline-flex items-center gap-0.5 text-[12.5px] font-semibold text-[var(--ios-blue)] shrink-0"
               >
                 总览详情
                 <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.4} />
@@ -2010,8 +2062,28 @@ export function ChatView({
             )}
           </div>
 
-          {runningSubagents.length > 0 ? (
+          {runningSubagents.length > 0 || runningSideQuestions.length > 0 ? (
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {runningSideQuestions.map((sq) => (
+                <button
+                  key={`sq-${sq.conversationId}`}
+                  type="button"
+                  onClick={() =>
+                    onOpenSubsessionTab
+                      ? onOpenSubsessionTab(sq.conversationId, sq.title, "side_question")
+                      : onOpenOverviewTab?.()
+                  }
+                  className="ios-press inline-flex items-center gap-1.5 max-w-[250px] px-2.5 py-1 rounded-full bg-[var(--bg-grouped-2)] ring-1 ring-inset ring-[rgba(234,88,12,0.3)] text-left shrink-0"
+                >
+                  <Loader2
+                    className="w-3 h-3 shrink-0 text-[var(--ios-orange)] animate-spin"
+                    strokeWidth={2.5}
+                  />
+                  <span className="text-[12px] font-semibold text-[var(--label)] truncate">
+                    旁路 · {sq.title || "快问快答"}
+                  </span>
+                </button>
+              ))}
               {runningSubagents.map((sa) => (
                 <button
                   key={sa.conversationId}
@@ -2027,10 +2099,10 @@ export function ChatView({
                         )
                       : onOpenOverviewTab?.()
                   }
-                  className="ios-press inline-flex items-center gap-1.5 max-w-[250px] px-2.5 py-1 rounded-full bg-[var(--bg-grouped-2)]/95 ring-1 ring-inset ring-[rgba(88,86,214,0.3)] text-left shrink-0"
+                  className="ios-press inline-flex items-center gap-1.5 max-w-[250px] px-2.5 py-1 rounded-full bg-[var(--bg-grouped-2)] ring-1 ring-inset ring-[rgba(37,99,235,0.26)] text-left shrink-0"
                 >
                   <Loader2
-                    className="w-3 h-3 shrink-0 text-[var(--ios-indigo)] animate-spin"
+                    className="w-3 h-3 shrink-0 text-[var(--ios-blue)] animate-spin"
                     strokeWidth={2.5}
                   />
                   <span className="text-[12px] font-semibold text-[var(--label)] truncate">
@@ -2311,24 +2383,59 @@ export function ChatView({
                       ))}
                     </div>
                   )}
-                  {parsedSkills.cleanProse && (
-                    <div className="max-w-[85%] rounded-[18px] rounded-br-[6px] px-3.5 py-2 bg-[var(--accent-soft)] text-[var(--label)] text-[15.5px] leading-[1.6] whitespace-pre-wrap break-words select-text">
-                      {parsedSkills.segments.map((seg, si) =>
-                        seg.type === "skill" ? (
-                          <InlineSkillPill
-                            key={`${seg.command.name}-${si}`}
-                            command={seg.command}
-                            variant="neutral"
-                            onInspect={setInspectingSkill}
-                          />
-                        ) : (
-                          <span key={si}>{seg.value}</span>
-                        )
-                      )}
-                    </div>
-                  )}
+                  {parsedSkills.cleanProse &&
+                    (() => {
+                      const proseLen = parsedSkills.cleanProse.length;
+                      const proseLineCount = parsedSkills.cleanProse.split("\n").length;
+                      const isLongBrief = proseLen > 140 || proseLineCount > 3;
+                      const actionsExpanded =
+                        activeUserActionMsgId === m.id || copiedMsgId === m.id;
+                      return (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          aria-expanded={actionsExpanded}
+                          aria-label="展开或收起该条提问的复制与重新编辑操作"
+                          onClick={() => {
+                            const sel = window.getSelection?.()?.toString() || "";
+                            if (sel) return;
+                            setActiveUserActionMsgId((cur) => (cur === m.id ? null : m.id));
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setActiveUserActionMsgId((cur) => (cur === m.id ? null : m.id));
+                            }
+                          }}
+                          className={
+                            isLongBrief
+                              ? "w-full max-w-[94%] rounded-[16px] px-4 py-3 bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] focus-visible:ring-2 focus-visible:ring-[var(--ios-blue)] outline-none text-[var(--label)] text-[15.5px] leading-[1.66] whitespace-pre-wrap break-words select-text cursor-pointer"
+                              : "max-w-[85%] rounded-[18px] rounded-br-[6px] px-3.5 py-2 bg-[var(--accent-soft)] ring-[0.5px] ring-inset ring-[rgba(37,99,235,0.16)] focus-visible:ring-2 focus-visible:ring-[var(--ios-blue)] outline-none text-[var(--label)] text-[15.5px] leading-[1.6] whitespace-pre-wrap break-words select-text cursor-pointer"
+                          }
+                        >
+                          {parsedSkills.segments.map((seg, si) =>
+                            seg.type === "skill" ? (
+                              <InlineSkillPill
+                                key={`${seg.command.name}-${si}`}
+                                command={seg.command}
+                                variant="neutral"
+                                onInspect={setInspectingSkill}
+                              />
+                            ) : (
+                              <span key={si}>{seg.value}</span>
+                            )
+                          )}
+                        </div>
+                      );
+                    })()}
                   {bubbleText && (
-                    <div className="flex items-center gap-1 -mt-0.5 text-[var(--label-3)]">
+                    <div
+                      className={`items-center gap-1.5 text-[var(--label-2)] transition-opacity ${
+                        activeUserActionMsgId === m.id || copiedMsgId === m.id
+                          ? "flex ios-anim-fade"
+                          : "hidden lg:flex lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100"
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={async () => {
@@ -2348,12 +2455,18 @@ export function ChatView({
                         }}
                         title="复制消息"
                         aria-label="复制该条提问"
-                        className="ios-press h-6 px-1.5 rounded-full inline-flex items-center gap-1 text-[11.5px] active:text-[var(--label)]"
+                        className="ios-press h-7 px-2.5 rounded-full bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] inline-flex items-center gap-1 text-[12px] font-medium active:text-[var(--label)]"
                       >
                         {copiedMsgId === m.id ? (
-                          <Check className="w-3.5 h-3.5 text-[var(--ios-green)]" strokeWidth={2.2} />
+                          <>
+                            <Check className="w-3.5 h-3.5 text-[var(--ios-green)]" strokeWidth={2.3} />
+                            <span>已复制</span>
+                          </>
                         ) : (
-                          <Copy className="w-3.5 h-3.5" strokeWidth={1.9} />
+                          <>
+                            <Copy className="w-3.5 h-3.5" strokeWidth={1.9} />
+                            <span>复制</span>
+                          </>
                         )}
                       </button>
                       <button
@@ -2362,13 +2475,15 @@ export function ChatView({
                           setText((prev) =>
                             prev.trim() ? `${prev.trimEnd()}\n${bubbleText}` : bubbleText
                           );
+                          setActiveUserActionMsgId(null);
                           textareaRef.current?.focus();
                         }}
                         title="放回输入框重新编辑"
                         aria-label="重新编辑该条提问"
-                        className="ios-press h-6 px-1.5 rounded-full inline-flex items-center gap-1 text-[11.5px] active:text-[var(--label)]"
+                        className="ios-press h-7 px-2.5 rounded-full bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] inline-flex items-center gap-1 text-[12px] font-medium active:text-[var(--label)]"
                       >
                         <Pencil className="w-3.5 h-3.5" strokeWidth={1.9} />
+                        <span>重新编辑</span>
                       </button>
                     </div>
                   )}
@@ -3600,8 +3715,118 @@ export function ChatView({
                 </div>
               )}
 
+              {/* Compact in-place side-question recovery popover */}
+              {sidePopoverOpen && mergedSideQuestions.length > 0 && (
+                <div
+                  data-no-edge-back="true"
+                  style={{
+                    transformOrigin: "bottom left",
+                    boxShadow: "var(--pop-shadow)",
+                    maxHeight: `${Math.max(paletteMaxH, 170)}px`
+                  }}
+                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 sm:right-auto sm:w-[330px] mb-1.5 z-40 rounded-[16px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
+                >
+                  <div className="shrink-0 pl-3.5 pr-1 h-9 flex items-center justify-between ios-hairline-b">
+                    <span className="ios-caption font-semibold text-[var(--label-2)] flex items-center gap-1.5">
+                      <GitBranch className="w-3.5 h-3.5 text-[var(--ios-orange)]" strokeWidth={2.2} />
+                      旁路对话记录 · {mergedSideQuestions.length}
+                    </span>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setSidePopoverOpen(false)}
+                      aria-label="关闭旁路对话列表"
+                      className="ios-press w-9 h-9 flex items-center justify-center text-[var(--label-2)]"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+                    {mergedSideQuestions.map((sq, idx) => (
+                      <div key={sq.conversationId}>
+                        {idx > 0 && <div className="ios-sep ml-3.5" />}
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setSidePopoverOpen(false);
+                            if (onOpenSubsessionTab) {
+                              onOpenSubsessionTab(sq.conversationId, sq.title, "side_question");
+                            } else {
+                              onOpenOverviewTab?.();
+                            }
+                          }}
+                          className="w-full min-h-[44px] px-3.5 py-2 text-left active:bg-[var(--fill-2)] flex items-center justify-between gap-2.5"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            {sq.running ? (
+                              <Loader2
+                                className="w-3.5 h-3.5 shrink-0 text-[var(--ios-orange)] animate-spin"
+                                strokeWidth={2.4}
+                              />
+                            ) : (
+                              <GitBranch
+                                className="w-3.5 h-3.5 shrink-0 text-[var(--ios-orange)]"
+                                strokeWidth={2.1}
+                              />
+                            )}
+                            <span className="text-[14px] font-medium text-[var(--label)] truncate">
+                              {sq.title || "旁路快问"}
+                            </span>
+                          </span>
+                          <span className="shrink-0 flex items-center gap-1">
+                            {sq.running && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-[rgba(22,163,74,0.14)] text-[var(--ios-green)] text-[10.5px] font-semibold">
+                                运行中
+                              </span>
+                            )}
+                            <ChevronRight className="w-3.5 h-3.5 text-[var(--label-3)]" strokeWidth={2.3} />
+                          </span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="shrink-0 ios-hairline-t px-3 py-1.5 flex items-center justify-between gap-2 bg-[var(--fill-4)]/40">
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setSidePopoverOpen(false);
+                        setText((prev) =>
+                          parseBtwPrompt(prev).isBtw ? prev : `/btw ${prev.trimStart()}`
+                        );
+                        requestAnimationFrame(() => {
+                          const ta = textareaRef.current;
+                          if (ta) {
+                            ta.focus();
+                            const end = ta.value.length;
+                            ta.setSelectionRange(end, end);
+                          }
+                        });
+                      }}
+                      className="ios-press text-[12.5px] font-semibold text-[var(--ios-blue)] py-1"
+                    >
+                      + 新发起旁路快问
+                    </button>
+                    {onOpenOverviewTab && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setSidePopoverOpen(false);
+                          onOpenOverviewTab();
+                        }}
+                        className="ios-press text-[12px] font-medium text-[var(--label-2)] py-1"
+                      >
+                        打开总览
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {(activeDevice || draftParsedSkills.invoked.length > 0) && (
-                <div className="flex flex-wrap items-center gap-1.5 pb-2">
+                <div className="flex items-center gap-1.5 pb-2 overflow-x-auto no-scrollbar">
                   {activeDevice && (
                     <button
                       type="button"
@@ -3611,6 +3836,7 @@ export function ChatView({
                         setAttachOpen(false);
                         setSlashOpen(false);
                         setMentionOpen(false);
+                        setSidePopoverOpen(false);
                         setModelPopoverOpen((open) => {
                           if (!open) setModelMoreOpen(false);
                           return !open;
@@ -3618,7 +3844,7 @@ export function ChatView({
                       }}
                       aria-expanded={modelPopoverOpen}
                       aria-label={`切换模型或执行权限，当前：${subtitleModel}`}
-                      className={`ios-press h-8 pl-2.5 pr-2 rounded-full text-[13px] font-medium text-[var(--label)] inline-flex items-center gap-1 max-w-full disabled:opacity-45 transition-colors ${
+                      className={`ios-press h-7 pl-2.5 pr-2 rounded-full text-[12.5px] font-medium text-[var(--label)] inline-flex items-center gap-1 shrink-0 max-w-[210px] disabled:opacity-45 transition-colors ${
                         modelPopoverOpen ? "bg-[var(--fill-2)]" : "bg-[var(--fill-3)]"
                       }`}
                     >
@@ -3640,6 +3866,114 @@ export function ChatView({
                       />
                     </button>
                   )}
+
+                  {activeDevice && !parentSessionReturn && mergedSideQuestions.length > 0 && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setAttachOpen(false);
+                        setSlashOpen(false);
+                        setMentionOpen(false);
+                        setModelPopoverOpen(false);
+                        setModelMoreOpen(false);
+                        if (mergedSideQuestions.length === 1 && onOpenSubsessionTab) {
+                          const sq = mergedSideQuestions[0]!;
+                          onOpenSubsessionTab(sq.conversationId, sq.title, "side_question");
+                        } else {
+                          setSidePopoverOpen((v) => !v);
+                        }
+                      }}
+                      aria-expanded={sidePopoverOpen}
+                      aria-label={`查看当前会话的 ${mergedSideQuestions.length} 条旁路对话`}
+                      className={`ios-press h-7 px-2.5 rounded-full text-[12px] font-semibold inline-flex items-center gap-1 shrink-0 ring-[0.5px] ring-inset transition-colors ${
+                        sidePopoverOpen
+                          ? "bg-[rgba(234,88,12,0.18)] text-[var(--ios-orange)] ring-[rgba(234,88,12,0.35)]"
+                          : "bg-[rgba(234,88,12,0.10)] dark:bg-[rgba(245,158,11,0.16)] text-[var(--ios-orange)] ring-[rgba(234,88,12,0.24)]"
+                      }`}
+                    >
+                      {runningSideCount > 0 ? (
+                        <Loader2 className="w-3 h-3 shrink-0 animate-spin" strokeWidth={2.5} />
+                      ) : (
+                        <GitBranch className="w-3 h-3 shrink-0" strokeWidth={2.3} />
+                      )}
+                      <span className="tabular-nums">旁路 · {mergedSideQuestions.length}</span>
+                    </button>
+                  )}
+
+                  {activeDevice && !parentSessionReturn && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!deviceOnline}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setAttachOpen(false);
+                          setSlashOpen(false);
+                          setMentionOpen(false);
+                          setModelPopoverOpen(false);
+                          setModelMoreOpen(false);
+                          setSidePopoverOpen(false);
+                          const parsedBtw = parseBtwPrompt(text);
+                          const next = parsedBtw.isBtw
+                            ? parsedBtw.question
+                            : `/btw ${text.trimStart()}`;
+                          setText(next);
+                          setCaretPos(next.length);
+                          requestAnimationFrame(() => {
+                            const ta = textareaRef.current;
+                            if (ta) {
+                              ta.focus();
+                              ta.setSelectionRange(next.length, next.length);
+                            }
+                          });
+                        }}
+                        className={`ios-press h-7 px-2.5 rounded-[9px] text-[12px] font-medium inline-flex items-center gap-1 shrink-0 ring-[0.5px] ring-inset disabled:opacity-45 transition-colors ${
+                          parseBtwPrompt(text).isBtw
+                            ? "bg-[var(--accent-soft)] text-[var(--ios-blue)] ring-[rgba(37,99,235,0.28)] font-semibold"
+                            : "bg-[var(--fill-4)] text-[var(--label-2)] ring-[var(--border-subtle)]"
+                        }`}
+                      >
+                        <GitBranch className="w-3 h-3 shrink-0" strokeWidth={2.1} />
+                        <span>旁路快问</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!deviceOnline}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setAttachOpen(false);
+                          setSlashOpen(false);
+                          setModelPopoverOpen(false);
+                          setModelMoreOpen(false);
+                          setSidePopoverOpen(false);
+                          const ta = textareaRef.current;
+                          const pos = ta?.selectionStart ?? text.length;
+                          const before = text.slice(0, pos);
+                          const after = text.slice(pos);
+                          const needsSpace = before.length > 0 && !/\s$/.test(before);
+                          const inserted = `${before}${needsSpace ? " @" : "@"}${after}`;
+                          const nextCaret = before.length + (needsSpace ? 2 : 1);
+                          setText(inserted);
+                          setCaretPos(nextCaret);
+                          setMentionOpen(true);
+                          requestAnimationFrame(() => {
+                            const el = textareaRef.current;
+                            if (el) {
+                              el.focus();
+                              el.setSelectionRange(nextCaret, nextCaret);
+                            }
+                          });
+                        }}
+                        className="ios-press h-7 px-2.5 rounded-[9px] bg-[var(--fill-4)] text-[var(--label-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[12px] font-medium inline-flex items-center gap-0.5 shrink-0 disabled:opacity-45"
+                      >
+                        <AtSign className="w-3 h-3 shrink-0" strokeWidth={2.2} />
+                        <span>引用文件</span>
+                      </button>
+                    </>
+                  )}
+
                   {sessionConfig?.contextUsage &&
                     typeof sessionConfig.contextUsage.used === "number" &&
                     sessionConfig.contextUsage.used > 0 && (
@@ -3650,7 +3984,7 @@ export function ChatView({
                             ? `当前上下文窗口：${formatCompactTokens(sessionConfig.contextUsage.used)} / ${formatCompactTokens(sessionConfig.contextUsage.size)}`
                             : `当前上下文用量：${formatCompactTokens(sessionConfig.contextUsage.used)}`
                         }
-                        className="h-8 px-2.5 rounded-full bg-[var(--fill-4)] text-[12.5px] tabular-nums text-[var(--label-2)] inline-flex items-center shrink-0"
+                        className="h-7 px-2.5 rounded-full bg-[var(--fill-4)] text-[12px] tabular-nums text-[var(--label-2)] inline-flex items-center shrink-0"
                       >
                         {typeof sessionConfig.contextUsage.size === "number" &&
                         sessionConfig.contextUsage.size > 0
@@ -3753,6 +4087,7 @@ export function ChatView({
                     setMentionOpen(false);
                     setModelPopoverOpen(false);
                     setModelMoreOpen(false);
+                    setSidePopoverOpen(false);
                   }}
                   aria-label={attachOpen ? "收起附件面板" : "添加图片、引用文件或快捷指令"}
                   aria-expanded={attachOpen}
@@ -3779,6 +4114,7 @@ export function ChatView({
                       setAttachOpen(false);
                       setModelPopoverOpen(false);
                       setModelMoreOpen(false);
+                      setSidePopoverOpen(false);
                       onComposerFocusChange?.(true);
                     }}
                     onBlur={() => {

@@ -127,6 +127,17 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
     const alignAttr = token.align ? ` align="${escapeAttr(token.align)}"` : "";
     return `<td${alignAttr}><div class="md-cell">${cellHtml}</div></td>\n`;
   };
+  renderer.code = function ({ text, lang }: Tokens.Code) {
+    const rawLang = (lang || "").trim().split(/\s+/)[0] || "";
+    const safeLangToken = rawLang.replace(/[^a-zA-Z0-9_+#.-]/g, "");
+    const langLabel = rawLang || "code";
+    const langClass = safeLangToken ? ` class="language-${escapeAttr(safeLangToken)}"` : "";
+    return `<div class="md-code-wrap"><div class="md-code-header"><span class="md-code-lang font-mono">${escapeAttr(
+      langLabel
+    )}</span><button type="button" class="ios-press text-[12px] font-semibold text-[var(--ios-blue)] px-1.5 py-0.5 rounded-[6px]" data-copy-code="1">复制</button></div><pre><code${langClass}>${escapeAttr(
+      text
+    )}</code></pre></div>\n`;
+  };
   renderer.link = function ({ href, title, tokens }: Tokens.Link) {
     const labelHtml = this.parser.parseInline(tokens);
     const local = href ? parseLocalFileHref(href, baseFilePath) : null;
@@ -152,7 +163,8 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
 
   const rawHtml = md.parse(content || "") as string;
   return DOMPurify.sanitize(rawHtml, {
-    ADD_ATTR: ["data-local-file", "data-line-range", "target", "rel"]
+    ADD_TAGS: ["button"],
+    ADD_ATTR: ["data-local-file", "data-line-range", "data-copy-code", "target", "rel", "type"]
   });
 }
 
@@ -181,40 +193,41 @@ function MarkdownViewImpl({ content, baseFilePath, onOpenFile }: MarkdownViewPro
     const el = ref.current;
     if (!el) return;
     el.querySelectorAll("pre code").forEach((block) => {
+      const codeEl = block as HTMLElement;
+      if (codeEl.dataset.highlighted) return;
       try {
-        hljs.highlightElement(block as HTMLElement);
+        hljs.highlightElement(codeEl);
       } catch {
         // ignore unknown language
       }
-    });
-    el.querySelectorAll("pre").forEach((pre) => {
-      if (pre.dataset.copyAttached) return;
-      pre.dataset.copyAttached = "1";
-      pre.style.position = "relative";
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = "复制";
-      btn.className =
-        "ios-press ios-glass-strong absolute top-2 right-2 h-7 px-2.5 text-[12px] font-medium rounded-full text-[var(--ios-blue)] shadow-[0_1px_4px_rgba(0,0,0,0.08)] active:opacity-70";
-      btn.onclick = async () => {
-        const text = pre.querySelector("code")?.textContent ?? pre.textContent ?? "";
-        try {
-          if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
-          await navigator.clipboard.writeText(text);
-          btn.textContent = "已复制";
-        } catch {
-          btn.textContent = "复制失败";
-        }
-        setTimeout(() => {
-          btn.textContent = "复制";
-        }, 1200);
-      };
-      pre.appendChild(btn);
     });
   }, [html]);
 
   function handleClick(e: MouseEvent<HTMLDivElement>) {
     const target = e.target as HTMLElement | null;
+    const copyBtn = target?.closest("button[data-copy-code]") as HTMLButtonElement | null;
+    if (copyBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const wrap = copyBtn.closest(".md-code-wrap");
+      const text =
+        wrap?.querySelector("pre code")?.textContent ??
+        wrap?.querySelector("pre")?.textContent ??
+        "";
+      void (async () => {
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+          await navigator.clipboard.writeText(text);
+          copyBtn.textContent = "已复制";
+        } catch {
+          copyBtn.textContent = "复制失败";
+        }
+        window.setTimeout(() => {
+          copyBtn.textContent = "复制";
+        }, 1200);
+      })();
+      return;
+    }
     const anchor = target?.closest("a[data-local-file]") as HTMLAnchorElement | null;
     if (!anchor) return;
     e.preventDefault();

@@ -22,7 +22,7 @@
           var d = t === "dark" || (t === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
           if (d) document.documentElement.classList.add("dark");
           var hasPin = false;
-          try { hasPin = Boolean(localStorage.getItem("agy_link_pin_hash_v1")); } catch (e) {}
+          try { hasPin = Boolean(localStorage.getItem("agy_link_pin_hash_v1") || localStorage.getItem("agy_link_biometric_lock_v1")); } catch (e) {}
           var hasPaired = false;
           try {
             var devs = JSON.parse(localStorage.getItem("agy_link_paired_devices_v1") || "[]");
@@ -33,7 +33,7 @@
           var hasSessionParam = false;
           try { hasSessionParam = new URLSearchParams(window.location.search).has("session"); } catch (e) {}
           var isGroupedLanding = !d && !hasPin && hasPaired && window.innerWidth < 1024 && lastView !== "chat" && !hasSessionParam;
-          var bg = d ? "#000000" : (isGroupedLanding ? "#f2f2f7" : "#ffffff");
+          var bg = d ? "#0b0e14" : (isGroupedLanding ? "#f4f6fa" : "#ffffff");
           document.documentElement.style.setProperty("--agy-base-top-bg", bg);
           document.documentElement.style.setProperty("--agy-effective-top-bg", bg);
           document.documentElement.style.backgroundColor = bg;
@@ -57,8 +57,8 @@
         padding: env(safe-area-inset-top, 0px) 24px env(safe-area-inset-bottom, 0px);
       }
       html.dark #agy-boot-splash {
-        background: #000000;
-        color: #ffffff;
+        background: #0b0e14;
+        color: #f1f5f9;
       }
       .agy-boot-icon {
         width: 72px;
@@ -90,11 +90,11 @@
         width: 40%;
         height: 100%;
         border-radius: 999px;
-        background: #007aff;
+        background: #2563eb;
         animation: agy-boot-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
       }
       html.dark .agy-boot-bar {
-        background: #0a84ff;
+        background: #3b82f6;
       }
       @keyframes agy-boot-slide {
         0% { transform: translateX(-120%); }

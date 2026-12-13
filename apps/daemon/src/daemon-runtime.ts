@@ -2046,6 +2046,7 @@ export class DaemonRuntime {
           summaries: sqlIndex,
           childIds,
           activeSubagentsByParent,
+          childStatusById,
           projectByPath
         } = this.brainWatcher.getSqliteSnapshot();
         const brainList = this.brainWatcher.listConversations(200, sqlIndex);
@@ -2254,12 +2255,134 @@ export class DaemonRuntime {
           });
         }
 
-        // Overlay live ConversationService state (real-time running, timestamps, annotations, unread)
-        for (const [sid, item] of Array.from(merged.entries())) {
-          if (item.meta.deleted || item.meta.isSideQuestion) {
-            merged.delete(sid);
+        // Also preserve orphan in-flight or disk-backed /btw side questions without parentSessionId
+        for (const meta of this.metaStore.listAll()) {
+          if (meta.deleted || !meta.isSideQuestion || meta.parentSessionId || merged.has(meta.sessionId)) {
             continue;
           }
+          const isRunning = this.isSessionRunningNow(meta.sessionId);
+          const tPath = this.brainWatcher.getTranscriptPath(meta.sessionId);
+          const hasDisk = fs.existsSync(tPath);
+          if (!isRunning && !hasDisk) continue;
+          const resolvedCwd = meta.projectPath || this.config.defaultCwd;
+          const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+          let updatedAt = meta.lastViewedAt || new Date().toISOString();
+          if (hasDisk) {
+            try {
+              updatedAt = fs.statSync(tPath).mtime.toISOString();
+            } catch {
+              // ignore
+            }
+          }
+          merged.set(meta.sessionId, {
+            sessionId: meta.sessionId,
+            cwd: resolvedCwd,
+            title: meta.customTitle || "旁路快问",
+            updatedAt,
+            source: "brain",
+            running: isRunning,
+            appDataDir: "antigravity",
+            projectId: fallbackProj?.projectId,
+            projectName:
+              meta.projectName ??
+              fallbackProj?.projectName ??
+              (path.basename(resolvedCwd) || "未分类项目"),
+            projectPath: resolvedCwd,
+            isCliTemp: false,
+            meta
+          });
+        }
+
+        // Remove deleted entries first, then attach child /btw side questions onto their parent session
+        for (const [sid, item] of Array.from(merged.entries())) {
+          if (item.meta.deleted) {
+            merged.delete(sid);
+          }
+        }
+
+        const sideByParent = new Map<
+          string,
+          Map<
+            string,
+            {
+              conversationId: string;
+              title: string;
+              running: boolean;
+              updatedAt?: string;
+            }
+          >
+        >();
+        const attachedSideIds = new Set<string>();
+        const attachSideQuestion = (
+          parentSid: string,
+          sqId: string,
+          fallbackTitle?: string,
+          fallbackUpdatedAt?: string
+        ) => {
+          if (!parentSid || !sqId || parentSid === sqId || !merged.has(parentSid)) return;
+          const sqMeta = this.metaStore.get(sqId);
+          if (sqMeta.deleted) return;
+          const sqMerged = merged.get(sqId);
+          const sqSql = sqlIndex.get(sqId);
+          const sqLive = this.liveDesktopStates.get(sqId);
+          const title =
+            sqMeta.customTitle ||
+            sqLive?.title ||
+            (sqMerged?.title && sqMerged.title !== sqId.slice(0, 8) ? sqMerged.title : "") ||
+            (sqSql?.title && sqSql.title !== sqId.slice(0, 8) ? sqSql.title : "") ||
+            (fallbackTitle && fallbackTitle.trim()) ||
+            sqId.slice(0, 8);
+          const running =
+            this.isSessionRunningNow(sqId) ||
+            Boolean(sqMerged?.running) ||
+            Boolean(sqSql?.running) ||
+            Boolean(sqLive && this.isRunStateActive(sqLive.runState)) ||
+            childStatusById.get(sqId) === "CASCADE_RUN_STATUS_RUNNING";
+          const updatedAt =
+            sqLive?.updateTime ||
+            sqMerged?.updatedAt ||
+            sqSql?.updatedAt ||
+            sqMeta.codexUpdatedAt ||
+            sqMeta.lastViewedAt ||
+            fallbackUpdatedAt;
+          let bucket = sideByParent.get(parentSid);
+          if (!bucket) {
+            bucket = new Map();
+            sideByParent.set(parentSid, bucket);
+          }
+          bucket.set(sqId, {
+            conversationId: sqId,
+            title,
+            running,
+            ...(updatedAt ? { updatedAt } : {})
+          });
+          attachedSideIds.add(sqId);
+        };
+
+        for (const [parentSid, parentItem] of Array.from(merged.entries())) {
+          if (parentItem.meta.isSideQuestion) continue;
+          const sqFromAnn =
+            sqlIndex.get(parentSid)?.sideQuestions ??
+            this.brainWatcher.readAnnotationMeta(parentSid).sideQuestions;
+          for (const sq of sqFromAnn ?? []) {
+            attachSideQuestion(parentSid, sq.conversationId, sq.title);
+          }
+        }
+
+        for (const meta of this.metaStore.listAll()) {
+          if (meta.deleted || !meta.isSideQuestion || !meta.parentSessionId) continue;
+          attachSideQuestion(
+            meta.parentSessionId,
+            meta.sessionId,
+            meta.customTitle || "旁路快问",
+            meta.codexUpdatedAt || meta.lastViewedAt
+          );
+        }
+
+        // Hide child side questions from top-level list ONLY when attached to a visible parent;
+        // orphan /btw side questions (no parentSessionId or deleted parent) remain visible directly!
+        for (const sid of attachedSideIds) {
+          merged.delete(sid);
         }
         for (const [sid, item] of Array.from(merged.entries())) {
           if (
@@ -2336,6 +2459,15 @@ export class DaemonRuntime {
             item.activeTaskCount = activeTaskCount;
           }
 
+          const sqBucket = sideByParent.get(sid);
+          if (sqBucket && sqBucket.size > 0) {
+            item.sideQuestions = Array.from(sqBucket.values()).sort((a, b) => {
+              const runDiff = Number(Boolean(b.running)) - Number(Boolean(a.running));
+              if (runDiff !== 0) return runDiff;
+              return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+            });
+          }
+
           item.unread = computeUnreadState({
             running: item.running,
             updatedAtMs: Date.parse(item.updatedAt),
@@ -2372,9 +2504,9 @@ export class DaemonRuntime {
           if (snip) snippets[sid] = snip;
         }
 
-        // Also scan local Codex transcripts for full-text hits
+        // Also scan local Codex transcripts for full-text hits (including /btw side questions)
         for (const meta of this.metaStore.listAll()) {
-          if (meta.deleted || meta.isSideQuestion || !meta.codexUpdatedAt) continue;
+          if (meta.deleted || !meta.codexUpdatedAt) continue;
           if (snippets[meta.sessionId]) continue;
           const items = this.codexTranscripts.readItems(meta.sessionId);
           for (const it of items) {
@@ -2401,15 +2533,61 @@ export class DaemonRuntime {
         );
         const seenIds = new Set(matched.map((s) => s.sessionId));
 
-        // Backfill older FTS hits beyond the 200-item session.list window (including disk-only / Codex-only transcripts)
+        // Surface attached /btw side questions whose title, ID, or transcript matches the query
+        const knownSideIds = new Set<string>();
+        for (const meta of this.metaStore.listAll()) {
+          if (!meta.deleted && meta.isSideQuestion) {
+            knownSideIds.add(meta.sessionId);
+          }
+        }
+        for (const parent of sessions) {
+          for (const sq of parent.sideQuestions ?? []) {
+            knownSideIds.add(sq.conversationId);
+            if (seenIds.has(sq.conversationId)) continue;
+            const sqMeta = this.metaStore.get(sq.conversationId);
+            if (sqMeta.deleted) continue;
+            const sqMatches =
+              sq.title.toLowerCase().includes(query) ||
+              sq.conversationId.toLowerCase().includes(query) ||
+              ftsHits.has(sq.conversationId);
+            if (!sqMatches) continue;
+            seenIds.add(sq.conversationId);
+            matched.push({
+              sessionId: sq.conversationId,
+              cwd: sqMeta.projectPath || parent.cwd,
+              title: sqMeta.customTitle || sq.title || sq.conversationId.slice(0, 8),
+              updatedAt: sq.updatedAt || parent.updatedAt,
+              source: "brain",
+              running: Boolean(sq.running),
+              appDataDir: parent.appDataDir || "antigravity",
+              projectId: parent.projectId,
+              projectName: sqMeta.projectName ?? parent.projectName ?? "未分类项目",
+              projectPath: sqMeta.projectPath || parent.projectPath || parent.cwd,
+              isCliTemp: parent.isCliTemp,
+              meta: {
+                ...sqMeta,
+                isSideQuestion: true,
+                parentSessionId: sqMeta.parentSessionId ?? parent.sessionId
+              }
+            });
+          }
+        }
+
+        // Backfill older FTS hits beyond the 200-item session.list window (including disk-only / Codex-only transcripts and Desktop side questions)
         const { summaries: sqlIndex, childIds } = this.brainWatcher.getSqliteSnapshot();
+        for (const s of sqlIndex.values()) {
+          for (const sq of s.sideQuestions ?? []) {
+            knownSideIds.add(sq.conversationId);
+          }
+        }
         for (const [sid] of ftsHits.entries()) {
-          if (seenIds.has(sid) || childIds.has(sid)) continue;
+          const isSide = knownSideIds.has(sid);
+          if (seenIds.has(sid) || (childIds.has(sid) && !isSide)) continue;
           const meta = this.metaStore.get(sid);
-          if (meta.deleted || meta.isSideQuestion || meta.supersededBySessionId) continue;
+          if (meta.deleted || meta.supersededBySessionId) continue;
           const sqlMeta = sqlIndex.get(sid);
           if (sqlMeta) {
-            if (sqlMeta.isChild || sqlMeta.isEmptyPlaceholder) continue;
+            if ((sqlMeta.isChild && !isSide) || sqlMeta.isEmptyPlaceholder) continue;
             seenIds.add(sid);
             matched.push({
               sessionId: sid,
@@ -3251,6 +3429,7 @@ export class DaemonRuntime {
             this.pollDesktopTurnCompletion(sideSid, entry, undefined, { notify: false });
           }
 
+          void this.broadcastEvent("sessions.changed", { ts: Date.now() });
           return {
             sessionId: sideSid,
             title: shortTitle,
@@ -3297,6 +3476,7 @@ export class DaemonRuntime {
           images,
           cwd: resolvedCwd
         });
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
         return {
           sessionId: sideSid,
           title: shortTitle,

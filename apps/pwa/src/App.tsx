@@ -346,6 +346,9 @@ export function App() {
   const [unlockingBiometric, setUnlockingBiometric] = useState(false);
   const [biometricError, setBiometricError] = useState<string | null>(null);
   const [showPinFallback, setShowPinFallback] = useState(() => !getSavedBiometricLock());
+  const biometricInFlightRef = useRef(false);
+  const autoBioTriggeredRef = useRef(false);
+  const [lockWakeEpoch, setLockWakeEpoch] = useState(0);
   const [pinAttempt, setPinAttempt] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinLockout, setPinLockout] = useState(() => loadPinLockout());
@@ -362,6 +365,8 @@ export function App() {
       }
       const lockConfigured = Boolean(getSavedBiometricLock() || getSavedPinHash());
       if (shouldRelock(hiddenAtRef.current, Date.now(), lockConfigured, RELOCK_AFTER_MS)) {
+        autoBioTriggeredRef.current = false;
+        setLockWakeEpoch((n) => n + 1);
         setPinAttempt("");
         setPinError(null);
         setBiometricError(null);
@@ -632,17 +637,17 @@ export function App() {
       const w = typeof window !== "undefined" ? window.innerWidth : 0;
       const isNarrow = w < 1024;
       return dark
-        ? "#000000"
+        ? "#0b0e14"
         : locked
           ? "#ffffff"
           : !clientReady
             ? isNarrow && devices.length > 0 && mobileView !== "chat"
-              ? "#f2f2f7"
+              ? "#f4f6fa"
               : "#ffffff"
             : devicesOpen && w < 640
-              ? "#f2f2f7"
+              ? "#f4f6fa"
               : isNarrow && hasActiveDevice && mobileView === "list"
-                ? "#f2f2f7"
+                ? "#f4f6fa"
                 : "#ffffff";
     };
     const applyTopColor = (forceReplace = false) => {
@@ -4086,7 +4091,11 @@ export function App() {
     setOverviewDirtyPulse((v) => v + 1);
   }
 
-  async function handleOpenSideQuestionInMain(sessionId: string, title: string) {
+  async function handleOpenSideQuestionInMain(
+    sessionId: string,
+    title: string,
+    explicitParent?: { sessionId: string; title: string; cwd?: string }
+  ) {
     if (!client || !activeDevice) return;
     openChatView();
     const devId = activeDevice.deviceId;
@@ -4094,17 +4103,19 @@ export function App() {
     const currentSummary = currentSid
       ? sessionsRef.current.find((s) => s.sessionId === currentSid) ?? null
       : null;
-    const prevParent = currentSid
-      ? {
-          sessionId: currentSid,
-          title:
-            currentSummary?.title ||
-            (sideQuestionTitle?.sessionId === currentSid
-              ? sideQuestionTitle.title
-              : "原对话"),
-          cwd: currentSummary?.cwd
-        }
-      : parentSessionReturn;
+    const prevParent = explicitParent
+      ? explicitParent
+      : currentSid
+        ? {
+            sessionId: currentSid,
+            title:
+              currentSummary?.title ||
+              (sideQuestionTitle?.sessionId === currentSid
+                ? sideQuestionTitle.title
+                : "原对话"),
+            cwd: currentSummary?.cwd
+          }
+        : parentSessionReturn;
 
     flushActiveSessionToCache();
     pendingOnlineSyncRef.current = null;
@@ -4541,25 +4552,59 @@ export function App() {
     })();
   }
 
-  async function triggerBiometricUnlock() {
-    if (unlockingBiometric) return;
+  const triggerBiometricUnlock = useCallback(async (opts?: { silentCancel?: boolean }) => {
+    if (biometricInFlightRef.current) return;
+    biometricInFlightRef.current = true;
     setUnlockingBiometric(true);
     setBiometricError(null);
     try {
       const ok = await verifyBiometricUnlock();
       if (ok) {
-        clearPinLockout();
+        const cleared = { units: 0, lockedUntil: 0 };
+        savePinLockout(cleared);
+        setPinLockout(cleared);
         setLocked(false);
         setBiometricError(null);
-      } else {
+      } else if (!opts?.silentCancel) {
         setBiometricError("面容 ID 验证未通过，请重试");
       }
     } catch (err) {
-      setBiometricError(formatBiometricError(err));
+      const errName =
+        err && typeof err === "object" && "name" in err
+          ? String((err as { name?: unknown }).name || "")
+          : "";
+      if (opts?.silentCancel && (errName === "NotAllowedError" || errName === "AbortError")) {
+        setBiometricError(null);
+      } else {
+        setBiometricError(formatBiometricError(err));
+      }
     } finally {
+      biometricInFlightRef.current = false;
       setUnlockingBiometric(false);
     }
-  }
+  }, []);
+
+  // Automatically invoke Face ID immediately upon opening or waking onto the lock screen
+  useEffect(() => {
+    if (!locked) {
+      autoBioTriggeredRef.current = false;
+      return;
+    }
+    if (showPinFallback || !getSavedBiometricLock() || autoBioTriggeredRef.current) {
+      return;
+    }
+    const tryInvoke = () => {
+      if (document.visibilityState !== "visible" || autoBioTriggeredRef.current) return;
+      autoBioTriggeredRef.current = true;
+      void triggerBiometricUnlock({ silentCancel: true });
+    };
+    if (document.visibilityState === "visible") {
+      tryInvoke();
+      return;
+    }
+    document.addEventListener("visibilitychange", tryInvoke);
+    return () => document.removeEventListener("visibilitychange", tryInvoke);
+  }, [locked, showPinFallback, lockWakeEpoch, triggerBiometricUnlock]);
 
   if (locked) {
     const hasBio = Boolean(getSavedBiometricLock());
@@ -4574,13 +4619,26 @@ export function App() {
           }}
         >
           <div className="w-full max-w-[320px] flex flex-col items-center text-center gap-4">
-            <div className="w-16 h-16 rounded-2xl bg-[var(--fill-3)] flex items-center justify-center">
-              <ScanFace className="w-8 h-8 text-[var(--ios-blue)]" strokeWidth={1.8} />
-            </div>
+            <button
+              type="button"
+              disabled={unlockingBiometric}
+              onClick={() => void triggerBiometricUnlock()}
+              aria-label="立即唤起面容 ID"
+              className="ios-press w-16 h-16 rounded-2xl bg-[var(--fill-3)] flex items-center justify-center"
+            >
+              <ScanFace
+                className={`w-8 h-8 text-[var(--ios-blue)] ${unlockingBiometric ? "animate-pulse" : ""}`}
+                strokeWidth={1.8}
+              />
+            </button>
             <div className="space-y-1">
-              <h2 className="ios-title3">需要面容 ID 解锁</h2>
+              <h2 className="ios-title3">
+                {unlockingBiometric ? "正在核验面容 ID…" : "面容 ID 解锁"}
+              </h2>
               <p className="ios-footnote text-[var(--label-2)]">
-                AGY Link 已开启生物识别保护
+                {unlockingBiometric
+                  ? "请在系统面容确认框完成核验"
+                  : "点击下方按钮或图标即可直接刷脸进入"}
               </p>
             </div>
             <IOSButton
@@ -4590,7 +4648,7 @@ export function App() {
               disabled={unlockingBiometric}
               onClick={() => void triggerBiometricUnlock()}
             >
-              {unlockingBiometric ? "正在核验面容 ID…" : "使用面容 ID 解锁"}
+              {unlockingBiometric ? "正在核验面容 ID…" : "立即刷脸解锁"}
             </IOSButton>
             <p className="ios-footnote min-h-[20px] text-[var(--ios-red)]">
               {biometricError ?? ""}
@@ -4777,6 +4835,13 @@ export function App() {
           }
           onClose={() => undefined}
           onSelectSession={(s) => void handleSelectSession(s)}
+          onSelectSideQuestion={(sideId, sideTitle, parent) => {
+            void handleOpenSideQuestionInMain(sideId, sideTitle, {
+              sessionId: parent.sessionId,
+              title: parent.title,
+              cwd: parent.cwd
+            });
+          }}
           onCreateSession={(cwd, projectId, projectName) => {
             handleStartNewDraft(cwd, projectId, projectName);
           }}
@@ -4831,6 +4896,13 @@ export function App() {
             }
             onClose={() => undefined}
             onSelectSession={(s) => void handleSelectSession(s)}
+            onSelectSideQuestion={(sideId, sideTitle, parent) => {
+              void handleOpenSideQuestionInMain(sideId, sideTitle, {
+                sessionId: parent.sessionId,
+                title: parent.title,
+                cwd: parent.cwd
+              });
+            }}
             onCreateSession={(cwd, projectId, projectName) => {
               handleStartNewDraft(cwd, projectId, projectName);
             }}

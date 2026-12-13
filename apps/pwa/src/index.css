@@ -9,38 +9,38 @@
  * the iOS palette so every screen inherits the new visual language.
  */
 :root {
-  /* iOS system palette */
-  --ios-blue: #007aff;
-  --ios-blue-fill: #0066d6;
-  --ios-green: #34c759;
-  --ios-red: #ff3b30;
-  --ios-orange: #ff9500;
-  --ios-yellow: #ffcc00;
-  --ios-indigo: #5856d6;
-  --ios-gray: #8e8e93;
+  /* Swiss cool-silver & pure-white palette (Direction B palette + iOS native ergonomics) */
+  --ios-blue: #2563eb;
+  --ios-blue-fill: #1d4ed8;
+  --ios-green: #16a34a;
+  --ios-red: #dc2626;
+  --ios-orange: #ea580c;
+  --ios-yellow: #eab308;
+  --ios-indigo: #4f46e5;
+  --ios-gray: #64748b;
 
-  --label: #000000;
-  --label-2: rgba(60, 60, 67, 0.6);
-  --label-3: rgba(60, 60, 67, 0.3);
-  --label-4: rgba(60, 60, 67, 0.18);
-  --separator: rgba(60, 60, 67, 0.29);
-  --separator-opaque: #c6c6c8;
-  --fill: rgba(120, 120, 128, 0.2);
-  --fill-2: rgba(120, 120, 128, 0.16);
-  --fill-3: rgba(118, 118, 128, 0.12);
-  --fill-4: rgba(116, 116, 128, 0.08);
+  --label: #0f172a;
+  --label-2: #475569;
+  --label-3: #64748b;
+  --label-4: rgba(15, 23, 42, 0.16);
+  --separator: rgba(15, 23, 42, 0.09);
+  --separator-opaque: #e2e8f0;
+  --fill: rgba(15, 23, 42, 0.14);
+  --fill-2: rgba(15, 23, 42, 0.1);
+  --fill-3: rgba(15, 23, 42, 0.058);
+  --fill-4: rgba(15, 23, 42, 0.036);
 
   --bg-system: #ffffff;
-  --bg-grouped: #f2f2f7;
+  --bg-grouped: #f4f6fa;
   --bg-grouped-2: #ffffff;
-  --bg-grouped-3: #f2f2f7;
-  --glass-bg: rgba(255, 255, 255, 0.86);
-  --glass-grouped-bg: rgba(242, 242, 247, 0.86);
-  --glass-bg-strong: rgba(250, 250, 252, 0.9);
-  --glass-hairline: rgba(0, 0, 0, 0.12);
-  --menu-bg: rgba(248, 248, 250, 0.94);
-  --sheet-shadow: 0 -8px 40px rgba(0, 0, 0, 0.12);
-  --pop-shadow: 0 12px 48px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.08);
+  --bg-grouped-3: #eef2f7;
+  --glass-bg: rgba(255, 255, 255, 0.9);
+  --glass-grouped-bg: rgba(244, 246, 250, 0.92);
+  --glass-bg-strong: rgba(255, 255, 255, 0.95);
+  --glass-hairline: rgba(15, 23, 42, 0.08);
+  --menu-bg: rgba(255, 255, 255, 0.96);
+  --sheet-shadow: 0 -8px 36px rgba(15, 23, 42, 0.1);
+  --pop-shadow: 0 12px 42px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
 
   /* Legacy aliases */
   --bg-app: var(--bg-system);
@@ -49,15 +49,15 @@
   --bg-elevated: #ffffff;
   --text-primary: var(--label);
   --text-secondary: var(--label-2);
-  --text-tertiary: rgba(60, 60, 67, 0.45);
-  --border-subtle: rgba(60, 60, 67, 0.14);
-  --border-strong: var(--separator);
+  --text-tertiary: #64748b;
+  --border-subtle: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.15);
   --accent: var(--ios-blue);
-  --accent-soft: rgba(0, 122, 255, 0.12);
+  --accent-soft: rgba(37, 99, 235, 0.1);
   --user-bubble: var(--ios-blue-fill);
   --user-bubble-text: #ffffff;
-  --code-bg: #f4f4f6;
-  --inline-code-bg: rgba(118, 118, 128, 0.14);
+  --code-bg: #f6f8fb;
+  --inline-code-bg: rgba(15, 23, 42, 0.065);
 
   --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -68,45 +68,46 @@
 }
 
 .dark {
-  --ios-blue: #0a84ff;
-  --ios-blue-fill: #006ce0;
-  --ios-green: #30d158;
-  --ios-red: #ff453a;
-  --ios-orange: #ff9f0a;
-  --ios-yellow: #ffd60a;
-  --ios-indigo: #5e5ce6;
-  --ios-gray: #8e8e93;
+  --ios-blue: #60a5fa;
+  --ios-blue-fill: #2563eb;
+  --ios-green: #10b981;
+  --ios-red: #ef4444;
+  --ios-orange: #f59e0b;
+  --ios-yellow: #eab308;
+  --ios-indigo: #818cf8;
+  --ios-gray: #94a3b8;
 
-  --label: #ffffff;
-  --label-2: rgba(235, 235, 245, 0.6);
-  --label-3: rgba(235, 235, 245, 0.3);
-  --label-4: rgba(235, 235, 245, 0.16);
-  --separator: rgba(84, 84, 88, 0.65);
-  --separator-opaque: #38383a;
-  --fill: rgba(120, 120, 128, 0.36);
-  --fill-2: rgba(120, 120, 128, 0.32);
-  --fill-3: rgba(118, 118, 128, 0.24);
-  --fill-4: rgba(118, 118, 128, 0.18);
+  --label: #f1f5f9;
+  --label-2: #a3b1c6;
+  --label-3: #8b9bb4;
+  --label-4: rgba(148, 163, 184, 0.22);
+  --separator: rgba(148, 163, 184, 0.16);
+  --separator-opaque: #1e293b;
+  --fill: rgba(148, 163, 184, 0.24);
+  --fill-2: rgba(148, 163, 184, 0.18);
+  --fill-3: rgba(148, 163, 184, 0.12);
+  --fill-4: rgba(148, 163, 184, 0.075);
 
-  --bg-system: #000000;
-  --bg-grouped: #000000;
-  --bg-grouped-2: #1c1c1e;
-  --bg-grouped-3: #2c2c2e;
-  --glass-bg: rgba(0, 0, 0, 0.82);
-  --glass-grouped-bg: rgba(0, 0, 0, 0.82);
-  --glass-bg-strong: rgba(28, 28, 30, 0.88);
-  --glass-hairline: rgba(255, 255, 255, 0.1);
-  --menu-bg: rgba(34, 34, 38, 0.94);
-  --sheet-shadow: 0 -8px 40px rgba(0, 0, 0, 0.6);
-  --pop-shadow: 0 12px 48px rgba(0, 0, 0, 0.6), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --bg-system: #0b0e14;
+  --bg-grouped: #0b0e14;
+  --bg-grouped-2: #131822;
+  --bg-grouped-3: #1b2230;
+  --glass-bg: rgba(11, 14, 20, 0.88);
+  --glass-grouped-bg: rgba(11, 14, 20, 0.9);
+  --glass-bg-strong: rgba(19, 24, 34, 0.93);
+  --glass-hairline: rgba(255, 255, 255, 0.08);
+  --menu-bg: rgba(19, 24, 34, 0.96);
+  --sheet-shadow: 0 -8px 40px rgba(0, 0, 0, 0.55);
+  --pop-shadow: 0 12px 48px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.36);
 
-  --bg-elevated: #1c1c1e;
-  --text-tertiary: rgba(235, 235, 245, 0.42);
-  --border-subtle: rgba(84, 84, 88, 0.42);
-  --accent-soft: rgba(10, 132, 255, 0.18);
+  --bg-elevated: #131822;
+  --text-tertiary: #94a3b8;
+  --border-subtle: rgba(148, 163, 184, 0.16);
+  --border-strong: rgba(148, 163, 184, 0.24);
+  --accent-soft: rgba(59, 130, 246, 0.18);
   --user-bubble-text: #ffffff;
-  --code-bg: #1c1c1e;
-  --inline-code-bg: rgba(118, 118, 128, 0.28);
+  --code-bg: #111620;
+  --inline-code-bg: rgba(148, 163, 184, 0.16);
   color-scheme: dark;
 }
 
@@ -363,10 +364,10 @@ button {
   }
 }
 
-/* Markdown styling */
+/* Markdown styling (Direction A comfortable editorial reading hierarchy) */
 .md-body {
-  font-size: 15.5px;
-  line-height: 1.7;
+  font-size: 16px;
+  line-height: 1.72;
   overflow-wrap: anywhere;
   word-break: break-word;
   min-width: 0;
@@ -374,7 +375,8 @@ button {
   color: var(--label);
 }
 .md-body p {
-  margin: 0.65em 0;
+  margin: 0.68em 0;
+  text-wrap: pretty;
 }
 .md-body p:first-child {
   margin-top: 0;
@@ -388,10 +390,10 @@ button {
  * look exactly like one block.
  */
 .md-split > .md-body:not(:first-child) > p:first-child {
-  margin-top: 0.65em;
+  margin-top: 0.68em;
 }
 .md-split > .md-body:not(:last-child) > p:last-child {
-  margin-bottom: 0.65em;
+  margin-bottom: 0.68em;
 }
 /* While a reply is still arriving, a caret blinks after its last line. */
 .md-streaming > .md-body:last-child > :last-child::after {
@@ -407,6 +409,7 @@ button {
 }
 /* Not inside a code block, a table or a list: there the caret would sit in the wrong box. */
 .md-streaming > .md-body:last-child > pre:last-child::after,
+.md-streaming > .md-body:last-child > .md-code-wrap:last-child::after,
 .md-streaming > .md-body:last-child > .md-table-scroll:last-child::after {
   display: block;
   margin: 6px 0 0;
@@ -428,19 +431,27 @@ button {
 .md-body h2,
 .md-body h3,
 .md-body h4 {
-  font-weight: 650;
-  margin: 1.1em 0 0.45em;
+  font-weight: 700;
+  margin: 1.2em 0 0.45em;
   line-height: 1.35;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+.md-body h1:first-child,
+.md-body h2:first-child,
+.md-body h3:first-child,
+.md-body h4:first-child {
+  margin-top: 0.2em;
 }
 .md-body h1 {
-  font-size: 1.3em;
+  font-size: 1.32em;
 }
 .md-body h2 {
   font-size: 1.18em;
 }
 .md-body h3,
 .md-body h4 {
-  font-size: 1.05em;
+  font-size: 1.06em;
 }
 .md-body hr {
   border: none;
@@ -476,10 +487,36 @@ button {
   padding: 0.12em 0.36em;
   border-radius: 5px;
 }
+.md-body .md-code-wrap {
+  margin: 0.75em 0;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.md-body .md-code-header {
+  height: 30px;
+  padding: 0 11px;
+  background: var(--fill-4);
+  border-bottom: 0.5px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--label-2);
+  user-select: none;
+}
+.md-body .md-code-wrap pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
 .md-body pre {
-  margin: 0.65em 0;
+  margin: 0.75em 0;
   padding: 0.75em 0.9em;
-  border-radius: 10px;
+  border-radius: 11px;
   border: 1px solid var(--border-subtle);
   background: var(--code-bg);
   overflow-x: auto;

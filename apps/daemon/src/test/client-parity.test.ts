@@ -930,6 +930,99 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
         "utf8"
       );
       assert.equal(priv.prepareInteractivePrompt(sidLegacyQa, "A1: 同意"), "A1: 同意");
+
+      // Side-question (/btw) dual-end discovery:
+      // 1) Child /btw sessions (both PWA metaStore and Desktop annotations.pbtxt) attach to parent.sideQuestions
+      // 2) Orphan /btw sessions without parentSessionId remain visible directly in session.list
+      // 3) session.search finds /btw side questions by full-text content
+      const sidChildPwa = "81818181-8181-4818-8818-818181818181";
+      const sidChildAnn = "82828282-8282-4828-8828-828282828282";
+      const sidOrphanBtw = "83838383-8383-4838-8838-838383838383";
+
+      const annDir = path.join(path.dirname(brainDir), "annotations");
+      fs.mkdirSync(annDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(annDir, `${sidClean}.pbtxt`),
+        `side_question_cascade_ids: "${sidChildAnn}"\nside_question_titles: { key: "${sidChildAnn}" value: "桌面旁路：缓存过期策略" }\n`,
+        "utf8"
+      );
+      priv.metaStore.update(sidChildPwa, {
+        isSideQuestion: true,
+        parentSessionId: sidClean,
+        customTitle: "旁路：队列并发锁检查",
+        projectPath: projDir,
+        codexUpdatedAt: "2026-12-13T04:00:00.000Z"
+      });
+      priv.codexTranscripts.appendItems(sidChildPwa, [
+        {
+          id: "u1",
+          role: "user",
+          content: "旁路检查 unique-btw-keyword-7788 是否线程安全",
+          createdAt: "2026-12-13T04:00:00.000Z"
+        }
+      ]);
+      priv.metaStore.update(sidOrphanBtw, {
+        isSideQuestion: true,
+        customTitle: "旁路：独立草稿快问",
+        projectPath: projDir,
+        codexUpdatedAt: "2026-12-13T04:05:00.000Z"
+      });
+      priv.codexTranscripts.appendItems(sidOrphanBtw, [
+        {
+          id: "u-orphan",
+          role: "user",
+          content: "独立草稿旁路问题",
+          createdAt: "2026-12-13T04:05:00.000Z"
+        }
+      ]);
+
+      const listed = (await priv.dispatchRpc("session.list", {})) as {
+        sessions: Array<{
+          sessionId: string;
+          title: string;
+          sideQuestions?: Array<{ conversationId: string; title: string; running: boolean }>;
+        }>;
+      };
+      const parentSummary = listed.sessions.find((s) => s.sessionId === sidClean);
+      assert.ok(parentSummary, "parent session should be in session.list");
+      assert.equal(parentSummary.sideQuestions?.length, 2);
+      assert.deepEqual(
+        new Set(parentSummary.sideQuestions?.map((sq) => sq.conversationId)),
+        new Set([sidChildPwa, sidChildAnn])
+      );
+      assert.equal(
+        listed.sessions.some((s) => s.sessionId === sidChildPwa),
+        false,
+        "attached child side question should be nested under parent, not duplicated top-level"
+      );
+      assert.equal(
+        listed.sessions.some((s) => s.sessionId === sidOrphanBtw),
+        true,
+        "orphan /btw side question without parentSessionId must remain visible in session.list"
+      );
+
+      const searched = (await priv.dispatchRpc("session.search", {
+        query: "unique-btw-keyword-7788"
+      })) as {
+        sessions: Array<{ sessionId: string; title: string }>;
+        snippets: Record<string, string>;
+      };
+      assert.equal(
+        searched.sessions.some((s) => s.sessionId === sidChildPwa),
+        true,
+        "session.search must be able to recover /btw side question transcripts"
+      );
+
+      const searchedByAnnTitle = (await priv.dispatchRpc("session.search", {
+        query: "缓存过期策略"
+      })) as {
+        sessions: Array<{ sessionId: string; title: string }>;
+      };
+      assert.equal(
+        searchedByAnnTitle.sessions.some((s) => s.sessionId === sidChildAnn),
+        true,
+        "session.search must recover attached Desktop side questions by title match"
+      );
     } finally {
       await runtime.stop();
     }

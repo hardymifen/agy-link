@@ -10,6 +10,7 @@ import {
   Ellipsis,
   Folder,
   FolderPlus,
+  GitBranch,
   Loader2,
   Mail,
   MailOpen,
@@ -35,6 +36,7 @@ import {
   IOSSheet,
   ListRow,
   ListSection,
+  SegmentedControl,
   SheetTextButton,
   SwipeableRow,
   cx,
@@ -88,6 +90,12 @@ interface SessionDrawerProps {
   relayConnected?: boolean;
   /** Conversations with an approval request that is waiting for an answer. */
   pendingApprovalSessionIds?: ReadonlySet<string>;
+  /** Opens a child /btw side-question conversation directly. */
+  onSelectSideQuestion?: (
+    sideQuestionId: string,
+    title: string,
+    parentSession: SessionSummary
+  ) => void;
 }
 
 type FilterTab = "all" | "unread" | "starred" | "archived";
@@ -164,8 +172,9 @@ interface SessionRowProps {
   needsApproval: boolean;
   searchSnippet?: string;
   highlighted: boolean;
-  hoverOnlyMore: boolean;
+  showTopHairline?: boolean;
   onOpen: () => void;
+  onOpenSideQuestion?: (sideQuestionId: string, title: string) => void;
   onOpenMenu: (anchor: MenuAnchor, align: "left" | "right") => void;
   onToggleUnread: () => void;
   onTogglePin: () => void;
@@ -179,14 +188,16 @@ function SessionRow({
   needsApproval,
   searchSnippet,
   highlighted,
-  hoverOnlyMore,
+  showTopHairline = false,
   onOpen,
+  onOpenSideQuestion,
   onOpenMenu,
   onToggleUnread,
   onTogglePin,
   onToggleArchive,
   onRequestDelete
 }: SessionRowProps) {
+  const [sideExpanded, setSideExpanded] = useState(false);
   const longPress = useLongPress((pos) => onOpenMenu({ x: pos.x, y: pos.y, bottom: pos.y + 4 }, menuAlignFor(pos.x)));
   const { consumeClick, ...pressHandlers } = longPress;
 
@@ -231,154 +242,222 @@ function SessionRow({
 
   const subCount = s.activeSubagentCount ?? 0;
   const taskCount = s.activeTaskCount ?? 0;
-  const hasBackgroundActivity = subCount > 0 || taskCount > 0;
-  const secondary: ReactNode[] = [];
+  const sideList = s.sideQuestions ?? [];
+  const runningSideCount = sideList.filter((sq) => sq.running).length;
+  const hasBackgroundActivity = subCount > 0 || taskCount > 0 || runningSideCount > 0;
+
+  let subtitleNode: ReactNode = null;
   if (needsApproval) {
-    secondary.push(
-      <span key="perm" className="text-[var(--ios-orange)] font-semibold">
-        等你批准
+    subtitleNode = (
+      <span className="text-[var(--ios-orange)] font-semibold">
+        等待你核准操作
       </span>
     );
-  }
-  if (s.running) {
-    secondary.push(
-      <span key="run" className="text-[var(--ios-green)] font-medium">
-        运行中
+  } else if (searchSnippet) {
+    subtitleNode = (
+      <span className="text-[var(--ios-blue)]">
+        {searchSnippet}
       </span>
     );
-  }
-  if (subCount > 0) {
-    secondary.push(
-      <span
-        key="sub"
-        className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full bg-[rgba(88,86,214,0.14)] dark:bg-[rgba(94,92,230,0.25)] text-[var(--ios-indigo)] font-semibold text-[11px] leading-[15px]"
-      >
-        <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-indigo)] animate-pulse" />
-        {subCount} 个子代理运行中
+  } else if (subCount > 0) {
+    subtitleNode = (
+      <span className="text-[var(--ios-indigo)] font-medium">
+        {s.running ? "运行中 · " : ""}
+        {subCount} 个子助手协同中
       </span>
     );
-  }
-  if (taskCount > 0) {
-    secondary.push(
-      <span key="task" className="text-[var(--ios-blue)] font-medium">
-        {taskCount} 后台任务
+  } else if (s.running) {
+    subtitleNode = (
+      <span className="text-[var(--ios-green)] font-medium">
+        正在生成回复{taskCount > 0 ? ` · ${taskCount} 项后台任务` : ""}
       </span>
     );
+  } else if (runningSideCount > 0) {
+    subtitleNode = (
+      <span className="text-[var(--ios-indigo)] font-medium">
+        {runningSideCount} 条旁路对话正在作答…
+      </span>
+    );
+  } else if (taskCount > 0) {
+    subtitleNode = (
+      <span className="text-[var(--ios-blue)] font-medium">
+        {taskCount} 项后台任务运行中
+      </span>
+    );
+  } else if (s.meta.isSideQuestion) {
+    subtitleNode = <span>旁路分支对话</span>;
+  } else if (s.isCliTemp) {
+    subtitleNode = <span>CLI 临时会话</span>;
+  } else if (sideList.length > 0) {
+    subtitleNode = <span>含 {sideList.length} 条旁路分支对话</span>;
+  } else if (s.meta.turnCount && s.meta.turnCount > 0) {
+    subtitleNode = <span className="tabular-nums">共 {s.meta.turnCount} 轮对话</span>;
   }
-  secondary.push(
-    <span key="time" className="tabular-nums">
-      {formatListTime(s.updatedAt)}
-    </span>
-  );
-  if (s.isCliTemp) secondary.push(<span key="cli">CLI 临时会话</span>);
-  const tail = pathTail(s.cwd || s.projectPath);
-  if (tail) secondary.push(<span key="path">{tail}</span>);
-  const tok = formatTokens(s.meta.totalTokens);
-  if (tok) secondary.push(<span key="tok" className="tabular-nums">{tok}</span>);
 
   return (
-    <SwipeableRow leadingActions={leading} trailingActions={trailing} className="rounded-xl">
-      <div
-        role="button"
-        tabIndex={0}
-        aria-current={highlighted ? "true" : undefined}
-        {...pressHandlers}
-        onClick={() => {
-          if (consumeClick()) return;
-          onOpen();
-        }}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
+    <div className="relative">
+      {showTopHairline && !highlighted && (
+        <div className="ios-sep ml-[30px] mr-3" aria-hidden />
+      )}
+      <SwipeableRow leadingActions={leading} trailingActions={trailing}>
+        <div
+          role="button"
+          tabIndex={0}
+          aria-current={highlighted ? "true" : undefined}
+          {...pressHandlers}
+          onClick={() => {
+            if (consumeClick()) return;
             onOpen();
-          }
-        }}
-        className={cx(
-          "group relative flex items-center min-h-[56px] rounded-xl select-none cursor-default outline-none transition-colors",
-          "focus-visible:bg-[var(--fill-4)]",
-          highlighted ? "bg-[var(--accent-soft)]" : "ios-row-press"
-        )}
-        style={{ WebkitTouchCallout: "none" }}
-      >
-        {/* Leading status slot: one small mark per row, in a fixed column */}
-        <span className="w-[26px] shrink-0 flex items-center justify-center" aria-hidden>
-          {needsApproval ? (
-            <ShieldAlert className="w-[15px] h-[15px] text-[var(--ios-orange)]" strokeWidth={2.4} />
-          ) : s.running ? (
-            <span className="w-2 h-2 rounded-full bg-[var(--ios-green)] animate-pulse" />
-          ) : unread ? (
-            <span className="w-2 h-2 rounded-full bg-[var(--ios-blue)]" />
-          ) : hasBackgroundActivity ? (
-            <span className="w-2 h-2 rounded-full bg-[var(--ios-indigo)] animate-pulse" />
-          ) : null}
-        </span>
+          }}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onOpen();
+            }
+          }}
+          className={cx(
+            "group relative flex items-center min-h-[54px] select-none cursor-default outline-none transition-colors pr-2.5",
+            "focus-visible:bg-[var(--fill-4)]",
+            highlighted ? "bg-[var(--accent-soft)]" : "bg-[var(--bg-grouped-2)] ios-row-press"
+          )}
+          style={{ WebkitTouchCallout: "none" }}
+        >
+          {/* Persistent active selection bar (independent of running/approval state) */}
+          {highlighted && (
+            <span
+              aria-hidden
+              className="absolute left-0 top-2.5 bottom-2.5 w-[3.5px] rounded-r-full bg-[var(--ios-blue)]"
+            />
+          )}
 
-        <span className="flex-1 min-w-0 flex items-center gap-0.5 py-2 pr-1">
-          <span className="flex-1 min-w-0">
-            <span className="flex items-center gap-1.5 min-w-0">
-              <span
-                className={cx(
-                  "min-w-0 truncate text-[15.5px] leading-[21px] text-[var(--label)]",
-                  unread ? "font-semibold" : "font-normal"
-                )}
-              >
-                {s.title}
-              </span>
-              {s.meta.pinned && (
-                <Pin
-                  className="w-[12px] h-[12px] text-[var(--label-3)] -rotate-45 shrink-0"
-                  strokeWidth={2.4}
-                  aria-label="已置顶"
-                />
-              )}
-              {s.meta.starred && (
-                <Star
-                  className="w-[12px] h-[12px] text-[var(--ios-orange)] shrink-0"
-                  fill="currentColor"
-                  strokeWidth={2}
-                  aria-label="已收藏"
-                />
-              )}
-            </span>
-            {searchSnippet && (
-              <span className="mt-[1px] block text-[12.5px] leading-[17px] text-[var(--ios-blue)] line-clamp-1">
-                {searchSnippet}
-              </span>
-            )}
-            <span className="mt-[1px] flex items-center min-w-0 text-[12.5px] leading-[17px] text-[var(--label-2)]">
-              <span className="truncate">
-                {secondary.map((node, i) => (
-                  <span key={i}>
-                    {i > 0 && <span className="text-[var(--label-3)]"> · </span>}
-                    {node}
-                  </span>
-                ))}
-              </span>
-            </span>
+          {/* Leading status / current-location mark */}
+          <span className="w-[28px] shrink-0 flex items-center justify-center" aria-hidden>
+            {needsApproval ? (
+              <ShieldAlert className="w-[15px] h-[15px] text-[var(--ios-orange)]" strokeWidth={2.4} />
+            ) : s.running ? (
+              <span className="w-2 h-2 rounded-full bg-[var(--ios-green)] animate-pulse" />
+            ) : unread ? (
+              <span className="w-2 h-2 rounded-full bg-[var(--ios-blue)]" />
+            ) : hasBackgroundActivity ? (
+              <span className="w-2 h-2 rounded-full bg-[var(--ios-indigo)] animate-pulse" />
+            ) : highlighted ? (
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-blue)]" />
+            ) : null}
           </span>
 
-          <button
-            type="button"
-            aria-label="会话操作"
-            title="会话操作"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              const r = e.currentTarget.getBoundingClientRect();
-              onOpenMenu({ x: r.right, y: r.top, bottom: r.bottom + 4 }, "right");
-            }}
-            className={cx(
-              "ios-press shrink-0 w-10 h-10 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)]",
-              hoverOnlyMore &&
-                "[@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
-            )}
-          >
-            <Ellipsis className="w-[18px] h-[18px]" strokeWidth={2.2} />
-          </button>
-        </span>
-      </div>
-    </SwipeableRow>
+          <span className="flex-1 min-w-0 flex items-center gap-1 py-2">
+            <span className="flex-1 min-w-0">
+              <span className="flex items-baseline justify-between gap-2 min-w-0">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className={cx(
+                      "min-w-0 truncate text-[15.5px] leading-[21px] text-[var(--label)]",
+                      unread || needsApproval || highlighted ? "font-semibold" : "font-medium"
+                    )}
+                  >
+                    {s.title}
+                  </span>
+                  {s.meta.pinned && (
+                    <Pin
+                      className="w-[12px] h-[12px] text-[var(--label-2)] -rotate-45 shrink-0"
+                      strokeWidth={2.3}
+                      aria-label="已置顶"
+                    />
+                  )}
+                  {s.meta.starred && (
+                    <Star
+                      className="w-[12px] h-[12px] text-[var(--ios-orange)] shrink-0"
+                      fill="currentColor"
+                      strokeWidth={2}
+                      aria-label="已收藏"
+                    />
+                  )}
+                </span>
+                <span
+                  className={cx(
+                    "shrink-0 text-[12px] leading-[16px] tabular-nums",
+                    highlighted ? "text-[var(--ios-blue)] font-semibold" : "text-[var(--label-3)]"
+                  )}
+                >
+                  {formatListTime(s.updatedAt)}
+                </span>
+              </span>
+
+              {(subtitleNode || sideList.length > 0) && (
+                <span className="mt-[2px] flex items-center justify-between gap-2 min-w-0 text-[13px] leading-[18px] text-[var(--label-2)]">
+                  <span className="truncate min-w-0">{subtitleNode}</span>
+                  {sideList.length > 0 && (
+                    <button
+                      type="button"
+                      aria-expanded={sideExpanded}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSideExpanded((v) => !v);
+                      }}
+                      className="ios-press shrink-0 inline-flex items-center gap-1 h-[20px] px-1.5 rounded-full bg-[rgba(79,70,229,0.10)] dark:bg-[rgba(129,140,248,0.16)] text-[var(--ios-indigo)] text-[11.5px] font-semibold"
+                    >
+                      <GitBranch className="w-3 h-3 shrink-0" strokeWidth={2.2} />
+                      <span className="tabular-nums">旁路 {sideList.length}</span>
+                    </button>
+                  )}
+                </span>
+              )}
+            </span>
+
+            <button
+              type="button"
+              aria-label="会话操作"
+              title="会话操作"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                const r = e.currentTarget.getBoundingClientRect();
+                onOpenMenu({ x: r.right, y: r.top, bottom: r.bottom + 4 }, "right");
+              }}
+              className={cx(
+                "ios-press shrink-0 w-8 h-8 rounded-full hidden [@media(hover:hover)]:flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)]",
+                "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+              )}
+            >
+              <Ellipsis className="w-[17px] h-[17px]" strokeWidth={2.2} />
+            </button>
+          </span>
+        </div>
+      </SwipeableRow>
+
+      {sideExpanded && sideList.length > 0 && (
+        <div className="pl-[28px] pr-2.5 pb-2 pt-0.5 bg-[var(--bg-grouped-2)] space-y-1 ios-anim-fade">
+          {sideList.map((sq) => (
+            <button
+              key={sq.conversationId}
+              type="button"
+              onClick={() => onOpenSideQuestion?.(sq.conversationId, sq.title)}
+              className="ios-press w-full min-h-[34px] px-2.5 py-1 rounded-[9px] bg-[var(--fill-4)] flex items-center justify-between gap-2 text-left"
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                <GitBranch className="w-3.5 h-3.5 shrink-0 text-[var(--ios-indigo)]" strokeWidth={2.1} />
+                <span className="truncate text-[13px] font-medium text-[var(--label)]">
+                  {sq.title || "旁路对话"}
+                </span>
+              </span>
+              <span className="shrink-0 flex items-center gap-1 text-[11.5px] text-[var(--label-3)] tabular-nums">
+                {sq.running ? (
+                  <span className="inline-flex items-center gap-1 text-[var(--ios-green)] font-semibold">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-green)] animate-pulse" />
+                    作答中
+                  </span>
+                ) : sq.updatedAt ? (
+                  formatListTime(sq.updatedAt)
+                ) : null}
+                <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.2} />
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -412,7 +491,8 @@ export function SessionDrawer({
   deviceName = null,
   deviceOnline,
   relayConnected,
-  pendingApprovalSessionIds
+  pendingApprovalSessionIds,
+  onSelectSideQuestion
 }: SessionDrawerProps) {
   const effectiveReadingId =
     readingSessionId !== undefined ? readingSessionId : activeSessionId;
@@ -623,6 +703,11 @@ export function SessionDrawer({
         (s.projectName ?? "").toLowerCase().includes(q) ||
         s.cwd.toLowerCase().includes(q) ||
         s.sessionId.toLowerCase().includes(q) ||
+        (s.sideQuestions ?? []).some(
+          (sq) =>
+            sq.title.toLowerCase().includes(q) ||
+            sq.conversationId.toLowerCase().includes(q)
+        ) ||
         Boolean(remoteMatchedIds?.has(s.sessionId))
       );
     });
@@ -646,6 +731,9 @@ export function SessionDrawer({
       ).length,
     [sessions, activeSessionId, effectiveReadingId]
   );
+
+  const projectRankRef = useRef<Map<string, number>>(new Map());
+  const defaultExpandedKeysRef = useRef<Set<string> | null>(null);
 
   const groups = useMemo<ProjectGroup[]>(() => {
     const map = new Map<string, ProjectGroup>();
@@ -688,20 +776,43 @@ export function SessionDrawer({
         return b.updatedAt.localeCompare(a.updatedAt);
       });
     }
-    list.sort((a, b) => {
-      if (a.hasRunning !== b.hasRunning) return a.hasRunning ? -1 : 1;
-      if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
-      return b.latestAt.localeCompare(a.latestAt);
-    });
-    return list;
-  }, [filtered, defaultCwd, effectiveReadingId]);
 
-  // Auto-expand active project + top 3 projects by default
+    // Seed stable spatial project ranks once from initial recency so background turns
+    // in other projects never cause project cards to jump or auto-collapse/expand.
+    const unranked = list.filter((g) => !projectRankRef.current.has(g.key));
+    if (unranked.length > 0) {
+      unranked.sort((a, b) => {
+        if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
+        return b.latestAt.localeCompare(a.latestAt);
+      });
+      let nextRank = projectRankRef.current.size;
+      for (const g of unranked) {
+        projectRankRef.current.set(g.key, nextRank++);
+      }
+    }
+
+    list.sort((a, b) => {
+      if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
+      const rankA = projectRankRef.current.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+      const rankB = projectRankRef.current.get(b.key) ?? Number.MAX_SAFE_INTEGER;
+      return rankA - rankB;
+    });
+
+    if (!defaultExpandedKeysRef.current && list.length > 0 && !query.trim()) {
+      defaultExpandedKeysRef.current = new Set(list.slice(0, 3).map((g) => g.key));
+    }
+    return list;
+  }, [filtered, defaultCwd, effectiveReadingId, query]);
+
+  // Auto-expand active project + initial top-3 projects stably
   const isGroupExpanded = (g: ProjectGroup, idx: number): boolean => {
     if (query.trim()) return true;
     if (g.key in expandedGroups) return expandedGroups[g.key];
     const containsActive = g.sessions.some((s) => s.sessionId === activeSessionId);
     if (containsActive) return true;
+    if (defaultExpandedKeysRef.current) {
+      return defaultExpandedKeysRef.current.has(g.key);
+    }
     return idx < 3;
   };
 
@@ -923,7 +1034,7 @@ export function SessionDrawer({
       )}
       style={{ paddingTop: isSidebar ? undefined : "env(safe-area-inset-top, 0px)" }}
     >
-      <div className="h-12 pl-4 pr-1.5 flex items-center gap-1">
+      <div className="h-12 pl-4 pr-2.5 flex items-center gap-1.5">
         {onOpenDevices ? (
           <button
             type="button"
@@ -937,73 +1048,69 @@ export function SessionDrawer({
         ) : (
           <h2 className="flex-1 min-w-0 flex items-center gap-2">{deviceIdentity}</h2>
         )}
+
+        <button
+          type="button"
+          onClick={() => setProjectPickerOpen(true)}
+          disabled={creatingProject !== null}
+          aria-label="新建到项目…"
+          title="新建到项目…"
+          className="ios-press w-9 h-9 rounded-full bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[var(--label-2)] flex items-center justify-center shrink-0 disabled:opacity-40"
+        >
+          <FolderPlus className="w-[17px] h-[17px]" strokeWidth={1.95} />
+        </button>
+
         {onOpenDevices && (
           <button
             type="button"
             onClick={onOpenDevices}
             aria-label="电脑与设置"
             title="电脑与设置"
-            className={iconButton}
+            className="ios-press w-9 h-9 rounded-full bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[var(--label-2)] flex items-center justify-center shrink-0"
           >
-            <Settings className="w-[20px] h-[20px]" strokeWidth={1.9} />
+            <Settings className="w-[17px] h-[17px]" strokeWidth={1.95} />
           </button>
         )}
+
+        <button
+          type="button"
+          aria-label="新建对话"
+          title="新建对话（长按选择项目）"
+          disabled={creatingProject !== null}
+          {...composeLongPress.handlers}
+          onClick={() => {
+            if (composeLongPress.consumeClick()) return;
+            handleCompose();
+          }}
+          className="ios-press h-9 px-3 rounded-full bg-[var(--ios-blue-fill)] text-white text-[13.5px] font-semibold flex items-center justify-center gap-1.5 shrink-0 shadow-[0_2px_8px_rgba(37,99,235,0.24)] disabled:opacity-45"
+          style={{ WebkitTouchCallout: "none" }}
+        >
+          {creatingProject !== null ? (
+            <Loader2 className="w-[15px] h-[15px] animate-spin" />
+          ) : (
+            <SquarePen className="w-[14.5px] h-[14.5px]" strokeWidth={2.2} />
+          )}
+          <span>新对话</span>
+        </button>
+
         {isOverlay && (
           <button type="button" onClick={onClose} aria-label="关闭" title="关闭" className={iconButton}>
-            <X className="w-[21px] h-[21px]" strokeWidth={2} />
+            <X className="w-[20px] h-[20px]" strokeWidth={2} />
           </button>
         )}
       </div>
     </header>
   );
 
-  // The one thing most visits are for gets the one full-width button. A tap starts a
-  // conversation in the current project; a long press, or the folder button beside it,
-  // chooses the project first.
-  const newConversation = (
-    <div className={cx("flex items-center gap-2 pt-1 pb-3", px)}>
-      <button
-        type="button"
-        aria-label="新建对话"
-        title="新建对话（长按选择项目）"
-        disabled={creatingProject !== null}
-        {...composeLongPress.handlers}
-        onClick={() => {
-          if (composeLongPress.consumeClick()) return;
-          handleCompose();
-        }}
-        className="ios-press flex-1 min-w-0 h-11 rounded-xl bg-[var(--label)] text-[var(--bg-system)] text-[15.5px] font-semibold flex items-center justify-center gap-2 disabled:opacity-45"
-        style={{ WebkitTouchCallout: "none" }}
-      >
-        {creatingProject !== null ? (
-          <Loader2 className="w-[18px] h-[18px] animate-spin" />
-        ) : (
-          <SquarePen className="w-[18px] h-[18px]" strokeWidth={2.1} />
-        )}
-        新建对话
-      </button>
-      <button
-        type="button"
-        onClick={() => setProjectPickerOpen(true)}
-        disabled={creatingProject !== null}
-        aria-label="新建到项目…"
-        title="新建到项目…"
-        className="ios-press w-11 h-11 rounded-xl bg-[var(--fill-3)] text-[var(--label)] flex items-center justify-center shrink-0 disabled:opacity-40"
-      >
-        <FolderPlus className="w-[19px] h-[19px]" strokeWidth={2} />
-      </button>
-    </div>
-  );
-
   /* ---------------- list content ---------------- */
-  const sectionMx = isSidebar ? "mx-1.5" : "mx-2";
+  const sectionMx = isSidebar ? "mx-2.5" : "mx-3.5";
   const hasQuery = Boolean(query.trim());
   const showSearchCancel = !isSidebar && (searchFocused || hasQuery);
 
   const searchField = (
-    <div className={cx("flex items-center gap-2 pb-2.5", px)}>
-      <label className="flex-1 min-w-0 h-10 rounded-xl bg-[var(--fill-3)] flex items-center gap-1.5 pl-2.5 pr-1 cursor-text focus-within:ring-2 focus-within:ring-[var(--ios-blue)]">
-        <Search className="w-[17px] h-[17px] text-[var(--label-2)] shrink-0" strokeWidth={2.2} />
+    <div className={cx("flex items-center gap-2 pt-1 pb-2", px)}>
+      <label className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--fill-3)] flex items-center gap-1.5 pl-2.5 pr-1 cursor-text focus-within:ring-2 focus-within:ring-[var(--ios-blue)]">
+        <Search className="w-[16px] h-[16px] text-[var(--label-2)] shrink-0" strokeWidth={2.1} />
         <input
           ref={searchRef}
           type="search"
@@ -1025,8 +1132,8 @@ export function SessionDrawer({
             onClick={() => setQuery("")}
             className="w-7 h-7 flex items-center justify-center shrink-0"
           >
-            <span className="w-[17px] h-[17px] rounded-full bg-[var(--label-3)] flex items-center justify-center">
-              <X className="w-[11px] h-[11px] text-[var(--bg-grouped-2)]" strokeWidth={3.2} />
+            <span className="w-[16px] h-[16px] rounded-full bg-[var(--label-3)] flex items-center justify-center">
+              <X className="w-[10px] h-[10px] text-[var(--bg-grouped-2)]" strokeWidth={3.2} />
             </span>
           </button>
         )}
@@ -1040,7 +1147,7 @@ export function SessionDrawer({
             searchRef.current?.blur();
             setSearchFocused(false);
           }}
-          className="ios-press h-9 pl-1 ios-body text-[var(--ios-blue)] shrink-0 ios-anim-fade"
+          className="ios-press h-9 pl-1 text-[15px] text-[var(--ios-blue)] shrink-0 ios-anim-fade"
         >
           取消
         </button>
@@ -1055,37 +1162,13 @@ export function SessionDrawer({
     { value: "archived", label: "归档" }
   ];
   const filterControl = (
-    <div className={cx("flex gap-1.5 pb-2.5", px)} role="tablist" aria-label="筛选">
-      {filterOptions.map((f) => {
-        const on = tab === f.value;
-        return (
-          <button
-            key={f.value}
-            type="button"
-            role="tab"
-            aria-selected={on}
-            onClick={() => setTab(f.value)}
-            className={cx(
-              "ios-press h-9 px-3.5 rounded-full inline-flex items-center gap-1 text-[14px] whitespace-nowrap transition-colors",
-              on
-                ? "bg-[var(--ios-blue)] text-white font-semibold"
-                : "bg-[var(--fill-3)] text-[var(--label-2)]"
-            )}
-          >
-            {f.label}
-            {f.badge ? (
-              <span
-                className={cx(
-                  "min-w-[18px] h-[18px] px-1 rounded-full text-[12px] leading-[18px] font-semibold text-center tabular-nums",
-                  on ? "bg-white/25 text-white" : "bg-[var(--ios-blue)] text-white"
-                )}
-              >
-                {f.badge > 99 ? "99+" : f.badge}
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
+    <div className={cx("pb-2.5", px)}>
+      <SegmentedControl<FilterTab>
+        size="sm"
+        options={filterOptions}
+        value={tab}
+        onChange={setTab}
+      />
     </div>
   );
 
@@ -1177,35 +1260,36 @@ export function SessionDrawer({
     const showFoldRow = canFoldSessions && (!isShowingAll ? hiddenSessions.length > 0 : true);
 
     return (
-      <section key={g.key} className={cx(sectionMx, gIdx === 0 ? "mt-1" : expanded ? "mt-3" : "mt-0")}>
-        <div className="flex items-center h-10">
+      <section key={g.key} className={cx(sectionMx, gIdx === 0 ? "mt-0.5" : "mt-3.5")}>
+        <div className="flex items-center h-8 px-1.5 mb-1">
           <button
             type="button"
             onClick={() => toggleGroup(g.key, expanded)}
             aria-expanded={expanded}
             title={g.cwd}
-            className="flex-1 min-w-0 h-full pl-2.5 flex items-center gap-1.5 text-left"
+            className="flex-1 min-w-0 h-full flex items-center gap-1.5 text-left"
           >
-            <span className="truncate text-[13px] leading-[18px] font-semibold text-[var(--label)]">
+            <Folder className="w-[13.5px] h-[13.5px] text-[var(--label-2)] shrink-0" strokeWidth={2} />
+            <span className="truncate text-[13px] leading-[18px] font-semibold text-[var(--label-2)]">
               {g.name}
             </span>
             {g.hasRunning ? (
               <span
                 aria-label="有对话运行中"
-                className="w-[7px] h-[7px] rounded-full bg-[var(--ios-green)] animate-pulse shrink-0"
+                className="w-[6px] h-[6px] rounded-full bg-[var(--ios-green)] animate-pulse shrink-0"
               />
             ) : g.hasUnread ? (
-              <span aria-label="有未读" className="w-[7px] h-[7px] rounded-full bg-[var(--ios-blue)] shrink-0" />
+              <span aria-label="有未读" className="w-[6px] h-[6px] rounded-full bg-[var(--ios-blue)] shrink-0" />
             ) : null}
-            <span className="ios-footnote text-[var(--label-3)] tabular-nums shrink-0">
+            <span className="text-[12px] text-[var(--label-3)] tabular-nums shrink-0">
               {g.sessions.length}
             </span>
             <ChevronDown
               className={cx(
-                "ml-auto w-[16px] h-[16px] text-[var(--label-3)] shrink-0 transition-transform duration-200",
+                "ml-auto w-[15px] h-[15px] text-[var(--label-2)] shrink-0 transition-transform duration-200",
                 !expanded && "-rotate-90"
               )}
-              strokeWidth={2.4}
+              strokeWidth={2.2}
             />
           </button>
           <button
@@ -1214,20 +1298,21 @@ export function SessionDrawer({
             aria-label={`在「${g.name}」下新建对话`}
             title={`在「${g.name}」下新建对话`}
             onClick={() => void createIn(g.cwd, g.projectId, g.name)}
-            className="ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)] disabled:opacity-35 shrink-0"
+            className="ios-press w-8 h-8 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)] disabled:opacity-35 shrink-0"
           >
             {creatingProject === g.cwd ? (
-              <Loader2 className="w-[18px] h-[18px] animate-spin" />
+              <Loader2 className="w-[16px] h-[16px] animate-spin" />
             ) : (
-              <Plus className="w-[19px] h-[19px]" strokeWidth={2.1} />
+              <Plus className="w-[17px] h-[17px]" strokeWidth={2.1} />
             )}
           </button>
         </div>
 
         {expanded && (
-          <div className="flex flex-col gap-0.5">
-            {visibleSessions.map((s) => {
+          <div className="rounded-[14px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+            {visibleSessions.map((s, rowIdx) => {
               const unread = isSessionUnread(s, effectiveReadingId);
+              const isSelected = Boolean(activeSessionId) && s.sessionId === activeSessionId;
               return (
                 <SessionRow
                   key={s.sessionId}
@@ -1235,9 +1320,13 @@ export function SessionDrawer({
                   unread={unread}
                   needsApproval={Boolean(pendingApprovalSessionIds?.has(s.sessionId))}
                   searchSnippet={activeSnippets[s.sessionId]}
-                  highlighted={isSidebar && s.sessionId === activeSessionId}
-                  hoverOnlyMore={isSidebar}
+                  highlighted={isSelected}
+                  showTopHairline={rowIdx > 0}
                   onOpen={() => openSession(s)}
+                  onOpenSideQuestion={(sqId, sqTitle) => {
+                    onSelectSideQuestion?.(sqId, sqTitle, s);
+                    if (isOverlay) onClose();
+                  }}
                   onOpenMenu={(anchor, align) => setMenu({ sessionId: s.sessionId, anchor, align })}
                   onToggleUnread={() => toggleUnread(s)}
                   onTogglePin={() => togglePin(s)}
@@ -1247,28 +1336,31 @@ export function SessionDrawer({
               );
             })}
             {showFoldRow && (
-              <button
-                type="button"
-                onClick={() =>
-                  setShowAllByGroup((prev) => ({ ...prev, [g.key]: !isShowingAll }))
-                }
-                className="ios-press self-start ml-[18px] min-h-[36px] px-2 rounded-lg inline-flex items-center gap-1 text-left text-[13.5px] text-[var(--ios-blue)] active:bg-[var(--fill-3)]"
-              >
-                {!isShowingAll ? (
-                  <>
-                    <span>
-                      展开其余 {hiddenSessions.length} 个对话
-                      {hiddenUnreadCount > 0 ? `（${hiddenUnreadCount} 条未读）` : ""}
-                    </span>
-                    <ChevronDown className="w-[15px] h-[15px] shrink-0" strokeWidth={2.4} />
-                  </>
-                ) : (
-                  <>
-                    <span>收起，仅显示最近 {DEFAULT_VISIBLE_SESSIONS} 条</span>
-                    <ChevronDown className="w-[15px] h-[15px] shrink-0 rotate-180" strokeWidth={2.4} />
-                  </>
-                )}
-              </button>
+              <>
+                <div className="ios-sep ml-[30px] mr-3" aria-hidden />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShowAllByGroup((prev) => ({ ...prev, [g.key]: !isShowingAll }))
+                  }
+                  className="ios-row-press w-full min-h-[38px] pl-[28px] pr-3 inline-flex items-center justify-between gap-2 text-left text-[13px] font-medium text-[var(--ios-blue)]"
+                >
+                  {!isShowingAll ? (
+                    <>
+                      <span>
+                        展开其余 {hiddenSessions.length} 个对话
+                        {hiddenUnreadCount > 0 ? `（${hiddenUnreadCount} 条未读）` : ""}
+                      </span>
+                      <ChevronDown className="w-[15px] h-[15px] shrink-0" strokeWidth={2.2} />
+                    </>
+                  ) : (
+                    <>
+                      <span>收起，仅显示最近 {DEFAULT_VISIBLE_SESSIONS} 条</span>
+                      <ChevronDown className="w-[15px] h-[15px] shrink-0 rotate-180" strokeWidth={2.2} />
+                    </>
+                  )}
+                </button>
+              </>
             )}
           </div>
         )}
@@ -1344,40 +1436,112 @@ export function SessionDrawer({
   const showSkeleton = loading && groups.length === 0;
   const showEmpty = !loading && groups.length === 0;
 
-  // Folding, filters and the search box can all hide a row, so the conversations that are
-  // blocked on an approval also get one line that is always there.
+  // Direction C top triage zone: surfaces sessions waiting for approval or actively running right at the top
+  // while keeping project sections below in a stable, predictable spatial order.
   const waitingSessions = pendingApprovalSessionIds?.size
     ? sessions.filter((s) => pendingApprovalSessionIds.has(s.sessionId))
     : [];
   const waitingCount = pendingApprovalSessionIds?.size ?? 0;
-  const approvalBanner =
-    waitingCount > 0 ? (
-      <div className={cx("pb-2.5", px)}>
-        <button
-          type="button"
-          disabled={waitingSessions.length === 0}
-          onClick={() => {
-            const first = waitingSessions[0];
-            if (first) openSession(first);
-          }}
-          data-testid="approval-banner"
-          className="ios-press w-full min-h-[44px] px-3 py-2 rounded-[12px] bg-[rgba(255,149,0,0.14)] flex items-center gap-2 text-left"
-        >
-          <ShieldAlert className="w-[18px] h-[18px] text-[var(--ios-orange)] shrink-0" strokeWidth={2.2} />
-          <span className="flex-1 min-w-0 ios-subhead text-[var(--label)]">
-            <span className="font-semibold">
-              {waitingCount === 1 ? "1 个会话在等你批准" : `${waitingCount} 个会话在等你批准`}
-            </span>
-            {waitingSessions[0] && (
-              <span className="block truncate ios-footnote text-[var(--label-2)]">
-                {waitingSessions[0].title}
+  const liveRunningSessions =
+    !hasQuery && tab === "all"
+      ? sessions.filter(
+          (s) =>
+            !s.meta.archived &&
+            !pendingApprovalSessionIds?.has(s.sessionId) &&
+            (Boolean(s.running) ||
+              (s.activeSubagentCount ?? 0) > 0 ||
+              (s.activeTaskCount ?? 0) > 0 ||
+              Boolean(s.sideQuestions?.some((sq) => sq.running)))
+        )
+      : [];
+
+  const triageZone =
+    waitingCount > 0 || liveRunningSessions.length > 0 ? (
+      <div className={cx(sectionMx, "mb-3 space-y-2")}>
+        {waitingCount > 0 && (
+          <div>
+            <div className="px-1.5 pb-1 flex items-center justify-between text-[12px] font-semibold text-[var(--ios-orange)]">
+              <span className="inline-flex items-center gap-1">
+                <ShieldAlert className="w-3.5 h-3.5" strokeWidth={2.3} />
+                <span>等你拍板 ({waitingCount})</span>
               </span>
-            )}
-          </span>
-          {waitingSessions.length > 0 && (
-            <ChevronRight className="w-4 h-4 text-[var(--label-3)] shrink-0" strokeWidth={2.4} />
-          )}
-        </button>
+              <span className="text-[var(--label-3)] font-normal">优先处理</span>
+            </div>
+            <div className="rounded-[13px] bg-[rgba(234,88,12,0.08)] dark:bg-[rgba(245,158,11,0.12)] ring-1 ring-inset ring-[rgba(234,88,12,0.28)] overflow-hidden">
+              {(waitingSessions.length > 0 ? waitingSessions.slice(0, 3) : [null]).map((ws, wi) => (
+                <button
+                  key={ws ? ws.sessionId : "waiting-fallback"}
+                  type="button"
+                  disabled={!ws}
+                  data-testid={wi === 0 ? "approval-banner" : undefined}
+                  onClick={() => {
+                    if (ws) openSession(ws);
+                  }}
+                  className={cx(
+                    "ios-row-press w-full min-h-[46px] px-3 py-2 flex items-center justify-between gap-2 text-left",
+                    wi > 0 && "border-t-[0.5px] border-[rgba(234,88,12,0.18)]"
+                  )}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[14.5px] font-semibold text-[var(--label)]">
+                      {ws ? ws.title : `${waitingCount} 个会话在等你批准`}
+                    </span>
+                    {ws && (
+                      <span className="block truncate text-[12px] text-[var(--label-2)] mt-0.5">
+                        {ws.projectName || "当前项目"} · 等待核准操作
+                      </span>
+                    )}
+                  </span>
+                  <span className="shrink-0 inline-flex items-center gap-0.5 text-[12px] font-semibold text-[var(--ios-orange)]">
+                    <span>去处理</span>
+                    <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.4} />
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {liveRunningSessions.length > 0 && (
+          <div>
+            <div className="px-1.5 pb-1 flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ios-green)]">
+              <span className="w-2 h-2 rounded-full bg-[var(--ios-green)] animate-pulse" />
+              <span>并行运行中 ({liveRunningSessions.length})</span>
+            </div>
+            <div className="rounded-[13px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+              {liveRunningSessions.slice(0, 3).map((rs, ri) => {
+                const subN = rs.activeSubagentCount ?? 0;
+                const sideRunN = (rs.sideQuestions ?? []).filter((sq) => sq.running).length;
+                return (
+                  <button
+                    key={rs.sessionId}
+                    type="button"
+                    onClick={() => openSession(rs)}
+                    className={cx(
+                      "ios-row-press w-full min-h-[44px] px-3 py-2 flex items-center justify-between gap-2 text-left",
+                      ri > 0 && "border-t-[0.5px] border-[var(--separator)]"
+                    )}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[14.5px] font-semibold text-[var(--label)]">
+                        {rs.title}
+                      </span>
+                      <span className="block truncate text-[12px] text-[var(--label-2)] mt-0.5">
+                        {rs.projectName || "项目"}
+                        {subN > 0
+                          ? ` · ${subN} 个子助手协同中`
+                          : sideRunN > 0
+                            ? ` · ${sideRunN} 条旁路作答中`
+                            : " · 正在执行"}
+                      </span>
+                    </span>
+                    <ChevronRight className="w-4 h-4 text-[var(--label-3)] shrink-0" strokeWidth={2.2} />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     ) : null;
 
@@ -1399,10 +1563,9 @@ export function SessionDrawer({
         className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
         style={{ paddingTop: topPad, paddingBottom: bottomPad }}
       >
-        {newConversation}
         {searchField}
         {filterControl}
-        {approvalBanner}
+        {triageZone}
 
         {showSkeleton && skeleton}
         {showEmpty && emptyState}

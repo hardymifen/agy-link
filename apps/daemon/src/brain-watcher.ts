@@ -48,6 +48,7 @@ export interface BrainConversationSummary {
   lastUserViewMs?: number;
   markedAsUnread?: boolean;
   annotationMtimeMs?: number;
+  sideQuestions?: Array<{ conversationId: string; title: string }>;
 }
 
 export interface AnnotationMeta {
@@ -2396,7 +2397,8 @@ export class BrainWatcher {
             isEmptyPlaceholder,
             lastUserViewMs: annMeta.lastUserViewMs,
             markedAsUnread: annMeta.markedAsUnread,
-            annotationMtimeMs: annMeta.mtimeMs
+            annotationMtimeMs: annMeta.mtimeMs,
+            sideQuestions: annMeta.sideQuestions
           });
         }
       } finally {
@@ -2568,7 +2570,8 @@ export class BrainWatcher {
         archived: sqlMeta?.archived ?? cached.summary.archived,
         lastUserViewMs: sqlMeta?.lastUserViewMs,
         markedAsUnread: sqlMeta?.markedAsUnread,
-        annotationMtimeMs: sqlMeta?.annotationMtimeMs
+        annotationMtimeMs: sqlMeta?.annotationMtimeMs,
+        sideQuestions: sqlMeta?.sideQuestions ?? cached.summary.sideQuestions
       };
     }
 
@@ -2639,7 +2642,8 @@ export class BrainWatcher {
       archived: sqlMeta?.archived ?? false,
       lastUserViewMs: sqlMeta?.lastUserViewMs,
       markedAsUnread: sqlMeta?.markedAsUnread,
-      annotationMtimeMs: sqlMeta?.annotationMtimeMs
+      annotationMtimeMs: sqlMeta?.annotationMtimeMs,
+      sideQuestions: sqlMeta?.sideQuestions
     };
     this.enrichCache.set(id, { sig: cacheSig, summary: built });
     if (this.enrichCache.size > 400) {

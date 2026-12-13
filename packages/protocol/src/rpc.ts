@@ -129,6 +129,8 @@ export interface SessionSummary {
   runState?: string;
   activeSubagentCount?: number;
   activeTaskCount?: number;
+  /** Child /btw side-question conversations attached to this session. */
+  sideQuestions?: ConversationSideQuestionItem[];
   unread?: boolean;
   appDataDir?: string;
   projectId?: string;
