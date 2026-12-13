@@ -347,7 +347,7 @@ export function formatPromptWithAttachments(
 
 export function buildUniversalChannelPrompt(
   rawText: string,
-  mode: "grill-me" | "qa-followup" | "general",
+  mode: "grill-me" | "qa-followup" | "context-only" | "general",
   options?: { readOnlyPlan?: boolean; interveningContext?: string }
 ): string {
   if (!rawText.trim()) return rawText;
@@ -357,6 +357,11 @@ export function buildUniversalChannelPrompt(
   const contextRule = options?.interveningContext
     ? `[用户在上一阶段曾切换至本地 Codex 进行穿插对话，以下是期间的上下文摘录，供衔接参考：\n${options.interveningContext}\n]\n`
     : "";
+  if (mode === "context-only") {
+    const body = `${planRule}${contextRule}`.trim();
+    if (!body) return rawText;
+    return `${rawText}\n\n<AGY_LINK_CHANNEL>\n${body}\n</AGY_LINK_CHANNEL>`;
+  }
   if (mode === "grill-me") {
     return (
       `${rawText}\n\n` +
@@ -4680,20 +4685,24 @@ export class DaemonRuntime {
     }
 
     const invokesGrillMe =
-      /(^|[\s\u3000])\/grill-me(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(rawText);
+      /(^|[\s\u3000,，。！？；：、(\[（【]|[^\x00-\x7F])\/grill-me(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(
+        rawText
+      );
     const invokesOtherSlash =
       !invokesGrillMe &&
-      /(^|[\s\u3000])\/(plan|goal|boost|compact|browser|schedule|teamwork|learn|swarm)(?=$|[\s\u3000])/i.test(
+      /(^|[\s\u3000,，。！？；：、(\[（【]|[^\x00-\x7F])\/(plan|goal|boost|compact|browser|schedule|teamwork|learn|swarm)(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(
         rawText
       );
     const isAnswerReply = /^\s*A1\s*[:：]/.test(rawText);
 
     let lastHadQaBlock = false;
+    let foundAssistant = false;
     if (!invokesGrillMe && !invokesOtherSlash) {
       try {
         const recent = this.readMergedTranscript(sessionId, 6);
         for (let i = recent.length - 1; i >= 0; i--) {
           if (recent[i].role === "assistant") {
+            foundAssistant = true;
             lastHadQaBlock = /```agy-qa\b/i.test(recent[i].content ?? "");
             break;
           }
@@ -4750,15 +4759,12 @@ export class DaemonRuntime {
       });
     }
 
-    if (invokesOtherSlash && !isAnswerReply) {
-      this.grillMeSessions.delete(sessionId);
-      return buildUniversalChannelPrompt(rawText, "general", {
-        readOnlyPlan,
-        interveningContext
-      });
-    }
-
-    if (isAnswerReply || lastHadQaBlock || this.grillMeSessions.has(sessionId)) {
+    if (
+      !invokesOtherSlash &&
+      (isAnswerReply ||
+        lastHadQaBlock ||
+        (this.grillMeSessions.has(sessionId) && !foundAssistant))
+    ) {
       this.grillMeSessions.add(sessionId);
       return buildUniversalChannelPrompt(rawText, "qa-followup", {
         readOnlyPlan,
@@ -4766,7 +4772,8 @@ export class DaemonRuntime {
       });
     }
 
-    return buildUniversalChannelPrompt(rawText, "general", {
+    this.grillMeSessions.delete(sessionId);
+    return buildUniversalChannelPrompt(rawText, "context-only", {
       readOnlyPlan,
       interveningContext
     });

@@ -818,6 +818,53 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
       });
       assert.equal(priv.metaStore.get(sidDiskOnly).execPolicy, "auto");
       assert.doesNotMatch(sentPromptText, /只读规划 \(Plan\)/);
+
+      // Ordinary messages in "auto" mode without active Q&A stay 100% clean (zero <AGY_LINK_CHANNEL> tail)
+      const sidClean = "67676767-6767-4676-8676-676767676767";
+      priv.metaStore.update(sidClean, {
+        execPolicy: "auto",
+        lastModel: "gemini-4-neon"
+      });
+      const plainMsg = "请帮我把后台守护程序更新到最新版本";
+      assert.equal(priv.prepareInteractivePrompt(sidClean, plainMsg), plainMsg);
+
+      // /grill-me attaches interview channel guidance; follow-up A1 keeps it; final non-QA reply exits cleanly
+      const grillWrapped = priv.prepareInteractivePrompt(sidClean, "梳理需求/grill-me");
+      assert.match(grillWrapped, /<AGY_LINK_CHANNEL>/);
+      assert.match(grillWrapped, /agy-qa/);
+
+      const ansWrapped = priv.prepareInteractivePrompt(sidClean, "A1: 方案一");
+      assert.match(ansWrapped, /<AGY_LINK_CHANNEL>/);
+      assert.match(ansWrapped, /继续手机端 PWA 交互式访谈/);
+
+      const sidCleanLogs = path.join(brainDir, sidClean, ".system_generated", "logs");
+      fs.mkdirSync(sidCleanLogs, { recursive: true });
+      fs.writeFileSync(
+        path.join(sidCleanLogs, "transcript.jsonl"),
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "梳理需求" }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            content: "请确认：\n```agy-qa\n{\"questions\":[{\"question\":\"方向？\",\"options\":[\"甲\",\"乙\"]}]}\n```"
+          })
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      // Free-text reply to an agy-qa block also keeps qa-followup
+      const freeFollowup = priv.prepareInteractivePrompt(sidClean, "我选甲，另外预算减半");
+      assert.match(freeFollowup, /<AGY_LINK_CHANNEL>/);
+
+      // Once assistant concludes without agy-qa, subsequent ordinary messages are 100% clean again
+      fs.appendFileSync(
+        path.join(sidCleanLogs, "transcript.jsonl"),
+        [
+          JSON.stringify({ step_index: 2, type: "USER_INPUT", content: "A1: 甲" }),
+          JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", content: "已全部对齐并完成执行。" })
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      assert.equal(priv.prepareInteractivePrompt(sidClean, plainMsg), plainMsg);
     } finally {
       await runtime.stop();
     }
