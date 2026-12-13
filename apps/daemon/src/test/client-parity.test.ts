@@ -865,6 +865,24 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
         "utf8"
       );
       assert.equal(priv.prepareInteractivePrompt(sidClean, plainMsg), plainMsg);
+
+      // Non-/grill-me session with a legacy agy-qa block does NOT re-inject agy-qa instructions
+      const sidLegacyQa = "78787878-7878-4787-8787-787878787878";
+      const legacyLogs = path.join(brainDir, sidLegacyQa, ".system_generated", "logs");
+      fs.mkdirSync(legacyLogs, { recursive: true });
+      fs.writeFileSync(
+        path.join(legacyLogs, "transcript.jsonl"),
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "规划小说排期" }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            content: "请拍板：\n```agy-qa\n{\"questions\":[{\"question\":\"是否同意？\",\"options\":[\"同意\",\"调整\"]}]}\n```"
+          })
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      assert.equal(priv.prepareInteractivePrompt(sidLegacyQa, "A1: 同意"), "A1: 同意");
     } finally {
       await runtime.stop();
     }

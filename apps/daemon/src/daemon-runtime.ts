@@ -4684,10 +4684,9 @@ export class DaemonRuntime {
       return rawText;
     }
 
-    const invokesGrillMe =
-      /(^|[\s\u3000,，。！？；：、(\[（【]|[^\x00-\x7F])\/grill-me(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(
-        rawText
-      );
+    const grillMeRe =
+      /(^|[\s\u3000,，。！？；：、(\[（【]|[^\x00-\x7F])\/grill-me(?=$|[\s\u3000,，。！？；：、)）】\]])/i;
+    const invokesGrillMe = grillMeRe.test(rawText);
     const invokesOtherSlash =
       !invokesGrillMe &&
       /(^|[\s\u3000,，。！？；：、(\[（【]|[^\x00-\x7F])\/(plan|goal|boost|compact|browser|schedule|teamwork|learn|swarm)(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(
@@ -4697,13 +4696,16 @@ export class DaemonRuntime {
 
     let lastHadQaBlock = false;
     let foundAssistant = false;
+    let recentHadGrillMe = false;
     if (!invokesGrillMe && !invokesOtherSlash) {
       try {
-        const recent = this.readMergedTranscript(sessionId, 6);
+        const recent = this.readMergedTranscript(sessionId, 12);
         for (let i = recent.length - 1; i >= 0; i--) {
-          if (recent[i].role === "assistant") {
+          if (!foundAssistant && recent[i].role === "assistant") {
             foundAssistant = true;
             lastHadQaBlock = /```agy-qa\b/i.test(recent[i].content ?? "");
+          } else if (recent[i].role === "user" && grillMeRe.test(recent[i].content ?? "")) {
+            recentHadGrillMe = true;
             break;
           }
         }
@@ -4711,6 +4713,7 @@ export class DaemonRuntime {
         // ignore transcript read failure
       }
     }
+    const inGrillMeSession = this.grillMeSessions.has(sessionId) || recentHadGrillMe;
 
     const meta = this.metaStore.get(sessionId);
     const readOnlyPlan =
@@ -4760,10 +4763,9 @@ export class DaemonRuntime {
     }
 
     if (
+      inGrillMeSession &&
       !invokesOtherSlash &&
-      (isAnswerReply ||
-        lastHadQaBlock ||
-        (this.grillMeSessions.has(sessionId) && !foundAssistant))
+      (isAnswerReply || lastHadQaBlock || !foundAssistant)
     ) {
       this.grillMeSessions.add(sessionId);
       return buildUniversalChannelPrompt(rawText, "qa-followup", {
