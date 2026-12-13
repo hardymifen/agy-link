@@ -77,9 +77,14 @@ test("BrainWatcher.registerProjectConfig creates and deduplicates project metada
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bw-proj-"));
   const brainDir = path.join(tmp, ".gemini", "antigravity", "brain");
   const projectsDir = path.join(tmp, ".gemini", "config", "projects");
-  const projDir = path.join(tmp, "Work", "DemoApp");
+  const projDir =
+    process.platform === "win32"
+      ? path.join(tmp, "Work", "DemoApp")
+      : `/Users/example/Work/${path.basename(tmp)}/DemoApp`;
   fs.mkdirSync(brainDir, { recursive: true });
-  fs.mkdirSync(projDir, { recursive: true });
+  if (process.platform === "win32") {
+    fs.mkdirSync(projDir, { recursive: true });
+  }
 
   try {
     const bw = new BrainWatcher(brainDir, projectsDir);

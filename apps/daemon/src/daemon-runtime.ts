@@ -348,7 +348,7 @@ export function formatPromptWithAttachments(
 
 export function buildUniversalChannelPrompt(
   rawText: string,
-  mode: "grill-me" | "qa-followup" | "context-only" | "general",
+  _mode: "grill-me" | "qa-followup" | "context-only" | "general",
   options?: { readOnlyPlan?: boolean; interveningContext?: string }
 ): string {
   if (!rawText.trim()) return rawText;
@@ -358,44 +358,9 @@ export function buildUniversalChannelPrompt(
   const contextRule = options?.interveningContext
     ? `[用户在上一阶段曾切换至本地 Codex 进行穿插对话，以下是期间的上下文摘录，供衔接参考：\n${options.interveningContext}\n]\n`
     : "";
-  if (mode === "context-only") {
-    const body = `${planRule}${contextRule}`.trim();
-    if (!body) return rawText;
-    return `${rawText}\n\n<AGY_LINK_CHANNEL>\n${body}\n</AGY_LINK_CHANNEL>`;
-  }
-  if (mode === "grill-me") {
-    return (
-      `${rawText}\n\n` +
-      `<AGY_LINK_CHANNEL>\n` +
-      planRule +
-      contextRule +
-      `用户当前正在手机端 PWA 进行 /grill-me 交互式访谈。请不要调用会阻塞桌面端界面的 ask_question 工具（否则手机端无法直接点选）。\n` +
-      `改为直接在你的文本回复末尾附带如下 JSON 代码块并正常结束本轮对话，等待用户点击选择：\n` +
-      "```agy-qa\n" +
-      `{"questions":[{"question":"需要确认的问题","isMultiSelect":false,"options":["选项1 (Recommended)","选项2"]}]}\n` +
-      "```\n" +
-      `规范：每次提出 1~3 个最核心的待定问题，选项简洁明确；收到用户回答（如 A1: ...）后，若仍有未对齐决策继续附带新的 agy-qa 代码块，全部对齐后再给出最终方案总结且不再输出 agy-qa 块。\n` +
-      `</AGY_LINK_CHANNEL>`
-    );
-  }
-  if (mode === "qa-followup") {
-    return (
-      `${rawText}\n\n` +
-      `<AGY_LINK_CHANNEL>\n` +
-      planRule +
-      contextRule +
-      `继续手机端 PWA 交互式访谈：不要调用阻塞桌面的 ask_question 工具。若还需继续追问，请继续在回复末尾附带 \`\`\`agy-qa JSON 代码块（含 questions 数组）并结束本轮等待作答；若已全部对齐，请直接给出最终结论且不再输出 agy-qa 块。\n` +
-      `</AGY_LINK_CHANNEL>`
-    );
-  }
-  return (
-    `${rawText}\n\n` +
-    `<AGY_LINK_CHANNEL>\n` +
-    planRule +
-    contextRule +
-    `当前消息来自手机端 PWA：如需向用户提出选择题或澄清问题，请勿调用会阻塞桌面端弹窗的 ask_question 工具，改为在回复末尾输出 \`\`\`agy-qa JSON 代码块（格式：{"questions":[{"question":"待确认问题","isMultiSelect":false,"options":["选项1 (Recommended)","选项2"]}]}）并正常结束本轮等待手机点选；无需提问时正常回复即可。\n` +
-    `</AGY_LINK_CHANNEL>`
-  );
+  const body = `${planRule}${contextRule}`.trim();
+  if (!body) return rawText;
+  return `${rawText}\n\n<AGY_LINK_CHANNEL>\n${body}\n</AGY_LINK_CHANNEL>`;
 }
 
 function diskContainsUserPrompt(
@@ -538,7 +503,6 @@ export class DaemonRuntime {
   >();
   private readonly startedAt = Date.now();
   private cachedAgyVersion: string | null = null;
-  private readonly grillMeSessions = new Set<string>();
   private aesKeys = new Map<
     string,
     { key: CryptoKey; pubJson: string; gen: number }
@@ -2954,13 +2918,6 @@ export class DaemonRuntime {
                   }
                   this.metaStore.update(sessionId, retiredPatch);
 
-                  if (
-                    this.grillMeSessions.has(sessionId) ||
-                    fullPriorItems.some((it) => /\/grill-me\b/i.test(it.content))
-                  ) {
-                    this.grillMeSessions.add(newSid);
-                  }
-
                   this.promptedDesktopSessions.set(newSid, {
                     cwd: resolvedCwd,
                     projectId: created.projectId || projectId,
@@ -2992,7 +2949,7 @@ export class DaemonRuntime {
                     `${text}\n\n` +
                     `<AGY_LINK_CHANNEL>\n` +
                     `[手机端 PWA 无缝续接上下文]\n` +
-                    `原桌面会话因 ask_question 弹窗挂起，用户已在手机端直接点选/输入作答并续接至本会话。请基于以下历史对话与待答问题，直接衔接用户上方的回答继续推进（不要重复寒暄，严禁调用会阻塞桌面弹窗的 ask_question 工具；若仍需继续追问选择题，请在回复末尾输出 \`\`\`agy-qa JSON 代码块并正常结束本轮；若已全部对齐，请直接给出完整方案或结论）：\n\n` +
+                    `原桌面会话因 ask_question 弹窗挂起，用户已在手机端直接点选/输入作答并续接至本会话。请基于以下历史对话与待答问题，直接衔接用户上方的回答继续推进（不要重复寒暄）：\n\n` +
                     `${contextBlock}\n` +
                     `</AGY_LINK_CHANNEL>`;
 
@@ -4727,37 +4684,6 @@ export class DaemonRuntime {
       return rawText;
     }
 
-    const grillMeRe =
-      /(^|[\s\u3000,，。！？；：、(\[（【]|[^\x00-\x7F])\/grill-me(?=$|[\s\u3000,，。！？；：、)）】\]])/i;
-    const invokesGrillMe = grillMeRe.test(rawText);
-    const invokesOtherSlash =
-      !invokesGrillMe &&
-      /(^|[\s\u3000,，。！？；：、(\[（【]|[^\x00-\x7F])\/(plan|goal|boost|compact|browser|schedule|teamwork|learn|swarm)(?=$|[\s\u3000,，。！？；：、)）】\]])/i.test(
-        rawText
-      );
-    const isAnswerReply = /^\s*A1\s*[:：]/.test(rawText);
-
-    let lastHadQaBlock = false;
-    let foundAssistant = false;
-    let recentHadGrillMe = false;
-    if (!invokesGrillMe && !invokesOtherSlash) {
-      try {
-        const recent = this.readMergedTranscript(sessionId, 12);
-        for (let i = recent.length - 1; i >= 0; i--) {
-          if (!foundAssistant && recent[i].role === "assistant") {
-            foundAssistant = true;
-            lastHadQaBlock = /```agy-qa\b/i.test(recent[i].content ?? "");
-          } else if (recent[i].role === "user" && grillMeRe.test(recent[i].content ?? "")) {
-            recentHadGrillMe = true;
-            break;
-          }
-        }
-      } catch {
-        // ignore transcript read failure
-      }
-    }
-    const inGrillMeSession = this.grillMeSessions.has(sessionId) || recentHadGrillMe;
-
     const meta = this.metaStore.get(sessionId);
     const readOnlyPlan =
       !meta.isSideQuestion &&
@@ -4797,27 +4723,6 @@ export class DaemonRuntime {
       }
     }
 
-    if (invokesGrillMe) {
-      this.grillMeSessions.add(sessionId);
-      return buildUniversalChannelPrompt(rawText, "grill-me", {
-        readOnlyPlan,
-        interveningContext
-      });
-    }
-
-    if (
-      inGrillMeSession &&
-      !invokesOtherSlash &&
-      (isAnswerReply || lastHadQaBlock || !foundAssistant)
-    ) {
-      this.grillMeSessions.add(sessionId);
-      return buildUniversalChannelPrompt(rawText, "qa-followup", {
-        readOnlyPlan,
-        interveningContext
-      });
-    }
-
-    this.grillMeSessions.delete(sessionId);
     return buildUniversalChannelPrompt(rawText, "context-only", {
       readOnlyPlan,
       interveningContext

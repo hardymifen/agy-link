@@ -1078,13 +1078,22 @@ test("mergeLiveTurnSnapshot preserves in-flight RAM streaming on mid-turn resume
 });
 
 test("buildUniversalChannelPrompt, cleanUserInput, and non-truncated ask_question parsing", () => {
-  for (const mode of ["grill-me", "qa-followup", "general"] as const) {
-    const prompt = buildUniversalChannelPrompt("/plan 测试多题", mode);
-    assert.ok(prompt.includes("<AGY_LINK_CHANNEL>"));
-    assert.ok(prompt.includes("agy-qa"));
-    assert.equal(cleanUserInput(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`), "/plan 测试多题");
-    assert.equal(cleanUserInput(prompt), "/plan 测试多题");
+  for (const mode of ["grill-me", "qa-followup", "general", "context-only"] as const) {
+    const prompt = buildUniversalChannelPrompt("/grill-me 测试多题", mode);
+    assert.equal(prompt, "/grill-me 测试多题");
+    assert.equal(prompt.includes("<AGY_LINK_CHANNEL>"), false);
+    assert.equal(prompt.includes("agy-qa"), false);
+    assert.equal(cleanUserInput(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`), "/grill-me 测试多题");
+    assert.equal(cleanUserInput(prompt), "/grill-me 测试多题");
   }
+
+  const planPrompt = buildUniversalChannelPrompt("/grill-me 测试多题", "grill-me", {
+    readOnlyPlan: true
+  });
+  assert.ok(planPrompt.includes("<AGY_LINK_CHANNEL>"));
+  assert.equal(planPrompt.includes("agy-qa"), false);
+  assert.equal(cleanUserInput(`<USER_REQUEST>\n${planPrompt}\n</USER_REQUEST>`), "/grill-me 测试多题");
+  assert.equal(cleanUserInput(planPrompt), "/grill-me 测试多题");
 
   // Long ask_question args (> 2500 chars) must not be truncated by aggregateTranscriptLines
   const longQuestions = Array.from({ length: 6 }, (_, i) => ({
@@ -1259,6 +1268,7 @@ test("DaemonRuntime seamlessly relays desktop-blocked ask_question turns and hid
     assert.ok(sent[0]?.text.includes("A1: 浓缩版\nA2: 先审前面"));
     assert.ok(sent[0]?.text.includes("Q1: 颗粒度？"));
     assert.ok(sent[0]?.text.includes("<AGY_LINK_CHANNEL>"));
+    assert.equal(sent[0]?.text.includes("agy-qa"), false);
 
     // Relayed session's session.load prepends ancestor transcript + live user turn
     const loaded = (await rpc("session.load", {

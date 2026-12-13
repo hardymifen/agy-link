@@ -880,14 +880,12 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
       const plainMsg = "请帮我把后台守护程序更新到最新版本";
       assert.equal(priv.prepareInteractivePrompt(sidClean, plainMsg), plainMsg);
 
-      // /grill-me attaches interview channel guidance; follow-up A1 keeps it; final non-QA reply exits cleanly
-      const grillWrapped = priv.prepareInteractivePrompt(sidClean, "梳理需求/grill-me");
-      assert.match(grillWrapped, /<AGY_LINK_CHANNEL>/);
-      assert.match(grillWrapped, /agy-qa/);
+      // All interactive messages (including /grill-me and A1 replies) stay 100% clean (zero <AGY_LINK_CHANNEL> / agy-qa tail)
+      const grillClean = priv.prepareInteractivePrompt(sidClean, "梳理需求/grill-me");
+      assert.equal(grillClean, "梳理需求/grill-me");
 
-      const ansWrapped = priv.prepareInteractivePrompt(sidClean, "A1: 方案一");
-      assert.match(ansWrapped, /<AGY_LINK_CHANNEL>/);
-      assert.match(ansWrapped, /继续手机端 PWA 交互式访谈/);
+      const ansClean = priv.prepareInteractivePrompt(sidClean, "A1: 方案一");
+      assert.equal(ansClean, "A1: 方案一");
 
       const sidCleanLogs = path.join(brainDir, sidClean, ".system_generated", "logs");
       fs.mkdirSync(sidCleanLogs, { recursive: true });
@@ -903,19 +901,16 @@ test("FTS multi-chunk deduplication, search directory scoping, Proceed auto-exit
         ].join("\n") + "\n",
         "utf8"
       );
-      // Free-text reply to an agy-qa block also keeps qa-followup
+      // Free-text reply after a historical agy-qa block also stays 100% clean
       const freeFollowup = priv.prepareInteractivePrompt(sidClean, "我选甲，另外预算减半");
-      assert.match(freeFollowup, /<AGY_LINK_CHANNEL>/);
+      assert.equal(freeFollowup, "我选甲，另外预算减半");
 
-      // Once assistant concludes without agy-qa, subsequent ordinary messages are 100% clean again
-      fs.appendFileSync(
-        path.join(sidCleanLogs, "transcript.jsonl"),
-        [
-          JSON.stringify({ step_index: 2, type: "USER_INPUT", content: "A1: 甲" }),
-          JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", content: "已全部对齐并完成执行。" })
-        ].join("\n") + "\n",
-        "utf8"
-      );
+      // Read-only "plan" policy attaches only the read-only guard (never agy-qa instructions)
+      priv.metaStore.update(sidClean, { execPolicy: "plan" });
+      const planOnly = priv.prepareInteractivePrompt(sidClean, "梳理需求/grill-me");
+      assert.match(planOnly, /<AGY_LINK_CHANNEL>/);
+      assert.doesNotMatch(planOnly, /agy-qa/);
+      priv.metaStore.update(sidClean, { execPolicy: "auto" });
       assert.equal(priv.prepareInteractivePrompt(sidClean, plainMsg), plainMsg);
 
       // Non-/grill-me session with a legacy agy-qa block does NOT re-inject agy-qa instructions
