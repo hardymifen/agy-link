@@ -12,6 +12,22 @@ export function isCodexModel(model?: string | null): boolean {
   return clean === CODEX_MODEL_ID || clean.startsWith("codex:");
 }
 
+export function extractCodexModelSlug(model?: string | null): string | null {
+  const clean = String(model ?? "").trim();
+  if (!/^codex:/i.test(clean)) return null;
+  const rawSlug = clean
+    .slice(6)
+    .replace(/\s*\((low|medium|high|extra|xhigh|max)\)\s*$/i, "")
+    .trim();
+  if (!rawSlug || /^local$/i.test(rawSlug)) return null;
+  return rawSlug;
+}
+
+export function normalizeCodexModelId(model?: string | null): string {
+  const slug = extractCodexModelSlug(model);
+  return slug ? `${CODEX_MODEL_ID}:${slug}` : CODEX_MODEL_ID;
+}
+
 export function isInternalWorkerModel(model?: string | null): boolean {
   const clean = String(model ?? "").trim().toLowerCase();
   return clean === "gemini-flash-worker-agy" || clean.includes("-worker-agy");
@@ -111,6 +127,15 @@ export function parseModelAndThought(raw?: string): ParsedModelSelection | null 
   // Check human-readable label first (from <USER_SETTINGS_CHANGE> or display names)
   const parenMatch = trimmed.match(/\((low|medium|high|extra|xhigh|max)\)\s*$/i);
   const labelThought = normalizeThought(parenMatch?.[1]);
+  const strippedLabel = parenMatch
+    ? trimmed.slice(0, parenMatch.index).trim()
+    : trimmed;
+  if (isCodexModel(strippedLabel)) {
+    return {
+      model: normalizeCodexModelId(strippedLabel),
+      thoughtLevel: labelThought
+    };
+  }
   for (const entry of LABEL_TO_BASE_MODEL) {
     if (entry.match.test(trimmed)) {
       return {
@@ -257,7 +282,7 @@ export function resolveFullModelId(
 ): string {
   const clean = model.trim();
   if (!clean) return clean;
-  if (isCodexModel(clean)) return CODEX_MODEL_ID;
+  if (isCodexModel(clean)) return normalizeCodexModelId(clean);
   if (clean.startsWith("gemini-pro-orchestrator")) {
     return clean;
   }

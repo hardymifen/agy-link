@@ -45,13 +45,113 @@ export class CodexTurnError extends Error {
     this.partialResult = opts.partialResult;
   }
 }
-import { CODEX_MODEL_ID } from "./model-utils.js";
+import { CODEX_MODEL_ID, extractCodexModelSlug } from "./model-utils.js";
+
+export const GPT6_CODEX_FALLBACK_SLUGS = [
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
+  "gpt-6-luna"
+] as const;
+
+const GPT6_SLUG_RE = /^gpt-6(?:$|[.-])/i;
+const GPT6_PARSE_RE = /^gpt-6(?:\.(\d+))?(?:-(.+))?$/i;
+const GPT6_VARIANT_ORDER: Record<string, number> = {
+  astra: 0,
+  sol: 1,
+  terra: 2,
+  luna: 3,
+  "": 4
+};
+
+function compareGpt6TierStrength(a: string, b: string): number {
+  const ma = a.match(GPT6_PARSE_RE);
+  const mb = b.match(GPT6_PARSE_RE);
+  const varA = (ma?.[2] ?? "").toLowerCase();
+  const varB = (mb?.[2] ?? "").toLowerCase();
+  const rankA = varA in GPT6_VARIANT_ORDER ? GPT6_VARIANT_ORDER[varA] : 5;
+  const rankB = varB in GPT6_VARIANT_ORDER ? GPT6_VARIANT_ORDER[varB] : 5;
+  if (rankA !== rankB) return rankA - rankB;
+  return varA.localeCompare(varB);
+}
+
+function compareGpt6Slugs(a: string, b: string): number {
+  const ma = a.match(GPT6_PARSE_RE);
+  const mb = b.match(GPT6_PARSE_RE);
+  if (!ma && !mb) return a.localeCompare(b);
+  if (!ma) return 1;
+  if (!mb) return -1;
+
+  const minorA = Number.parseInt(ma[1] ?? "0", 10);
+  const minorB = Number.parseInt(mb[1] ?? "0", 10);
+  if (minorA !== minorB) return minorB - minorA;
+
+  return compareGpt6TierStrength(a, b);
+}
+
+export function discoverCodexGpt6Slugs(
+  codexHome: string,
+  configuredModel: string | null,
+  catalogPath?: string | null
+): string[] {
+  const slugs = new Set<string>(GPT6_CODEX_FALLBACK_SLUGS);
+  if (configuredModel && GPT6_SLUG_RE.test(configuredModel.trim())) {
+    slugs.add(configuredModel.trim());
+  }
+
+  const resolvedCatalogPath =
+    catalogPath && fs.existsSync(catalogPath)
+      ? catalogPath
+      : path.join(codexHome, "cc-switch-model-catalog.json");
+
+  if (fs.existsSync(resolvedCatalogPath)) {
+    try {
+      const raw = fs.readFileSync(resolvedCatalogPath, "utf8");
+      const parsed = JSON.parse(raw) as { models?: unknown };
+      if (Array.isArray(parsed?.models)) {
+        for (const item of parsed.models) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as { slug?: unknown; visibility?: unknown };
+          if (rec.visibility === "hidden") continue;
+          if (typeof rec.slug === "string") {
+            const slug = rec.slug.trim();
+            if (slug && GPT6_SLUG_RE.test(slug)) {
+              slugs.add(slug);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable or malformed catalog JSON
+    }
+  }
+
+  const byTier = new Map<string, string[]>();
+  for (const slug of slugs) {
+    const m = slug.match(GPT6_PARSE_RE);
+    const tier = (m?.[2] ?? "").toLowerCase();
+    const list = byTier.get(tier);
+    if (list) list.push(slug);
+    else byTier.set(tier, [slug]);
+  }
+
+  const hasTieredVariant = Array.from(byTier.keys()).some((t) => t !== "");
+  const curated: string[] = [];
+  for (const [tier, tierSlugs] of byTier.entries()) {
+    if (tier === "" && hasTieredVariant) continue;
+    tierSlugs.sort(compareGpt6Slugs);
+    curated.push(tierSlugs[0]!);
+  }
+
+  return curated.sort(compareGpt6TierStrength);
+}
 
 export interface CodexRuntimeStatus {
   available: boolean;
   bin: string | null;
   configuredModel: string | null;
   modelOption: ModelOption | null;
+  modelOptions?: ModelOption[];
 }
 
 export interface CodexBridgeHooks {
@@ -112,11 +212,13 @@ export function detectCodexRuntime(codexHome = getCodexHome()): CodexRuntimeStat
       available: false,
       bin: null,
       configuredModel: null,
-      modelOption: null
+      modelOption: null,
+      modelOptions: []
     };
   }
 
   let configuredModel: string | null = null;
+  let catalogPath: string | null = null;
   let hasProviderConfig = false;
   const configPath = path.join(codexHome, "config.toml");
   if (fs.existsSync(configPath)) {
@@ -124,6 +226,8 @@ export function detectCodexRuntime(codexHome = getCodexHome()): CodexRuntimeStat
       const raw = fs.readFileSync(configPath, "utf8");
       const mModel = raw.match(/^\s*model\s*=\s*"([^"]+)"/m);
       if (mModel?.[1]) configuredModel = mModel[1].trim();
+      const mCatalog = raw.match(/^\s*model_catalog_json\s*=\s*"([^"]+)"/m);
+      if (mCatalog?.[1]) catalogPath = mCatalog[1].trim();
       if (/^\s*(model_provider|\[model_providers\.)/m.test(raw)) {
         hasProviderConfig = true;
       }
@@ -153,13 +257,28 @@ export function detectCodexRuntime(codexHome = getCodexHome()): CodexRuntimeStat
       available: false,
       bin,
       configuredModel,
-      modelOption: null
+      modelOption: null,
+      modelOptions: []
     };
   }
 
   const label = configuredModel
     ? `Codex (${configuredModel})`
     : "Codex (Local CLI)";
+  const gpt6Slugs = discoverCodexGpt6Slugs(codexHome, configuredModel, catalogPath);
+  const modelOptions: ModelOption[] = [];
+  if (configuredModel && !GPT6_SLUG_RE.test(configuredModel) && !gpt6Slugs.includes(configuredModel)) {
+    modelOptions.push({
+      id: `${CODEX_MODEL_ID}:${configuredModel}`,
+      name: `Codex (${configuredModel})`
+    });
+  }
+  for (const slug of gpt6Slugs) {
+    modelOptions.push({
+      id: `${CODEX_MODEL_ID}:${slug}`,
+      name: `Codex (${slug})`
+    });
+  }
   return {
     available: true,
     bin,
@@ -167,7 +286,8 @@ export function detectCodexRuntime(codexHome = getCodexHome()): CodexRuntimeStat
     modelOption: {
       id: CODEX_MODEL_ID,
       name: label
-    }
+    },
+    modelOptions
   };
 }
 
@@ -411,6 +531,63 @@ function toCodexToolCall(item: Record<string, unknown>): {
   };
 }
 
+export function buildCodexExecArgs(input: {
+  cwd: string;
+  threadId?: string;
+  thoughtLevel: ThoughtLevel;
+  execPolicy: ExecPolicy;
+  model?: string;
+  imagePaths?: string[];
+}): { args: string[]; explicitModel: string | null } {
+  const sandbox = input.execPolicy === "plan" ? "read-only" : "workspace-write";
+  const effort = input.thoughtLevel === "xhigh" ? "xhigh" : input.thoughtLevel;
+  const rawSlug = extractCodexModelSlug(input.model);
+  const explicitModel =
+    rawSlug && /^[a-zA-Z0-9._-]+$/.test(rawSlug) ? rawSlug : null;
+  const args: string[] = [];
+
+  if (input.threadId) {
+    args.push(
+      "exec",
+      "resume",
+      "--json",
+      "--skip-git-repo-check",
+      "-c",
+      `model_reasoning_effort="${effort}"`,
+      "-c",
+      `sandbox_mode="${sandbox}"`
+    );
+    if (explicitModel) {
+      args.push("-c", `model="${explicitModel}"`);
+    }
+    for (const imgPath of input.imagePaths ?? []) {
+      args.push("-i", imgPath);
+    }
+    args.push(input.threadId, "-");
+  } else {
+    args.push(
+      "exec",
+      "--json",
+      "--skip-git-repo-check",
+      "-C",
+      input.cwd,
+      "-s",
+      sandbox,
+      "-c",
+      `model_reasoning_effort="${effort}"`
+    );
+    if (explicitModel) {
+      args.push("-c", `model="${explicitModel}"`);
+    }
+    for (const imgPath of input.imagePaths ?? []) {
+      args.push("-i", imgPath);
+    }
+    args.push("-");
+  }
+
+  return { args, explicitModel };
+}
+
 export class CodexBridge {
   private runningProcs = new Map<
     string,
@@ -471,6 +648,7 @@ export class CodexBridge {
     prompt: string;
     images?: PromptImage[];
     threadId?: string;
+    model?: string;
     thoughtLevel: ThoughtLevel;
     execPolicy: ExecPolicy;
     priorContext?: string;
@@ -509,42 +687,14 @@ export class CodexBridge {
       }
     }
 
-    const sandbox = input.execPolicy === "plan" ? "read-only" : "workspace-write";
-    const effort = input.thoughtLevel === "xhigh" ? "xhigh" : input.thoughtLevel;
-    const args: string[] = [];
-
-    if (input.threadId) {
-      args.push(
-        "exec",
-        "resume",
-        "--json",
-        "--skip-git-repo-check",
-        "-c",
-        `model_reasoning_effort="${effort}"`,
-        "-c",
-        `sandbox_mode="${sandbox}"`
-      );
-      for (const imgPath of imagePaths) {
-        args.push("-i", imgPath);
-      }
-      args.push(input.threadId, "-");
-    } else {
-      args.push(
-        "exec",
-        "--json",
-        "--skip-git-repo-check",
-        "-C",
-        input.cwd,
-        "-s",
-        sandbox,
-        "-c",
-        `model_reasoning_effort="${effort}"`
-      );
-      for (const imgPath of imagePaths) {
-        args.push("-i", imgPath);
-      }
-      args.push("-");
-    }
+    const { args, explicitModel } = buildCodexExecArgs({
+      cwd: input.cwd,
+      threadId: input.threadId,
+      thoughtLevel: input.thoughtLevel,
+      execPolicy: input.execPolicy,
+      model: input.model,
+      imagePaths
+    });
 
     const fullPrompt =
       input.priorContext
@@ -719,7 +869,7 @@ export class CodexBridge {
         this.runningProcs.delete(input.sessionId);
       }
 
-      const modelLabel = status.configuredModel || "codex";
+      const modelLabel = explicitModel || status.configuredModel || "codex";
       const collectedToolCalls = Array.from(toolMap.values());
 
       if (wasCancelled) {

@@ -55,6 +55,14 @@ function randomUuid(): string {
 const KEY_DB = "agy-link-keys";
 const KEY_STORE = "kv";
 const IDENTITY_RECORD = "identity-v1";
+const IDB_OPEN_TIMEOUT_MS = 3000;
+
+export class IdentityStorageUnavailableError extends Error {
+  constructor(message = "本地密钥库暂时不可用，请重试") {
+    super(message);
+    this.name = "IdentityStorageUnavailableError";
+  }
+}
 
 interface StoredIdentity {
   clientId: string;
@@ -63,21 +71,56 @@ interface StoredIdentity {
   privateKey: CryptoKey;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function requestPersistentStorage(): void {
+  try {
+    const storage = globalThis.navigator?.storage as
+      | { persist?: () => Promise<boolean> }
+      | undefined;
+    if (typeof storage?.persist === "function") {
+      void storage.persist().catch(() => undefined);
+    }
+  } catch {
+    // ignore storage persist errors
+  }
+}
+
 function openKeyDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
       reject(new Error("IndexedDB unavailable"));
       return;
     }
-    const req = indexedDB.open(KEY_DB, 1);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("IndexedDB open timed out"));
+    }, IDB_OPEN_TIMEOUT_MS);
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(KEY_DB, 1);
+    } catch (err) {
+      finish(() => reject(err));
+      return;
+    }
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(KEY_STORE)) {
         req.result.createObjectStore(KEY_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("IndexedDB open failed"));
-    req.onblocked = () => reject(new Error("IndexedDB blocked"));
+    req.onsuccess = () => finish(() => resolve(req.result));
+    req.onerror = () => finish(() => reject(req.error ?? new Error("IndexedDB open failed")));
+    req.onblocked = () => finish(() => reject(new Error("IndexedDB blocked")));
   });
 }
 
@@ -152,6 +195,33 @@ function toProfile(rec: StoredIdentity): ClientProfile {
   };
 }
 
+type IdentityReadResult =
+  | { status: "found"; record: StoredIdentity }
+  | { status: "empty" }
+  | { status: "error"; error: unknown };
+
+async function readIdentityWithRetry(
+  maxAttempts = 3,
+  baseDelayMs = 120
+): Promise<IdentityReadResult> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const stored = await idbGetIdentity();
+      if (stored?.privateKey && stored.clientId) {
+        return { status: "found", record: stored };
+      }
+      return { status: "empty" };
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts && baseDelayMs > 0) {
+        await sleep(baseDelayMs * attempt);
+      }
+    }
+  }
+  return { status: "error", error: lastError };
+}
+
 /**
  * Loads this browser's identity, creating it on first run.
  *
@@ -160,17 +230,16 @@ function toProfile(rec: StoredIdentity): ClientProfile {
  * IndexedDB, and the JWK is erased. Pairings survive the migration because the key itself
  * does not change.
  */
-export async function loadOrCreateClientProfile(): Promise<ClientProfile> {
-  let stored: StoredIdentity | null = null;
-  let idbUsable = true;
-  try {
-    stored = await idbGetIdentity();
-  } catch {
-    idbUsable = false;
+export async function loadOrCreateClientProfile(opts?: {
+  retryDelayMs?: number;
+}): Promise<ClientProfile> {
+  const retryDelayMs = opts?.retryDelayMs ?? 120;
+  const readResult = await readIdentityWithRetry(3, retryDelayMs);
+  if (readResult.status === "found") {
+    requestPersistentStorage();
+    return toProfile(readResult.record);
   }
-  if (stored?.privateKey && stored.clientId) {
-    return toProfile(stored);
-  }
+  const idbUsable = readResult.status !== "error";
 
   const legacy = readLegacyProfile();
   const legacyJwk = legacy?.identityKeyPair?.privateJwk;
@@ -186,6 +255,7 @@ export async function loadOrCreateClientProfile(): Promise<ClientProfile> {
       try {
         await idbPutIdentity(rec);
         writePublicMarker(rec);
+        requestPersistentStorage();
       } catch {
         // Could not persist the CryptoKey (e.g. storage disabled): keep the legacy record so
         // the identity is not lost; the key is still used through the non-extractable handle.
@@ -195,8 +265,24 @@ export async function loadOrCreateClientProfile(): Promise<ClientProfile> {
   }
 
   if (legacy?.clientId && !legacyJwk) {
-    // The marker survived but the key store did not: the old identity cannot be recovered,
-    // so existing pairings are unusable and the user has to pair again.
+    if (readResult.status === "error") {
+      throw new IdentityStorageUnavailableError();
+    }
+    if (retryDelayMs > 0) {
+      await sleep(retryDelayMs);
+    }
+    let confirmStored: StoredIdentity | null = null;
+    try {
+      confirmStored = await idbGetIdentity();
+    } catch {
+      throw new IdentityStorageUnavailableError();
+    }
+    if (confirmStored?.privateKey && confirmStored.clientId) {
+      requestPersistentStorage();
+      return toProfile(confirmStored);
+    }
+    // Both initial and confirmation reads succeeded cleanly and found no record:
+    // the key store was actually wiped, so existing pairings are unusable.
     console.warn("[agy-link] identity key store was cleared; devices must be paired again");
     localStorage.removeItem(DEVICES_KEY);
     localStorage.removeItem(ACTIVE_DEVICE_KEY);
@@ -214,6 +300,7 @@ export async function loadOrCreateClientProfile(): Promise<ClientProfile> {
     try {
       await idbPutIdentity(rec);
       writePublicMarker(rec);
+      requestPersistentStorage();
       persisted = true;
     } catch {
       persisted = false;

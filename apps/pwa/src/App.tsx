@@ -34,6 +34,7 @@ import {
   verifyBiometricUnlock
 } from "./store/webauthn-lock";
 import {
+  IdentityStorageUnavailableError,
   clearDeviceKeyCache,
   getActiveDeviceId,
   getSavedPinHash,
@@ -205,7 +206,21 @@ function buildDraftSessionConfig(
   if (availableModels.length > 0) {
     const hasExact = availableModels.some((m) => m.id === model);
     if (!model || (isPrefCodex && !hasExact)) {
-      model = availableModels[0].id;
+      let tierMatch: ModelOption | undefined;
+      if (isPrefCodex) {
+        const tierSuffix = model.match(/^codex:gpt-6(?:\.\d+)?-([a-z0-9_-]+)$/i)?.[1]?.toLowerCase();
+        if (tierSuffix) {
+          tierMatch = availableModels.find((m) =>
+            new RegExp(`^codex:gpt-6(?:\\.\\d+)?-${tierSuffix}$`, "i").test(m.id)
+          );
+        }
+      }
+      const firstCodex = isPrefCodex
+        ? availableModels.find(
+            (m) => m.id === "codex" || m.id.toLowerCase().startsWith("codex:")
+          )
+        : undefined;
+      model = tierMatch?.id ?? firstCodex?.id ?? availableModels[0].id;
     }
   } else if (!model) {
     model = "gemini-4-neon";
@@ -259,6 +274,8 @@ function syncPendingApprovals(client: AgyLinkClient, deviceId: string): void {
 
 export function App() {
   const [profile, setProfile] = useState<ClientProfile | null>(null);
+  const [profileInitRetryKey, setProfileInitRetryKey] = useState(0);
+  const [identityStorageError, setIdentityStorageError] = useState(false);
   const [client, setClient] = useState<AgyLinkClient | null>(null);
   const [devices, setDevices] = useState<PairedDevice[]>(() => loadPairedDevices());
   const devicesRef = useRef(devices);
@@ -594,48 +611,79 @@ export function App() {
     let mounted = true;
     let instance: AgyLinkClient | null = null;
 
-    void loadOrCreateClientProfile().then((prof) => {
-      if (!mounted) return;
-      setProfile(prof);
-      const cli = new AgyLinkClient(prof);
-      instance = cli;
-      cli.setDevices(loadPairedDevices());
-      cli.setRevokedDevices(uiStore.get().revokedDeviceIds);
-      cli.onRevoked((deviceId) => {
-        markDeviceRevoked(deviceId);
-        clearApprovals(deviceId);
-      });
+    void loadOrCreateClientProfile()
+      .then((prof) => {
+        if (!mounted) return;
+        setIdentityStorageError(false);
+        setProfile(prof);
+        const cli = new AgyLinkClient(prof);
+        instance = cli;
+        const currentDevices = loadPairedDevices();
+        setDevices(currentDevices);
+        setActiveDevId(getActiveDeviceId());
+        cli.setDevices(currentDevices);
+        cli.setRevokedDevices(uiStore.get().revokedDeviceIds);
+        cli.onRevoked((deviceId) => {
+          markDeviceRevoked(deviceId);
+          clearApprovals(deviceId);
+        });
 
-      cli.onStatus((c) => {
-        setRelayConnected(c);
-        if (!c) {
-          needsActiveSessionResyncRef.current = true;
-        }
-      });
-      cli.onPresence((p) => setPresence(p));
-      cli.onEvent((devId, event, data) => {
-        eventHandlerRef.current(devId, event, data);
-      });
-      cli.onReconnect(() => {
-        const devId = activeDeviceIdRef.current;
-        if (devId) syncPendingApprovals(cli, devId);
-        if (devId && activeOnlineRef.current) {
-          needsActiveSessionResyncRef.current = false;
-          hotReloadActiveSession(devId, { force: true, alsoRefreshList: true });
+        cli.onStatus((c) => {
+          setRelayConnected(c);
+          if (!c) {
+            needsActiveSessionResyncRef.current = true;
+          }
+        });
+        cli.onPresence((p) => setPresence(p));
+        cli.onEvent((devId, event, data) => {
+          eventHandlerRef.current(devId, event, data);
+        });
+        cli.onReconnect(() => {
+          const devId = activeDeviceIdRef.current;
+          if (devId) syncPendingApprovals(cli, devId);
+          if (devId && activeOnlineRef.current) {
+            needsActiveSessionResyncRef.current = false;
+            hotReloadActiveSession(devId, { force: true, alsoRefreshList: true });
+          } else {
+            needsActiveSessionResyncRef.current = true;
+          }
+        });
+
+        cli.connect();
+        setClient(cli);
+      })
+      .catch((err) => {
+        if (!mounted) return;
+        if (err instanceof IdentityStorageUnavailableError) {
+          console.warn("[agy-link] identity storage temporarily unavailable:", err.message);
         } else {
-          needsActiveSessionResyncRef.current = true;
+          console.warn("[agy-link] failed to load client profile:", err);
         }
+        setIdentityStorageError(true);
       });
-
-      cli.connect();
-      setClient(cli);
-    });
 
     return () => {
       mounted = false;
       instance?.destroy();
     };
-  }, []);
+  }, [profileInitRetryKey]);
+
+  useEffect(() => {
+    if (!identityStorageError || typeof window === "undefined") return;
+    let triggered = false;
+    const retryOnce = () => {
+      if (triggered) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      triggered = true;
+      setProfileInitRetryKey((k) => k + 1);
+    };
+    document.addEventListener("visibilitychange", retryOnce);
+    window.addEventListener("focus", retryOnce);
+    return () => {
+      document.removeEventListener("visibilitychange", retryOnce);
+      window.removeEventListener("focus", retryOnce);
+    };
+  }, [identityStorageError]);
 
   const activeDevice = useMemo(() => {
     if (devices.length === 0) return null;
@@ -5324,6 +5372,24 @@ export function App() {
         onUpdate={() => void handleApplyPwaUpdate()}
         onDismiss={dismissUpdate}
       />
+
+      {identityStorageError && (
+        <div
+          role="alert"
+          className="fixed inset-x-3 bottom-[max(16px,env(safe-area-inset-bottom))] z-50 mx-auto max-w-md rounded-2xl bg-[var(--menu-bg)] px-3.5 py-2.5 shadow-lg ring-1 ring-[var(--separator)] flex items-center justify-between gap-3 ios-glass"
+        >
+          <span className="text-[13px] leading-[18px] text-[var(--label)]">
+            本地密钥库暂时不可用，已绑定电脑未丢失
+          </span>
+          <button
+            type="button"
+            onClick={() => setProfileInitRetryKey((k) => k + 1)}
+            className="ios-press shrink-0 rounded-full bg-[var(--ios-blue)] px-3 py-1 text-[12.5px] font-medium text-white"
+          >
+            立即重试
+          </button>
+        </div>
+      )}
 
       <ToastHost />
     </div>

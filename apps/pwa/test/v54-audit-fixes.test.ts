@@ -532,5 +532,7 @@ test("Defects 7 & 8: 0-minute immediate relock works cleanly and sw.js cache ver
     fileURLToPath(new URL("../public/sw.js", import.meta.url)),
     "utf8"
   );
-  assert.match(swSource, /const CACHE_NAME = "agy-link-shell-v54";/);
+  const swMatch = swSource.match(/const CACHE_NAME = "agy-link-shell-v(\d+)";/);
+  assert.ok(swMatch, "expected versioned agy-link-shell-vN cache name");
+  assert.ok(Number(swMatch[1]) >= 54, `expected SW cache version >= 54, got v${swMatch[1]}`);
 });

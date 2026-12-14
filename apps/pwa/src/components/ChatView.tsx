@@ -95,8 +95,44 @@ import {
 } from "../utils/artifact-utils";
 import {
   formatModelDisplayName,
-  pickCodexModelSlugFromGroupModels
+  getModelTagProfile,
+  pickCodexModelSlugFromGroupModels,
+  type ModelBadgeTone
 } from "../utils/model-display";
+
+const MODEL_BADGE_TONE_CLASSES: Record<ModelBadgeTone, string> = {
+  amber: "bg-amber-500/12 text-amber-700 dark:bg-amber-400/18 dark:text-amber-300",
+  blue: "bg-[var(--accent-soft)] text-[var(--ios-blue)]",
+  indigo: "bg-indigo-500/12 text-indigo-700 dark:bg-indigo-400/18 dark:text-indigo-300",
+  green: "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-400/18 dark:text-emerald-300",
+  neutral: "bg-[var(--fill-3)] text-[var(--label-2)]"
+};
+
+function renderModelTagPills(
+  tagProfile: ReturnType<typeof getModelTagProfile>,
+  extraClass = ""
+) {
+  if (!tagProfile) return null;
+  return (
+    <span className={`inline-flex items-center flex-wrap gap-1 ${extraClass}`}>
+      <span
+        className={`px-1.5 py-[1px] rounded-[5px] text-[10.5px] leading-[15px] font-medium shrink-0 ${
+          MODEL_BADGE_TONE_CLASSES[tagProfile.tone]
+        }`}
+      >
+        {tagProfile.badge}
+      </span>
+      {tagProfile.traits.map((trait) => (
+        <span
+          key={trait}
+          className="px-1.5 py-[1px] rounded-[5px] bg-[var(--fill-3)] text-[var(--label-2)] text-[10.5px] leading-[15px] shrink-0"
+        >
+          {trait}
+        </span>
+      ))}
+    </span>
+  );
+}
 import {
   findQuotaGroupForModel,
   formatCompactTokens,
@@ -3594,7 +3630,7 @@ export function ChatView({
                     boxShadow: "var(--pop-shadow)",
                     maxHeight: `${Math.max(paletteMaxH, 180)}px`
                   }}
-                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 mb-1.5 z-40 w-[min(324px,calc(100%-24px))] rounded-[16px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
+                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 mb-1.5 z-40 w-[min(344px,calc(100%-24px))] rounded-[16px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
                 >
                   <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
                     {models.map((m, i) => {
@@ -3605,7 +3641,11 @@ export function ChatView({
                       const quotaBucketWeek = quotaGroup?.buckets.find((b) => b.window === "weekly");
                       const minQuota = quotaGroup ? getPrimaryRemainingFraction(quotaGroup) : null;
                       const codexToday = isCodexOpt
-                        ? modelUsage?.windows.today.byModel.find((it) => it.source === "codex")
+                        ? modelUsage?.windows.today.byModel.find(
+                            (it) =>
+                              it.source === "codex" &&
+                              (m.id === "codex" || it.modelId.toLowerCase() === m.id.toLowerCase())
+                          )
                         : undefined;
                       const compactQuota =
                         quotaBucket5h && quotaBucketWeek ? (
@@ -3630,6 +3670,7 @@ export function ChatView({
                             今日 {formatCompactTokens(codexToday.totalTokens)}
                           </span>
                         ) : null;
+                      const tagProfile = getModelTagProfile(m, codexFallbackSlug);
                       return (
                         <div key={m.id}>
                           {i > 0 && <div className="ios-sep ml-3" />}
@@ -3643,32 +3684,35 @@ export function ChatView({
                                 void onUpdateConfig({ model: m.id });
                               }
                             }}
-                            className="w-full min-h-[42px] px-3 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center justify-between gap-2"
+                            className="w-full px-3 py-2 text-left active:bg-[var(--fill-2)] flex flex-col gap-1"
                           >
-                            <span className="min-w-0 inline-flex items-center gap-1.5">
-                              <span
-                                className={`text-[14.5px] leading-[20px] truncate ${
-                                  active
-                                    ? "font-semibold text-[var(--ios-blue)]"
-                                    : "text-[var(--label)]"
-                                }`}
-                              >
-                                {formatModelDisplayName(m, codexFallbackSlug)}
-                              </span>
-                              {isCodexOpt && (
-                                <span className="px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[10.5px] leading-[15px] font-medium shrink-0">
-                                  本机 CLI
+                            <span className="w-full flex items-center justify-between gap-2">
+                              <span className="min-w-0 inline-flex items-center gap-1.5">
+                                <span
+                                  className={`text-[14.5px] leading-[20px] truncate ${
+                                    active
+                                      ? "font-semibold text-[var(--ios-blue)]"
+                                      : "text-[var(--label)]"
+                                  }`}
+                                >
+                                  {formatModelDisplayName(m, codexFallbackSlug)}
                                 </span>
-                              )}
-                            </span>
-                            <span className="flex items-center gap-1.5 shrink-0">
-                              {compactQuota}
-                              <span className="w-4 flex justify-center">
-                                {active && (
-                                  <Check className="w-4 h-4 text-[var(--ios-blue)]" strokeWidth={2.7} />
+                                {isCodexOpt && (
+                                  <span className="px-1.5 rounded-full bg-[var(--fill-3)] text-[var(--label-2)] text-[10px] leading-[15px] font-medium shrink-0">
+                                    本机 CLI
+                                  </span>
                                 )}
                               </span>
+                              <span className="flex items-center gap-1.5 shrink-0">
+                                {compactQuota}
+                                <span className="w-4 flex justify-center">
+                                  {active && (
+                                    <Check className="w-4 h-4 text-[var(--ios-blue)]" strokeWidth={2.7} />
+                                  )}
+                                </span>
+                              </span>
                             </span>
+                            {renderModelTagPills(tagProfile, "w-full")}
                           </button>
                         </div>
                       );
@@ -4378,7 +4422,11 @@ export function ChatView({
               const quotaBucketWeek = quotaGroup?.buckets.find((b) => b.window === "weekly");
               const minQuota = quotaGroup ? getPrimaryRemainingFraction(quotaGroup) : null;
               const codexToday = isCodexOpt
-                ? modelUsage?.windows.today.byModel.find((it) => it.source === "codex")
+                ? modelUsage?.windows.today.byModel.find(
+                    (it) =>
+                      it.source === "codex" &&
+                      (m.id === "codex" || it.modelId.toLowerCase() === m.id.toLowerCase())
+                  )
                 : undefined;
               const quotaPill =
                 quotaBucket5h && quotaBucketWeek ? (
@@ -4403,6 +4451,7 @@ export function ChatView({
                     今日 {formatCompactTokens(codexToday.totalTokens)}
                   </span>
                 ) : null;
+              const tagProfile = getModelTagProfile(m, codexFallbackSlug);
               return (
                 <ListRow
                   key={m.id}
@@ -4418,12 +4467,14 @@ export function ChatView({
                         {formatModelDisplayName(m, codexFallbackSlug)}
                       </span>
                       {isCodexOpt && (
-                        <span className="px-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[11px] leading-[16px] font-medium shrink-0">
+                        <span className="px-1.5 rounded-full bg-[var(--fill-3)] text-[var(--label-2)] text-[10.5px] leading-[16px] font-medium shrink-0">
                           本机 CLI
                         </span>
                       )}
                     </span>
                   }
+                  subtitle={renderModelTagPills(tagProfile, "mt-0.5")}
+                  multilineSubtitle
                   accessory={
                     <span className="flex items-center gap-2 shrink-0">
                       {quotaPill}

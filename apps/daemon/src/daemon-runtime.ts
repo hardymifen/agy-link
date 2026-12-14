@@ -69,6 +69,7 @@ import {
   getSupportedThoughtLevels,
   isCodexModel,
   isInternalWorkerModel,
+  normalizeCodexModelId,
   parseAgyModelsOutput,
   parseModelAndThought,
   resolveFullModelId,
@@ -2919,7 +2920,7 @@ export class DaemonRuntime {
         const parsedReq = requestedModel ? parseModelAndThought(requestedModel) : null;
         const resolvedBaseModel = requestedModel
           ? isCodexModel(requestedModel)
-            ? CODEX_MODEL_ID
+            ? normalizeCodexModelId(requestedModel)
             : (parsedReq?.model ?? requestedModel)
           : undefined;
         const rawResolvedThought: ThoughtLevel | undefined =
@@ -3549,7 +3550,7 @@ export class DaemonRuntime {
         const parsedReq = requestedModel ? parseModelAndThought(requestedModel) : null;
         const baseModel = requestedModel
           ? isCodexModel(requestedModel)
-            ? CODEX_MODEL_ID
+            ? normalizeCodexModelId(requestedModel)
             : (parsedReq?.model ?? requestedModel)
           : parentSel.model;
         const thoughtLevel: ThoughtLevel =
@@ -3557,7 +3558,7 @@ export class DaemonRuntime {
         const fullModel =
           !isCodexModel(baseModel)
             ? resolveFullModelId(baseModel, thoughtLevel, this.availableFullModelIds)
-            : CODEX_MODEL_ID;
+            : normalizeCodexModelId(baseModel);
 
         let contextSnippet = "";
         if (UUID_RE.test(parentSessionId)) {
@@ -3606,6 +3607,7 @@ export class DaemonRuntime {
             throw new Error("当前设备未检测到已登录或已配置的 Codex CLI");
           }
           const sideSid = crypto.randomUUID();
+          const sideCodexModel = normalizeCodexModelId(baseModel);
           this.metaStore.update(sideSid, {
             isSideQuestion: true,
             ...(UUID_RE.test(parentSessionId) ? { parentSessionId } : {}),
@@ -3613,7 +3615,7 @@ export class DaemonRuntime {
             projectName: resolvedProjectName,
             projectPath: resolvedCwd,
             execPolicy: "plan",
-            lastModel: CODEX_MODEL_ID,
+            lastModel: sideCodexModel,
             lastThoughtLevel: thoughtLevel,
             lastModelUpdatedAt: nowMs,
             codexUpdatedAt: new Date(nowMs).toISOString()
@@ -3626,7 +3628,8 @@ export class DaemonRuntime {
               images,
               cwd: resolvedCwd
             },
-            thoughtLevel
+            thoughtLevel,
+            sideCodexModel
           );
           return {
             sessionId: sideSid,
@@ -3854,7 +3857,7 @@ export class DaemonRuntime {
         const currentSel = this.resolveSessionModelSelection(sessionId);
         const nextBaseModel = model
           ? isCodexModel(model)
-            ? CODEX_MODEL_ID
+            ? normalizeCodexModelId(model)
             : (parseModelAndThought(model)?.model ?? model)
           : currentSel.model;
         const supportedLevels = getSupportedThoughtLevels(
@@ -3873,7 +3876,7 @@ export class DaemonRuntime {
           this.metaStore.update(sessionId, {
             ...(model || thoughtLevel
               ? {
-                  lastModel: CODEX_MODEL_ID,
+                  lastModel: nextBaseModel,
                   lastThoughtLevel: nextThought,
                   lastModelUpdatedAt: nowMs
                 }
@@ -4550,6 +4553,27 @@ export class DaemonRuntime {
     return bridge;
   }
 
+  private getCodexModelOptions(): ModelOption[] {
+    const status = this.codexBridge.detectStatus();
+    if (!status.available) return [];
+    if (status.modelOptions && status.modelOptions.length > 0) {
+      return status.modelOptions;
+    }
+    return status.modelOption ? [status.modelOption] : [];
+  }
+
+  private resolveLegacyCodexModelId(modelId: string): string {
+    if (modelId !== CODEX_MODEL_ID) return modelId;
+    const status = this.codexBridge.detectStatus();
+    if (
+      status.configuredModel &&
+      status.modelOptions?.some((m) => m.id === `${CODEX_MODEL_ID}:${status.configuredModel}`)
+    ) {
+      return `${CODEX_MODEL_ID}:${status.configuredModel}`;
+    }
+    return status.modelOptions?.[0]?.id ?? modelId;
+  }
+
   private getAvailableModels(): ModelOption[] {
     const base = this.availableBaseModels.map((m) => ({
       ...m,
@@ -4557,12 +4581,13 @@ export class DaemonRuntime {
         m.supportedThoughtLevels ??
         getSupportedThoughtLevels(m.id, this.availableFullModelIds)
     }));
-    const codexOpt = this.codexBridge.detectStatus().modelOption;
-    if (codexOpt && !base.some((m) => m.id === codexOpt.id)) {
-      base.push({
-        ...codexOpt,
-        supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
-      });
+    for (const codexOpt of this.getCodexModelOptions()) {
+      if (!base.some((m) => m.id === codexOpt.id)) {
+        base.push({
+          ...codexOpt,
+          supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+        });
+      }
     }
     return base;
   }
@@ -4835,7 +4860,10 @@ export class DaemonRuntime {
 
     if (storedLastModel && pwaTs > txTs) {
       const parsed = parseModelAndThought(storedLastModel);
-      const base = parsed?.model ?? storedLastModel;
+      const rawBase = parsed?.model ?? storedLastModel;
+      const base = isCodexModel(rawBase)
+        ? this.resolveLegacyCodexModelId(rawBase)
+        : rawBase;
       const thought = clampThoughtLevel(
         base,
         meta.lastThoughtLevel ?? parsed?.thoughtLevel ?? "high",
@@ -4851,10 +4879,13 @@ export class DaemonRuntime {
     }
 
     if (tx.model) {
+      const txModel = isCodexModel(tx.model)
+        ? this.resolveLegacyCodexModelId(tx.model)
+        : tx.model;
       return {
-        model: tx.model,
+        model: txModel,
         thoughtLevel: clampThoughtLevel(
-          tx.model,
+          txModel,
           tx.thoughtLevel ?? meta.lastThoughtLevel ?? "high",
           this.availableFullModelIds
         )
@@ -4862,7 +4893,10 @@ export class DaemonRuntime {
     }
 
     const fallbackParsed = storedLastModel ? parseModelAndThought(storedLastModel) : null;
-    const fallbackModel = fallbackParsed?.model ?? storedLastModel ?? "gemini-4-neon";
+    const rawFallback = fallbackParsed?.model ?? storedLastModel ?? "gemini-4-neon";
+    const fallbackModel = isCodexModel(rawFallback)
+      ? this.resolveLegacyCodexModelId(rawFallback)
+      : rawFallback;
     return {
       model: fallbackModel,
       thoughtLevel: clampThoughtLevel(
@@ -4892,7 +4926,6 @@ export class DaemonRuntime {
     cfg: SessionConfigState
   ): SessionConfigState {
     const sel = this.resolveSessionModelSelection(sessionId);
-    const codexOpt = this.codexBridge.detectStatus().modelOption;
     const baseModels = (
       cfg.availableModels && cfg.availableModels.length > 0
         ? cfg.availableModels
@@ -4903,11 +4936,13 @@ export class DaemonRuntime {
         m.supportedThoughtLevels ??
         getSupportedThoughtLevels(m.id, this.availableFullModelIds)
     }));
-    if (codexOpt && !baseModels.some((m) => m.id === codexOpt.id)) {
-      baseModels.push({
-        ...codexOpt,
-        supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
-      });
+    for (const codexOpt of this.getCodexModelOptions()) {
+      if (!baseModels.some((m) => m.id === codexOpt.id)) {
+        baseModels.push({
+          ...codexOpt,
+          supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+        });
+      }
     }
     const supported = getSupportedThoughtLevels(sel.model, this.availableFullModelIds);
     const clampedThought = clampThoughtLevel(
@@ -5376,9 +5411,11 @@ export class DaemonRuntime {
   private async sendPromptViaCodex(
     sessionId: string,
     input: { text: string; displayText?: string; images?: PromptImage[]; cwd: string },
-    thoughtLevel: ThoughtLevel
+    thoughtLevel: ThoughtLevel,
+    modelId?: string
   ): Promise<void> {
     const meta = this.metaStore.get(sessionId);
+    const effectiveCodexModel = normalizeCodexModelId(modelId ?? meta.lastModel);
     const cwd = decodeCwd(input.cwd || meta.projectPath || this.config.defaultCwd);
     const execPolicy = meta.execPolicy ?? this.config.defaultExecPolicy;
     const userTs = Date.now();
@@ -5411,6 +5448,7 @@ export class DaemonRuntime {
         prompt: input.text,
         images: input.images,
         threadId: meta.codexThreadId,
+        model: effectiveCodexModel,
         thoughtLevel,
         execPolicy,
         priorContext,
@@ -5442,7 +5480,7 @@ export class DaemonRuntime {
           content: result.assistantText,
           thinking: result.thinkingText || undefined,
           toolCalls: result.toolCalls.length > 0 ? result.toolCalls : undefined,
-          model: result.modelLabel || CODEX_MODEL_ID,
+          model: result.modelLabel || effectiveCodexModel,
           usage: result.usage,
           createdAt: assistantCreatedAt
         });
@@ -5452,20 +5490,20 @@ export class DaemonRuntime {
       const latestMeta = this.metaStore.get(sessionId);
       const modelSwitchedDuringRun = Boolean(
         latestMeta.lastModel &&
-          !isCodexModel(latestMeta.lastModel) &&
+          latestMeta.lastModel !== effectiveCodexModel &&
           (latestMeta.lastModelUpdatedAt ?? 0) >= userTs
       );
       this.metaStore.recordTurnStats(sessionId, {
         tokens: result.usage?.totalTokens,
         durationMs: endTs - userTs,
-        model: modelSwitchedDuringRun ? undefined : CODEX_MODEL_ID
+        model: modelSwitchedDuringRun ? undefined : effectiveCodexModel
       });
       this.metaStore.update(sessionId, {
         codexUpdatedAt: assistantCreatedAt,
         ...(modelSwitchedDuringRun
           ? {}
           : {
-              lastModel: CODEX_MODEL_ID,
+              lastModel: effectiveCodexModel,
               lastModelUpdatedAt: endTs
             }),
         ...(result.threadId ? { codexThreadId: result.threadId } : {})
@@ -5506,7 +5544,7 @@ export class DaemonRuntime {
           content: partial.assistantText,
           thinking: partial.thinkingText || undefined,
           toolCalls: partial.toolCalls.length > 0 ? partial.toolCalls : undefined,
-          model: partial.modelLabel || CODEX_MODEL_ID,
+          model: partial.modelLabel || effectiveCodexModel,
           usage: partial.usage,
           createdAt: new Date(Math.max(userTs + 1, errEndTs - 1)).toISOString()
         });
@@ -5521,7 +5559,7 @@ export class DaemonRuntime {
       const latestErrMeta = this.metaStore.get(sessionId);
       const modelSwitchedBeforeErr = Boolean(
         latestErrMeta.lastModel &&
-          !isCodexModel(latestErrMeta.lastModel) &&
+          latestErrMeta.lastModel !== effectiveCodexModel &&
           (latestErrMeta.lastModelUpdatedAt ?? 0) >= userTs
       );
       this.metaStore.update(sessionId, {
@@ -5530,7 +5568,7 @@ export class DaemonRuntime {
         ...(modelSwitchedBeforeErr
           ? {}
           : {
-              lastModel: CODEX_MODEL_ID,
+              lastModel: effectiveCodexModel,
               lastModelUpdatedAt: errEndTs
             })
       });
@@ -5561,7 +5599,7 @@ export class DaemonRuntime {
     if (isCodexModel(sel.model)) {
       const codexStatus = this.codexBridge.detectStatus();
       if (codexStatus.available) {
-        await this.sendPromptViaCodex(sessionId, input, sel.thoughtLevel);
+        await this.sendPromptViaCodex(sessionId, input, sel.thoughtLevel, sel.model);
         return;
       }
       void this.broadcastEvent("session.event", {

@@ -8,13 +8,17 @@ import { startDesktopSidecarServer } from "../desktop-sidecar.js";
 import { DesktopBridgeClient } from "../desktop-bridge-client.js";
 import { BrainWatcher, computeUnreadState, parseAnnotationText } from "../brain-watcher.js";
 import {
+  extractCodexModelSlug,
   isCodexModel,
+  normalizeCodexModelId,
   parseAgyModelsOutput,
   parseModelAndThought,
   resolveFullModelId
 } from "../model-utils.js";
 import {
   CodexTranscriptStore,
+  GPT6_CODEX_FALLBACK_SLUGS,
+  buildCodexExecArgs,
   detectCodexRuntime,
   formatPriorContextForCodex,
   mergeChronologicalTranscripts
@@ -619,6 +623,94 @@ test("Codex model helpers, runtime detection, and transcript store merge cleanly
 
     store.deleteSession("sess-1");
     assert.equal(store.readItems("sess-1").length, 0);
+  } finally {
+    if (origBin === undefined) delete process.env.AGY_LINK_CODEX_BIN;
+    else process.env.AGY_LINK_CODEX_BIN = origBin;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test("GPT-6 Codex models preserve specific codex:<slug> IDs, discover catalog entries, and pass -c model", () => {
+  assert.equal(extractCodexModelSlug("codex"), null);
+  assert.equal(extractCodexModelSlug("codex:local"), null);
+  assert.equal(extractCodexModelSlug("codex:gpt-6.3-astra"), "gpt-6.3-astra");
+  assert.equal(normalizeCodexModelId("codex"), "codex");
+  assert.equal(normalizeCodexModelId("codex:gpt-6.3-astra"), "codex:gpt-6.3-astra");
+  assert.deepEqual(parseModelAndThought("codex:gpt-6.3-astra"), {
+    model: "codex:gpt-6.3-astra",
+    thoughtLevel: undefined
+  });
+  assert.equal(resolveFullModelId("codex:gpt-6.3-astra", "high"), "codex:gpt-6.3-astra");
+
+  const freshArgs = buildCodexExecArgs({
+    cwd: "/tmp",
+    thoughtLevel: "high",
+    execPolicy: "auto",
+    model: "codex:gpt-6.2-sol"
+  });
+  assert.equal(freshArgs.explicitModel, "gpt-6.2-sol");
+  assert.ok(freshArgs.args.includes("-c") && freshArgs.args.includes('model="gpt-6.2-sol"'));
+  assert.equal(freshArgs.args[0], "exec");
+  assert.notEqual(freshArgs.args[1], "resume");
+
+  const resumeArgs = buildCodexExecArgs({
+    cwd: "/tmp",
+    threadId: "thr-123",
+    thoughtLevel: "medium",
+    execPolicy: "plan",
+    model: "codex:gpt-6.2-sol"
+  });
+  assert.equal(resumeArgs.explicitModel, "gpt-6.2-sol");
+  assert.equal(resumeArgs.args[0], "exec");
+  assert.equal(resumeArgs.args[1], "resume");
+  assert.ok(resumeArgs.args.includes('model="gpt-6.2-sol"'));
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-codex-gpt6-"));
+  const origBin = process.env.AGY_LINK_CODEX_BIN;
+  try {
+    const fakeCodex = path.join(tmp, "codex");
+    fs.writeFileSync(fakeCodex, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    process.env.AGY_LINK_CODEX_BIN = fakeCodex;
+
+    const codexHome = path.join(tmp, "codex-home");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexHome, "cc-switch-model-catalog.json"),
+      JSON.stringify({
+        models: [
+          { slug: "gpt-6.4-astra", visibility: "list" },
+          { slug: "gpt-6.2-astra", visibility: "list" },
+          { slug: "gpt-6-astra", visibility: "list" },
+          { slug: "gpt-6.2-sol", visibility: "list" },
+          { slug: "gpt-6.1-sol", visibility: "list" },
+          { slug: "gpt-6", visibility: "list" },
+          { slug: "gpt-6.9-hidden", visibility: "hidden" },
+          { slug: "gpt-5.6-sol", visibility: "list" }
+        ]
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(codexHome, "config.toml"),
+      'model_provider = "custom"\nmodel = "gpt-6.3-astra"\n',
+      "utf8"
+    );
+
+    const detected = detectCodexRuntime(codexHome);
+    assert.equal(detected.available, true);
+    assert.deepEqual(detected.modelOption, {
+      id: "codex",
+      name: "Codex (gpt-6.3-astra)"
+    });
+    const ids = (detected.modelOptions ?? []).map((m) => m.id);
+    assert.deepEqual(ids, [
+      "codex:gpt-6.4-astra",
+      "codex:gpt-6.2-sol",
+      "codex:gpt-6.1-terra",
+      "codex:gpt-6-luna"
+    ]);
+    assert.equal(GPT6_CODEX_FALLBACK_SLUGS.length, 4);
   } finally {
     if (origBin === undefined) delete process.env.AGY_LINK_CODEX_BIN;
     else process.env.AGY_LINK_CODEX_BIN = origBin;
