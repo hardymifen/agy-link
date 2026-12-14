@@ -26,6 +26,12 @@ import {
   toFileUri,
   type ActionableArtifactItem
 } from "../utils/artifact-utils";
+import {
+  findLastSteps,
+  summarizeTurnSteps,
+  unwrapArg,
+  type StepStatus
+} from "../utils/turn-steps-utils";
 
 export {
   extractActionableArtifacts,
@@ -34,6 +40,7 @@ export {
   parseApprovalMessage,
   parseArtifactFeedbackMessage,
   toFileUri,
+  unwrapArg,
   type ActionableArtifactItem
 };
 
@@ -47,24 +54,6 @@ type ToolCalls = NonNullable<TranscriptItem["toolCalls"]>;
 type ToolStatus = "pending" | "running" | "completed" | "failed";
 
 /* ---------------- Pure helpers ---------------- */
-
-/** If a value is a JSON-encoded string ("\"x\"", "[..]", "{..}"), parse it. */
-export function unwrapArg(val: unknown): unknown {
-  if (typeof val !== "string") return val;
-  const t = val.trim();
-  if (
-    (t.startsWith('"') && t.endsWith('"')) ||
-    (t.startsWith("[") && t.endsWith("]")) ||
-    (t.startsWith("{") && t.endsWith("}"))
-  ) {
-    try {
-      return JSON.parse(t);
-    } catch {
-      return val;
-    }
-  }
-  return val;
-}
 
 function getArgs(input: unknown): Record<string, unknown> {
   const raw = unwrapArg(input);
@@ -272,47 +261,6 @@ function prettyArgs(input: unknown): string {
 }
 
 /* ---------------- Steps (update_steps) ---------------- */
-
-type StepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
-interface PlanStep {
-  title: string;
-  status: StepStatus;
-}
-
-function normalizeStepStatus(v: unknown): StepStatus {
-  const s = typeof v === "string" ? v.toLowerCase().trim() : "";
-  if (s === "done" || s === "completed" || s === "complete") return "done";
-  if (s === "in_progress" || s === "running" || s === "active") return "in_progress";
-  if (s === "skipped") return "skipped";
-  if (s === "failed" || s === "error") return "failed";
-  return "pending";
-}
-
-function parsePlanSteps(input: unknown): PlanStep[] | null {
-  const args = getArgs(input);
-  const raw = unwrapArg(args.steps);
-  if (!Array.isArray(raw)) return null;
-  const out: PlanStep[] = [];
-  for (const it of raw) {
-    const item = unwrapArg(it);
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const title = unwrapArg(rec.title ?? rec.name ?? rec.text);
-    if (typeof title !== "string" || !title.trim()) continue;
-    out.push({ title: title.trim(), status: normalizeStepStatus(unwrapArg(rec.status)) });
-  }
-  return out.length > 0 ? out : null;
-}
-
-function findLastSteps(toolCalls: ToolCalls): PlanStep[] | null {
-  for (let i = toolCalls.length - 1; i >= 0; i--) {
-    const tc = toolCalls[i];
-    if (toolNameLower(tc.name) !== "update_steps") continue;
-    const parsed = parsePlanSteps(tc.input);
-    if (parsed) return parsed;
-  }
-  return null;
-}
 
 function findLastFocus(toolCalls: ToolCalls): string | null {
   for (let i = toolCalls.length - 1; i >= 0; i--) {
@@ -708,14 +656,10 @@ export function TurnStepsCard({
   const steps = useMemo(() => findLastSteps(toolCalls), [toolCalls]);
   const [expandedWhenDone, setExpandedWhenDone] = useState(false);
   if (!steps) return null;
-  const done = steps.filter((s) => s.status === "done").length;
-  const failedSteps = steps.filter((s) => s.status === "failed").length;
-  const allFinishedCleanly =
-    !isStreaming &&
-    failedSteps === 0 &&
-    steps.every((s) => s.status === "done" || s.status === "skipped");
+  const summary = summarizeTurnSteps(steps, isStreaming);
+  const { done, total, allFinishedCleanly, defaultCollapsed } = summary;
 
-  if (allFinishedCleanly && !expandedWhenDone) {
+  if (defaultCollapsed && !expandedWhenDone) {
     return (
       <button
         type="button"
@@ -724,9 +668,17 @@ export function TurnStepsCard({
         className="ios-press my-1 w-full min-h-[34px] rounded-[11px] bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] px-3 py-1.5 flex items-center justify-between gap-2 text-left"
       >
         <span className="flex items-center gap-2 min-w-0">
-          <CircleCheck className="w-4 h-4 shrink-0 text-[var(--ios-green)]" strokeWidth={2.3} />
+          {allFinishedCleanly ? (
+            <CircleCheck className="w-4 h-4 shrink-0 text-[var(--ios-green)]" strokeWidth={2.3} />
+          ) : (
+            <span className="w-4 h-4 rounded-full bg-[var(--fill-3)] text-[var(--label-3)] flex items-center justify-center shrink-0">
+              <Minus className="w-2.5 h-2.5" strokeWidth={2.8} />
+            </span>
+          )}
           <span className="text-[13px] font-medium text-[var(--label-2)] truncate tabular-nums">
-            已完成全部 {done}/{steps.length} 项任务步骤
+            {allFinishedCleanly
+              ? `已完成全部 ${done}/${total} 项任务步骤`
+              : `任务进度（已停止 · ${done}/${total}）`}
           </span>
         </span>
         <span className="shrink-0 inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--ios-blue)]">
@@ -743,9 +695,9 @@ export function TurnStepsCard({
         <span className="text-[12.5px] font-semibold text-[var(--label-2)]">任务进度</span>
         <span className="flex items-center gap-2">
           <span className="text-[12.5px] tabular-nums text-[var(--label-2)]">
-            {done}/{steps.length}
+            {done}/{total}
           </span>
-          {allFinishedCleanly && (
+          {defaultCollapsed && (
             <button
               type="button"
               onClick={() => setExpandedWhenDone(false)}
