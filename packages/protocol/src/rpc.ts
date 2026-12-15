@@ -100,6 +100,7 @@ export interface SessionMeta {
   execPolicy?: ExecPolicy;
   /** The policy in force before the session entered "plan", restored when the plan is approved. */
   execPolicyBeforePlan?: ExecPolicy;
+  projectId?: string;
   projectName?: string;
   projectPath?: string;
   totalTokens?: number;

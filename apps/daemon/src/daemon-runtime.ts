@@ -2703,12 +2703,31 @@ export class DaemonRuntime {
           });
         }
 
-        // Preserve sessions that have local Codex turns even if desktop placeholder was empty
+        // Preserve sessions that have local or in-flight Codex turns even if desktop placeholder was empty
         for (const meta of this.metaStore.listAll()) {
-          if (meta.deleted || !meta.codexUpdatedAt) continue;
+          if (meta.deleted) continue;
+          const isRunningCodexOrSession =
+            this.desktopRunningSessions.has(meta.sessionId) ||
+            this.isAnyBridgeRunning(meta.sessionId) ||
+            this.inFlightPrompts.has(meta.sessionId);
+          const hasCodexActivity =
+            Boolean(meta.codexUpdatedAt) ||
+            Boolean(meta.codexThreadId) ||
+            (isCodexModel(meta.lastModel) &&
+              (isRunningCodexOrSession ||
+                this.codexTranscripts.readItems(meta.sessionId).length > 0));
+          if (!hasCodexActivity) continue;
+
           const codexItems = this.codexTranscripts.readItems(meta.sessionId);
           const firstCodexUser = codexItems.find((i) => i.role === "user");
           const firstCodexAssistant = codexItems.find((i) => i.role === "assistant");
+          const effectiveCodexUpdatedAt =
+            meta.codexUpdatedAt ||
+            codexItems[codexItems.length - 1]?.createdAt ||
+            meta.lastViewedAt ||
+            (meta.lastModelUpdatedAt
+              ? new Date(meta.lastModelUpdatedAt).toISOString()
+              : new Date().toISOString());
           const derivedTitle =
             meta.customTitle ||
             meta.autoTitle ||
@@ -2718,12 +2737,46 @@ export class DaemonRuntime {
               imageCount: firstCodexUser?.images?.length
             }) ||
             "Codex 对话";
+          const sqlEntry = sqlIndex.get(meta.sessionId);
+          const liveDesk = this.liveDesktopStates.get(meta.sessionId);
+          const resolvedCwd = decodeCwd(
+            sqlEntry?.projectPath || meta.projectPath || this.config.defaultCwd
+          );
+          const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+          const matchedProjByPath = !isTempWorkspacePath(resolvedCwd)
+            ? projectByPath.get(path.resolve(resolvedCwd))
+            : undefined;
+          const resolvedProjectId =
+            sqlEntry?.projectId ??
+            liveDesk?.projectId ??
+            meta.projectId ??
+            fallbackProj?.projectId ??
+            matchedProjByPath?.projectId;
+          const resolvedProjectName =
+            (sqlEntry && !sqlEntry.isCliTemp ? sqlEntry.projectName : undefined) ??
+            meta.projectName ??
+            fallbackProj?.projectName ??
+            matchedProjByPath?.projectName ??
+            (path.basename(resolvedCwd) || "未分类项目");
+
           const existing = merged.get(meta.sessionId);
           if (existing) {
             const exMs = Date.parse(existing.updatedAt);
-            const cxMs = Date.parse(meta.codexUpdatedAt);
+            const cxMs = Date.parse(effectiveCodexUpdatedAt);
             if (Number.isFinite(cxMs) && (!Number.isFinite(exMs) || cxMs > exMs)) {
-              existing.updatedAt = meta.codexUpdatedAt;
+              existing.updatedAt = effectiveCodexUpdatedAt;
+            }
+            if (!existing.projectId && resolvedProjectId) {
+              existing.projectId = resolvedProjectId;
+            }
+            if (
+              (!existing.projectName || existing.projectName === "未分类项目") &&
+              resolvedProjectName
+            ) {
+              existing.projectName = resolvedProjectName;
+            }
+            if (isRunningCodexOrSession) {
+              existing.running = true;
             }
             if (
               !meta.customTitle &&
@@ -2735,23 +2788,16 @@ export class DaemonRuntime {
             }
             continue;
           }
-          const resolvedCwd = meta.projectPath || this.config.defaultCwd;
-          const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
           merged.set(meta.sessionId, {
             sessionId: meta.sessionId,
             cwd: resolvedCwd,
             title: derivedTitle,
-            updatedAt: meta.codexUpdatedAt,
+            updatedAt: effectiveCodexUpdatedAt,
             source: "brain",
-            running:
-              this.desktopRunningSessions.has(meta.sessionId) ||
-              this.isAnyBridgeRunning(meta.sessionId),
+            running: isRunningCodexOrSession,
             appDataDir: "antigravity",
-            projectId: fallbackProj?.projectId,
-            projectName:
-              meta.projectName ??
-              fallbackProj?.projectName ??
-              (path.basename(resolvedCwd) || "未分类项目"),
+            projectId: resolvedProjectId,
+            projectName: resolvedProjectName,
             projectPath: resolvedCwd,
             isCliTemp: false,
             meta
@@ -2914,6 +2960,9 @@ export class DaemonRuntime {
               : this.brainWatcher.readAnnotationMeta(item.sessionId);
 
           if (live) {
+            if (!item.projectId && (live.projectId || sqlMeta?.projectId)) {
+              item.projectId = live.projectId ?? sqlMeta?.projectId;
+            }
             item.runState = live.runState;
             item.running =
               this.isAnyBridgeRunning(item.sessionId) ||
@@ -3217,8 +3266,10 @@ export class DaemonRuntime {
                 resolvedBaseModel && isCodexModel(resolvedBaseModel) && policy === "ask"
                   ? "auto"
                   : (policy ?? this.config.defaultExecPolicy);
+              const effectiveProjectId = created.projectId || resolvedProjectId;
               const metaPatch: Partial<SessionMeta> = {
                 execPolicy: effectivePolicy,
+                ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
                 projectName: resolvedProjectName,
                 projectPath: cwd,
                 ...(cleanInitialTitle ? { autoTitle: cleanInitialTitle } : {})
@@ -3261,6 +3312,7 @@ export class DaemonRuntime {
         let cfg = await bridge.createSession(cwd, policy);
         this.sessionAppDirs.set(cfg.sessionId, "antigravity");
         const acpMetaPatch: Partial<SessionMeta> = {
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
           projectName: resolvedProjectName,
           projectPath: cwd,
           ...(cleanInitialTitle ? { autoTitle: cleanInitialTitle } : {})
@@ -3744,10 +3796,15 @@ export class DaemonRuntime {
           ) {
             const created = this.createdDesktopMetadata.get(sessionId);
             this.createdDesktopMetadata.delete(sessionId);
-            const alreadyInSql = this.brainWatcher.getSqliteSnapshot().summaries.has(sessionId);
+            const sqlSnap = this.brainWatcher.getSqliteSnapshot();
+            const sqlEntry = sqlSnap.summaries.get(sessionId);
+            const alreadyInSql = Boolean(sqlEntry && !sqlEntry.isEmptyPlaceholder);
             if (!alreadyInSql && (created || (await this.desktopBridge.isAvailable()))) {
               const resolvedCwd = created?.cwd || decodeCwd(cwd);
               const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+              const matchedByPath = !isTempWorkspacePath(resolvedCwd)
+                ? sqlSnap.projectByPath.get(path.resolve(resolvedCwd))
+                : undefined;
               const title =
                 prePromptMeta.customTitle ||
                 establishedTitle ||
@@ -3755,11 +3812,17 @@ export class DaemonRuntime {
                 "新对话";
               this.promptedDesktopSessions.set(sessionId, {
                 cwd: resolvedCwd,
-                projectId: created?.projectId ?? fallbackProj?.projectId,
+                projectId:
+                  created?.projectId ??
+                  prePromptMeta.projectId ??
+                  sqlEntry?.projectId ??
+                  fallbackProj?.projectId ??
+                  matchedByPath?.projectId,
                 projectName:
                   created?.projectName ??
                   this.metaStore.get(sessionId).projectName ??
                   fallbackProj?.projectName ??
+                  matchedByPath?.projectName ??
                   (path.basename(resolvedCwd) || "新项目"),
                 title,
                 createdAt: new Date().toISOString()
@@ -5750,6 +5813,16 @@ export class DaemonRuntime {
         }
       }
     }
+
+    const initialUserItem: TranscriptItem = {
+      id: `codex-u-${userTs}`,
+      role: "user",
+      content: input.displayText ?? input.text,
+      images: input.images && input.images.length > 0 ? input.images : undefined,
+      createdAt: userCreatedAt
+    };
+    this.codexTranscripts.appendItems(sessionId, [initialUserItem]);
+    this.metaStore.update(sessionId, { codexUpdatedAt: userCreatedAt });
 
     void this.broadcastEvent("sessions.changed", { ts: Date.now() });
 

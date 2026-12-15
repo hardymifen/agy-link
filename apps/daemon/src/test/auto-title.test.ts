@@ -349,6 +349,66 @@ test("DaemonRuntime auto-titles new GPT 6.3 sessions, upgrades media titles afte
       listRes.sessions.find((s) => s.sessionId === sidExistingTitled)?.title,
       "十二月立项评审记录"
     );
+
+    // Case 7: Brand-new GPT 6.3 conversation MUST remain visible in session.list with its exact
+    // projectId WHILE Turn 1 is still running (even if promptedDesktopSessions cache is empty).
+    const sidInFlight = "503ea686-45c6-48d4-bf0d-a26b11903a7c";
+    nextCreateId = sidInFlight;
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    let codexRunningNow = false;
+    priv.codexBridge.isRunning = () => codexRunningNow;
+    priv.codexBridge.runTurn = async (inp) => {
+      codexRunningNow = true;
+      (inp.onThreadId as ((tid: string) => void) | undefined)?.("01a279c7-test");
+      await turnGate;
+      codexRunningNow = false;
+      return {
+        threadId: "01a279c7-test",
+        assistantText: "已完成视频脚本生成。",
+        thinkingText: "",
+        toolCalls: [],
+        modelLabel: "gpt-6.3-astra"
+      };
+    };
+
+    await priv.dispatchRpc("session.create", {
+      cwd: tmp,
+      projectId: "proj-video",
+      model: "codex:gpt-6.3-astra",
+      title: "生成产品宣传视频分镜"
+    });
+    await priv.dispatchRpc("session.prompt", {
+      sessionId: sidInFlight,
+      text: "生成产品宣传视频分镜",
+      cwd: tmp
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Simulate empty in-memory promptedDesktopSessions (e.g. SQLite placeholder present or daemon restart)
+    (priv as unknown as { promptedDesktopSessions: Map<string, unknown> }).promptedDesktopSessions.clear();
+
+    const midRunList = (await priv.dispatchRpc("session.list", {})) as {
+      sessions: Array<{ sessionId: string; title: string; running: boolean; projectId?: string }>;
+    };
+    const midItem = midRunList.sessions.find((s) => s.sessionId === sidInFlight);
+    assert.ok(midItem, "in-flight Turn 1 GPT 6.3 conversation must never disappear from session.list");
+    assert.equal(midItem.title, "生成产品宣传视频分镜");
+    assert.equal(midItem.running, true);
+    assert.equal(midItem.projectId, "proj-1");
+
+    releaseTurn();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const postRunList = (await priv.dispatchRpc("session.list", {})) as {
+      sessions: Array<{ sessionId: string; title: string; running: boolean; projectId?: string }>;
+    };
+    const postItem = postRunList.sessions.find((s) => s.sessionId === sidInFlight);
+    assert.ok(postItem);
+    assert.equal(postItem.projectId, "proj-1");
+    assert.equal(postItem.running, false);
   } finally {
     await runtime.stop();
     if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;

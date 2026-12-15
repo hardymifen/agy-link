@@ -752,13 +752,25 @@ export function SessionDrawer({
   const defaultExpandedKeysRef = useRef<Set<string> | null>(null);
 
   const groups = useMemo<ProjectGroup[]>(() => {
+    const normPath = (p: string) => p.replace(/[\\/]+$/, "");
+    const pidByNormCwd = new Map<string, string>();
+    for (const s of filtered) {
+      const pid =
+        s.projectId && s.projectId !== "default-cli-project" ? s.projectId : undefined;
+      const cwd = normPath(s.projectPath || s.cwd || "");
+      if (pid && cwd && !pidByNormCwd.has(cwd)) {
+        pidByNormCwd.set(cwd, pid);
+      }
+    }
+
     const map = new Map<string, ProjectGroup>();
     for (const s of filtered) {
       const name = s.projectName || "未分类项目";
       const cwd = s.projectPath || s.cwd || defaultCwd;
-      const pid =
+      const explicitPid =
         s.projectId && s.projectId !== "default-cli-project" ? s.projectId : undefined;
-      const key = pid ? `pid:${pid}` : `name:${name}:${cwd}`;
+      const pid = explicitPid ?? pidByNormCwd.get(normPath(cwd));
+      const key = pid ? `pid:${pid}` : `name:${name}:${normPath(cwd)}`;
 
       const existing = map.get(key);
       const isUnread = isSessionUnread(s, effectiveReadingId);
@@ -795,15 +807,33 @@ export function SessionDrawer({
 
     // Seed stable spatial project ranks once from initial recency so background turns
     // in other projects never cause project cards to jump or auto-collapse/expand.
+    // Brand-new project groups created after initial mount with the freshest activity go to the top.
+    const hadExistingRanks = projectRankRef.current.size > 0;
+    let newestExistingAt = "";
+    if (hadExistingRanks) {
+      for (const g of list) {
+        if (projectRankRef.current.has(g.key) && g.latestAt > newestExistingAt) {
+          newestExistingAt = g.latestAt;
+        }
+      }
+    }
     const unranked = list.filter((g) => !projectRankRef.current.has(g.key));
     if (unranked.length > 0) {
       unranked.sort((a, b) => {
         if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
         return b.latestAt.localeCompare(a.latestAt);
       });
+      let topInsertRank = -1;
+      for (const r of projectRankRef.current.values()) {
+        if (r < topInsertRank) topInsertRank = r - 1;
+      }
       let nextRank = projectRankRef.current.size;
       for (const g of unranked) {
-        projectRankRef.current.set(g.key, nextRank++);
+        if (hadExistingRanks && (g.hasRunning || g.latestAt >= newestExistingAt)) {
+          projectRankRef.current.set(g.key, topInsertRank--);
+        } else {
+          projectRankRef.current.set(g.key, nextRank++);
+        }
       }
     }
 
@@ -820,12 +850,12 @@ export function SessionDrawer({
     return list;
   }, [filtered, defaultCwd, effectiveReadingId, query]);
 
-  // Auto-expand active project + initial top-3 projects stably
+  // Auto-expand active project, projects with running sessions, + initial top-3 projects stably
   const isGroupExpanded = (g: ProjectGroup, idx: number): boolean => {
     if (query.trim()) return true;
     if (g.key in expandedGroups) return expandedGroups[g.key];
     const containsActive = g.sessions.some((s) => s.sessionId === activeSessionId);
-    if (containsActive) return true;
+    if (containsActive || g.hasRunning) return true;
     if (defaultExpandedKeysRef.current) {
       return defaultExpandedKeysRef.current.has(g.key);
     }
