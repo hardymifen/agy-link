@@ -95,21 +95,83 @@ test("DaemonRuntime auto-titles new GPT 6.3 sessions, upgrades media titles afte
     const sidNew = "11111111-2222-4333-8444-555555555555";
     const sidEmptyFirst = "22222222-3333-4444-8555-666666666666";
     const sidHistorical = "7f97f544-6811-4444-8555-777777777777";
+    const sidExistingSummary = "2e886b60-a492-4518-9264-2acfc32ff860";
+    const sidExistingTitled = "92fb32bc-dae7-449a-b742-b31f9c6bdccb";
+    const sidOverwrittenByV59 = "5a8e3938-0bb8-492d-9ffa-a8c860b70d46";
 
     let nextCreateId = sidNew;
     const desktopConvs = new Map<string, { id: string; title?: string; summary?: string; runState: string }>([
-      [sidHistorical, { id: sidHistorical, title: "", summary: "", runState: "RUN_STATE_IDLE" }]
+      [sidHistorical, { id: sidHistorical, title: "", summary: "", runState: "RUN_STATE_IDLE" }],
+      [
+        sidExistingSummary,
+        {
+          id: sidExistingSummary,
+          title: "",
+          summary: "原有的历史会话主题",
+          runState: "RUN_STATE_IDLE"
+        }
+      ],
+      [
+        sidExistingTitled,
+        {
+          id: sidExistingTitled,
+          title: "十二月立项评审记录",
+          summary: "",
+          runState: "RUN_STATE_IDLE"
+        }
+      ],
+      [
+        sidOverwrittenByV59,
+        {
+          id: sidOverwrittenByV59,
+          title: "顺便问个小问题",
+          summary: "原有的系统架构方案",
+          runState: "RUN_STATE_IDLE"
+        }
+      ]
     ]);
+
+    // Write prior Brain transcripts for historical conversations
+    for (const [histId, firstQuestion] of [
+      [sidExistingSummary, "原有的历史会话主题详细需求"],
+      [sidExistingTitled, "十二月立项评审记录整理"],
+      [sidOverwrittenByV59, "原有的系统架构方案设计"]
+    ] as const) {
+      const logDir = path.join(tmp, "brain", histId, ".system_generated", "logs");
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logDir, "transcript.jsonl"),
+        JSON.stringify({
+          type: "USER_INPUT",
+          content: `<USER_REQUEST>${firstQuestion}</USER_REQUEST>`
+        }) +
+          "\n" +
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            content: "好的，已整理完成。"
+          }) +
+          "\n",
+        "utf8"
+      );
+    }
+    priv.metaStore.update(sidOverwrittenByV59, {
+      autoTitle: "顺便问个小问题",
+      lastModel: "codex:gpt-6.3-astra"
+    });
 
     priv.desktopBridge = {
       isAvailable: async () => true,
       listConversations: async () => Array.from(desktopConvs.values()),
-      getConversationState: async (id) => ({
-        ok: true,
-        exists: desktopConvs.has(id),
-        conversationId: id,
-        runState: "RUN_STATE_IDLE"
-      }),
+      getConversationState: async (id) => {
+        const c = desktopConvs.get(id);
+        return {
+          ok: true,
+          exists: Boolean(c),
+          conversationId: id,
+          title: c?.title || c?.summary || undefined,
+          runState: c?.runState ?? "RUN_STATE_IDLE"
+        };
+      },
       createConversation: async (inp) => {
         createdCalls.push(inp);
         const id = nextCreateId;
@@ -202,7 +264,71 @@ test("DaemonRuntime auto-titles new GPT 6.3 sessions, upgrades media titles afte
       true
     );
 
-    // Verify session.list also reflects the clean title and never overwrites customTitle
+    // Case 4: Self-healing restores historical conversation whose Desktop title was accidentally overwritten by v59 autoTitle
+    assert.equal(
+      desktopConvs.get(sidOverwrittenByV59)?.title,
+      "原有的系统架构方案",
+      "overwritten historical Desktop title automatically self-heals to original summary"
+    );
+    assert.equal(priv.metaStore.get(sidOverwrittenByV59).autoTitle, undefined);
+
+    // Case 5: Asking a follow-up question with GPT 6.3 inside an existing historical conversation MUST NEVER change its title!
+    priv.metaStore.update(sidExistingSummary, {
+      lastModel: "codex:gpt-6.3-astra",
+      lastModelUpdatedAt: Date.now()
+    });
+    priv.metaStore.update(sidExistingTitled, {
+      lastModel: "codex:gpt-6.3-astra",
+      lastModelUpdatedAt: Date.now()
+    });
+
+    const updatesBeforeFollowUp = updatedCalls.length;
+    await priv.dispatchRpc("session.prompt", {
+      sessionId: sidExistingSummary,
+      text: "顺便问一下这个接口为什么报错？",
+      cwd: tmp
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    await priv.dispatchRpc("session.prompt", {
+      sessionId: sidExistingTitled,
+      text: "帮我再补充一段风险说明",
+      cwd: tmp
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Also Case 6: Asking a 2nd follow-up question in a GPT 6.3 conversation MUST NEVER overwrite Turn 1's title
+    await priv.dispatchRpc("session.prompt", {
+      sessionId: sidEmptyFirst,
+      text: "继续看第二个页面",
+      cwd: tmp
+    });
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(
+      desktopConvs.get(sidExistingSummary)?.title,
+      "",
+      "historical session relying on Desktop summary must never get annotations.title overwritten"
+    );
+    assert.equal(priv.metaStore.get(sidExistingSummary).autoTitle, undefined);
+    assert.equal(
+      desktopConvs.get(sidExistingTitled)?.title,
+      "十二月立项评审记录",
+      "historical titled session must keep its original title when queried with GPT 6.3"
+    );
+    assert.equal(priv.metaStore.get(sidExistingTitled).autoTitle, undefined);
+    assert.equal(
+      desktopConvs.get(sidEmptyFirst)?.title,
+      "移动端布局溢出已定位并修复",
+      "second turn must not overwrite Turn 1 title"
+    );
+    assert.equal(
+      updatedCalls.slice(updatesBeforeFollowUp).length,
+      0,
+      "no Desktop title updates may fire on follow-up turns in existing conversations"
+    );
+
+    // Verify session.list also reflects the clean titles and never overwrites customTitle
     priv.metaStore.update(sidNew, { customTitle: "手动指定标题" });
     const listRes = (await priv.dispatchRpc("session.list", {})) as {
       sessions: Array<{ sessionId: string; title: string }>;
@@ -214,6 +340,14 @@ test("DaemonRuntime auto-titles new GPT 6.3 sessions, upgrades media titles afte
     assert.equal(
       listRes.sessions.find((s) => s.sessionId === sidHistorical)?.title,
       "优化首页加载首屏渲染性能"
+    );
+    assert.equal(
+      listRes.sessions.find((s) => s.sessionId === sidExistingSummary)?.title,
+      "原有的历史会话主题"
+    );
+    assert.equal(
+      listRes.sessions.find((s) => s.sessionId === sidExistingTitled)?.title,
+      "十二月立项评审记录"
     );
   } finally {
     await runtime.stop();

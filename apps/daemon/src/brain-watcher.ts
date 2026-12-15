@@ -3782,13 +3782,13 @@ export class BrainWatcher {
     }
   }
 
-  private readFirstUserPreview(convId: string): string | undefined {
+  readFirstUserPreview(convId: string, maxChars = 48): string | undefined {
     const p = this.getTranscriptPath(convId);
     if (!fs.existsSync(p)) return undefined;
     try {
       const fd = fs.openSync(p, "r");
       try {
-        const buf = Buffer.alloc(16 * 1024);
+        const buf = Buffer.alloc(64 * 1024);
         const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
         const text = buf.subarray(0, bytesRead).toString("utf8");
         for (const line of text.split(/\r?\n/)) {
@@ -3799,7 +3799,7 @@ export class BrainWatcher {
             const cleaned = cleanUserInput(extractTextContent(obj.content))
               .replace(/\s+/g, " ")
               .trim();
-            if (cleaned) return cleaned.slice(0, 48);
+            if (cleaned) return cleaned.slice(0, maxChars);
           } catch {
             // partial JSON line
           }
@@ -3811,6 +3811,26 @@ export class BrainWatcher {
       // ignore
     }
     return undefined;
+  }
+
+  hasTranscriptMessages(convId: string): boolean {
+    const p = this.getTranscriptPath(convId);
+    if (!fs.existsSync(p)) return false;
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile() || st.size <= 2) return false;
+      const fd = fs.openSync(p, "r");
+      try {
+        const buf = Buffer.alloc(Math.min(64 * 1024, st.size));
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        const text = buf.subarray(0, bytesRead).toString("utf8");
+        return text.includes('"USER_INPUT"') || text.includes('"PLANNER_RESPONSE"');
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
   }
 
   private readLogMtimeMs(convId: string): number | undefined {

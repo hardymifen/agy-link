@@ -723,14 +723,72 @@ export class DaemonRuntime {
     return upper.includes("RUNNING") || upper.includes("CANCELLING");
   }
 
+  private hasPriorConversationHistory(sessionId: string): boolean {
+    const meta = this.metaStore.get(sessionId);
+    if (meta.continuedFromSessionId) return true;
+    if (
+      this.codexTranscripts
+        .readItems(sessionId)
+        .some((i) => i.role === "user" || i.role === "assistant")
+    ) {
+      return true;
+    }
+    if (this.brainWatcher.hasTranscriptMessages(sessionId)) {
+      return true;
+    }
+    return false;
+  }
+
   /**
-   * Resolves or derives an automatic title for a conversation whose Desktop title & summary are empty
-   * (such as GPT/Codex conversations created from PWA) and syncs it to Antigravity Desktop.
+   * Returns an already-established title on this conversation (excluding our own generic Turn-1
+   * media placeholder autoTitle so image/file Turn-1 prompts can still upgrade after reply).
+   */
+  private getEstablishedNonPlaceholderTitle(sessionId: string): string {
+    const meta = this.metaStore.get(sessionId);
+    const ownPlaceholder =
+      meta.autoTitle && isGenericMediaPlaceholderTitle(meta.autoTitle)
+        ? meta.autoTitle.trim()
+        : "";
+    const shortId = sessionId.slice(0, 8);
+    const isRealTitle = (candidate?: string): candidate is string => {
+      const s = (candidate ?? "").trim();
+      if (!s || isUntitledConversationTitle(s) || s === shortId) return false;
+      if (ownPlaceholder && s === ownPlaceholder) return false;
+      return true;
+    };
+
+    if (isRealTitle(meta.customTitle)) return meta.customTitle.trim();
+    const live = this.liveDesktopStates.get(sessionId);
+    if (isRealTitle(live?.summary)) return live!.summary!.trim();
+    if (isRealTitle(live?.title)) return live!.title!.trim();
+    const sqlMeta = this.brainWatcher.getSqliteSnapshot().summaries.get(sessionId);
+    if (isRealTitle(sqlMeta?.title)) return sqlMeta!.title.trim();
+    const annTitle = this.brainWatcher.readAnnotationMeta(sessionId).title;
+    if (isRealTitle(annTitle)) return annTitle.trim();
+    if (isRealTitle(meta.autoTitle)) return meta.autoTitle.trim();
+    return "";
+  }
+
+  /**
+   * Resolves or derives an automatic title ONLY for a conversation whose Desktop title & summary
+   * are both empty (such as GPT/Codex conversations created from PWA). Always prefers the
+   * conversation's first turn (Brain Turn 1 first, then Codex Turn 1) and never overwrites an
+   * established conversation title.
    */
   private resolveOrBackfillAutoTitle(sessionId: string): string {
     const meta = this.metaStore.get(sessionId);
     if (meta.customTitle && !isUntitledConversationTitle(meta.customTitle)) {
       return meta.customTitle.trim();
+    }
+    const firstBrainUser = this.brainWatcher.readFirstUserPreview(sessionId, 160);
+    if (firstBrainUser) {
+      const brainDerived = deriveAutoConversationTitle({ userText: firstBrainUser });
+      if (brainDerived) {
+        if (meta.autoTitle !== brainDerived) {
+          this.metaStore.update(sessionId, { autoTitle: brainDerived });
+        }
+        return brainDerived;
+      }
     }
     if (meta.autoTitle && !isUntitledConversationTitle(meta.autoTitle)) {
       return meta.autoTitle.trim();
@@ -752,15 +810,56 @@ export class DaemonRuntime {
     return "";
   }
 
-  private async syncAutoTitleToDesktop(sessionId: string, title: string): Promise<void> {
+  private async syncAutoTitleToDesktop(
+    sessionId: string,
+    title: string,
+    options?: { allowUpgradeFrom?: string; forceRestore?: boolean }
+  ): Promise<void> {
     const clean = title.trim();
     if (!UUID_RE.test(sessionId) || !clean || isUntitledConversationTitle(clean)) return;
     const meta = this.metaStore.get(sessionId);
     if (meta.customTitle && meta.customTitle.trim() && meta.customTitle.trim() !== clean) {
       return;
     }
-    if (this.syncedDesktopAutoTitles.get(sessionId) === clean) return;
+    if (!options?.forceRestore && this.syncedDesktopAutoTitles.get(sessionId) === clean) return;
     if (!(await this.desktopBridge.isAvailable())) return;
+
+    const allowPrev = (options?.allowUpgradeFrom ?? "").trim();
+    if (!options?.forceRestore) {
+      const live = this.liveDesktopStates.get(sessionId);
+      if (live) {
+        const liveSummary = (live.summary ?? "").trim();
+        const liveTitle = (live.title ?? "").trim();
+        if (liveSummary && !isUntitledConversationTitle(liveSummary)) {
+          return;
+        }
+        if (
+          liveTitle &&
+          !isUntitledConversationTitle(liveTitle) &&
+          liveTitle !== clean &&
+          (!allowPrev || liveTitle !== allowPrev)
+        ) {
+          return;
+        }
+      } else {
+        try {
+          const st = await this.desktopBridge.getConversationState(sessionId);
+          const curTitle = (st.title ?? "").trim();
+          if (
+            st.exists &&
+            curTitle &&
+            !isUntitledConversationTitle(curTitle) &&
+            curTitle !== clean &&
+            (!allowPrev || curTitle !== allowPrev)
+          ) {
+            return;
+          }
+        } catch {
+          // Proceed only if conversation state probe is transiently unavailable
+        }
+      }
+    }
+
     try {
       await this.desktopBridge.updateConversation(sessionId, { title: clean });
       if (this.syncedDesktopAutoTitles.size >= 512) {
@@ -769,7 +868,12 @@ export class DaemonRuntime {
       }
       this.syncedDesktopAutoTitles.set(sessionId, clean);
       const live = this.liveDesktopStates.get(sessionId);
-      if (live && isUntitledConversationTitle(live.title)) {
+      if (
+        live &&
+        (options?.forceRestore ||
+          isUntitledConversationTitle(live.title) ||
+          (allowPrev && (live.title ?? "").trim() === allowPrev))
+      ) {
         live.title = clean;
       }
     } catch (err) {
@@ -799,6 +903,50 @@ export class DaemonRuntime {
 
       for (const c of list) {
         const isRunning = this.isRunStateActive(c.runState);
+        const cMeta = this.metaStore.get(c.id);
+        // Self-heal historical conversations whose established Desktop summary or Brain Turn-1
+        // topic was accidentally overwritten by a follow-up autoTitle in v59.
+        if (
+          !isRunning &&
+          !this.isSessionActivelyRunning(c.id) &&
+          !cMeta.customTitle &&
+          cMeta.autoTitle
+        ) {
+          const curTitle = (c.title ?? "").trim();
+          const curSummary = (c.summary ?? "").trim();
+          const autoTrim = cMeta.autoTitle.trim();
+          if (
+            curTitle &&
+            !isUntitledConversationTitle(curTitle) &&
+            !isGenericMediaPlaceholderTitle(curTitle) &&
+            curTitle !== autoTrim
+          ) {
+            this.metaStore.update(c.id, { autoTitle: "" });
+          } else if (curTitle === autoTrim) {
+            const firstBrainPrompt = this.brainWatcher.readFirstUserPreview(c.id, 160);
+            const brainTurn1Title = firstBrainPrompt
+              ? deriveAutoConversationTitle({ userText: firstBrainPrompt })
+              : "";
+            const hasValidSummary =
+              Boolean(curSummary) && !isUntitledConversationTitle(curSummary);
+            const overwrittenFollowUp =
+              (Boolean(brainTurn1Title) && brainTurn1Title !== autoTrim) ||
+              (!brainTurn1Title &&
+                this.brainWatcher.hasTranscriptMessages(c.id) &&
+                hasValidSummary &&
+                curSummary !== autoTrim);
+            if (overwrittenFollowUp) {
+              const restoredOriginal = hasValidSummary ? curSummary : brainTurn1Title;
+              if (restoredOriginal && restoredOriginal !== autoTrim) {
+                c.title = restoredOriginal;
+                this.metaStore.update(c.id, { autoTitle: "" });
+                void this.syncAutoTitleToDesktop(c.id, restoredOriginal, {
+                  forceRestore: true
+                });
+              }
+            }
+          }
+        }
         if (isUntitledConversationTitle(c.title) && !c.summary?.trim()) {
           const backfilled = this.resolveOrBackfillAutoTitle(c.id);
           if (backfilled) {
@@ -2776,15 +2924,13 @@ export class DaemonRuntime {
             }
             if (!item.meta.customTitle && (live.title || live.summary)) {
               const nonUntitledLiveTitle = !isUntitledConversationTitle(live.title)
-                ? live.title
+                ? live.title?.trim()
                 : undefined;
-              const liveTitle = nonUntitledLiveTitle || live.summary;
-              if (
-                liveTitle &&
-                (item.title === item.sessionId.slice(0, 8) ||
-                  isUntitledConversationTitle(item.title) ||
-                  Boolean(nonUntitledLiveTitle))
-              ) {
+              const nonUntitledLiveSummary = !isUntitledConversationTitle(live.summary)
+                ? live.summary?.trim()
+                : undefined;
+              const liveTitle = nonUntitledLiveTitle || nonUntitledLiveSummary;
+              if (liveTitle) {
                 item.title = liveTitle;
               }
             }
@@ -3548,38 +3694,48 @@ export class DaemonRuntime {
             }
           }
 
-          const autoTitleCandidate = deriveAutoConversationTitle({
-            userText: rawText,
-            attachmentNames: attachments.map((a) => a.name),
-            imageCount: images.length
-          });
           const prePromptMeta = this.metaStore.get(sessionId);
-          if (
-            autoTitleCandidate &&
-            !prePromptMeta.customTitle &&
-            (!prePromptMeta.autoTitle ||
-              (isGenericMediaPlaceholderTitle(prePromptMeta.autoTitle) &&
-                !isGenericMediaPlaceholderTitle(autoTitleCandidate)))
-          ) {
-            this.metaStore.update(sessionId, { autoTitle: autoTitleCandidate });
-          }
-          const effectiveAutoTitle =
-            this.metaStore.get(sessionId).autoTitle || autoTitleCandidate || "图片分析对话";
-          const liveDesktopEntry = this.liveDesktopStates.get(sessionId);
-          const needsDesktopTitleSync =
-            UUID_RE.test(sessionId) &&
-            !prePromptMeta.customTitle &&
-            Boolean(autoTitleCandidate) &&
-            (isCodexModel(sel.model) ||
-              (this.metaStore.get(sessionId).execPolicy ?? this.config.defaultExecPolicy) ===
-                "plan" ||
-              Boolean(
-                liveDesktopEntry &&
-                  isUntitledConversationTitle(liveDesktopEntry.title) &&
-                  !liveDesktopEntry.summary?.trim()
-              ));
-          if (needsDesktopTitleSync) {
-            void this.syncAutoTitleToDesktop(sessionId, effectiveAutoTitle);
+          const hasPriorHistory = this.hasPriorConversationHistory(sessionId);
+          const establishedTitle = this.getEstablishedNonPlaceholderTitle(sessionId);
+          const canAutoNameFirstTurn =
+            !prePromptMeta.customTitle && !hasPriorHistory && !establishedTitle;
+
+          let effectiveAutoTitle = prePromptMeta.autoTitle || "";
+          if (canAutoNameFirstTurn) {
+            const prevAuto = prePromptMeta.autoTitle?.trim() || "";
+            const autoTitleCandidate = deriveAutoConversationTitle({
+              userText: rawText,
+              attachmentNames: attachments.map((a) => a.name),
+              imageCount: images.length
+            });
+            if (
+              autoTitleCandidate &&
+              (!prevAuto ||
+                (isGenericMediaPlaceholderTitle(prevAuto) &&
+                  !isGenericMediaPlaceholderTitle(autoTitleCandidate)))
+            ) {
+              this.metaStore.update(sessionId, { autoTitle: autoTitleCandidate });
+              effectiveAutoTitle = autoTitleCandidate;
+            } else if (!effectiveAutoTitle && autoTitleCandidate) {
+              effectiveAutoTitle = autoTitleCandidate;
+            }
+            const liveDesktopEntry = this.liveDesktopStates.get(sessionId);
+            const needsDesktopTitleSync =
+              UUID_RE.test(sessionId) &&
+              Boolean(effectiveAutoTitle) &&
+              (isCodexModel(sel.model) ||
+                (this.metaStore.get(sessionId).execPolicy ?? this.config.defaultExecPolicy) ===
+                  "plan" ||
+                Boolean(
+                  liveDesktopEntry &&
+                    isUntitledConversationTitle(liveDesktopEntry.title) &&
+                    !liveDesktopEntry.summary?.trim()
+                ));
+            if (needsDesktopTitleSync) {
+              void this.syncAutoTitleToDesktop(sessionId, effectiveAutoTitle, {
+                allowUpgradeFrom: prevAuto || undefined
+              });
+            }
           }
 
           if (
@@ -3592,7 +3748,11 @@ export class DaemonRuntime {
             if (!alreadyInSql && (created || (await this.desktopBridge.isAvailable()))) {
               const resolvedCwd = created?.cwd || decodeCwd(cwd);
               const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
-              const title = prePromptMeta.customTitle || effectiveAutoTitle;
+              const title =
+                prePromptMeta.customTitle ||
+                establishedTitle ||
+                effectiveAutoTitle ||
+                "新对话";
               this.promptedDesktopSessions.set(sessionId, {
                 cwd: resolvedCwd,
                 projectId: created?.projectId ?? fallbackProj?.projectId,
@@ -5564,6 +5724,9 @@ export class DaemonRuntime {
     modelId?: string
   ): Promise<void> {
     const meta = this.metaStore.get(sessionId);
+    const wasFirstTurn = !this.hasPriorConversationHistory(sessionId);
+    const hadEstablishedTitle = Boolean(this.getEstablishedNonPlaceholderTitle(sessionId));
+    const preTurnAutoTitle = meta.autoTitle?.trim() || "";
     const effectiveCodexModel = normalizeCodexModelId(modelId ?? meta.lastModel);
     const cwd = decodeCwd(input.cwd || meta.projectPath || this.config.defaultCwd);
     const execPolicy = meta.execPolicy ?? this.config.defaultExecPolicy;
@@ -5649,6 +5812,8 @@ export class DaemonRuntime {
       });
       let refinedAutoTitle: string | undefined;
       if (
+        wasFirstTurn &&
+        !hadEstablishedTitle &&
         !latestMeta.customTitle &&
         (!latestMeta.autoTitle || isGenericMediaPlaceholderTitle(latestMeta.autoTitle))
       ) {
@@ -5673,9 +5838,13 @@ export class DaemonRuntime {
             }),
         ...(result.threadId ? { codexThreadId: result.threadId } : {})
       });
-      const finalAutoTitle = refinedAutoTitle ?? latestMeta.autoTitle;
-      if (!latestMeta.customTitle && finalAutoTitle) {
-        void this.syncAutoTitleToDesktop(sessionId, finalAutoTitle);
+      if (wasFirstTurn && !hadEstablishedTitle && !latestMeta.customTitle) {
+        const finalAutoTitle = refinedAutoTitle ?? latestMeta.autoTitle;
+        if (finalAutoTitle) {
+          void this.syncAutoTitleToDesktop(sessionId, finalAutoTitle, {
+            allowUpgradeFrom: preTurnAutoTitle || undefined
+          });
+        }
       }
       void this.broadcastEvent("sessions.changed", { ts: Date.now() });
 
