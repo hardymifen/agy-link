@@ -2945,12 +2945,14 @@ export function App() {
   async function handleCreateSession(
     cwd: string,
     projectId?: string,
-    initialCfg?: Pick<SessionConfigState, "model" | "thoughtLevel" | "execPolicy">
+    initialCfg?: Pick<SessionConfigState, "model" | "thoughtLevel" | "execPolicy">,
+    initialTitle?: string
   ): Promise<string | null> {
     if (!client || !activeDevice) return null;
     const devId = activeDevice.deviceId;
     const createSeq = sessionLoadSeqRef.current;
     const createEpoch = contextEpochRef.current;
+    const trimmedTitle = initialTitle?.trim() || "";
     const res = await client.call<{ config: SessionConfigState; cwd: string }>(
       devId,
       "session.create",
@@ -2959,7 +2961,8 @@ export function App() {
         execPolicy: initialCfg?.execPolicy ?? "auto",
         ...(projectId ? { projectId } : {}),
         ...(initialCfg?.model ? { model: initialCfg.model } : {}),
-        ...(initialCfg?.thoughtLevel ? { thoughtLevel: initialCfg.thoughtLevel } : {})
+        ...(initialCfg?.thoughtLevel ? { thoughtLevel: initialCfg.thoughtLevel } : {}),
+        ...(trimmedTitle ? { title: trimmedTitle } : {})
       }
     );
     if (
@@ -3006,10 +3009,15 @@ export function App() {
           deviceInfoRef.current?.availableModels ?? [],
           skillsRef.current
         );
+      const seedTitle =
+        text.trim() ||
+        (validAttachments[0]?.name ? `文件分析：${validAttachments[0].name.trim()}` : "") ||
+        (images.length > 0 ? "图片分析对话" : "");
       sid = await handleCreateSession(
         draftTarget?.cwd || deviceInfoRef.current?.defaultCwd || ".",
         draftTarget?.projectId ?? activeSession?.projectId,
-        desiredCfg
+        desiredCfg,
+        seedTitle
       );
       if (!sid) return false;
       if (activeDeviceIdRef.current !== devId || activeSessionRef.current !== sid) {

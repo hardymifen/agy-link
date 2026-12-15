@@ -92,6 +92,8 @@ export interface SlashCommandItem {
 export interface SessionMeta {
   sessionId: string;
   customTitle?: string;
+  /** Auto-generated conversation title when Desktop did not populate its own summary (e.g. GPT/Codex turns). */
+  autoTitle?: string;
   starred?: boolean;
   pinned?: boolean;
   archived?: boolean;

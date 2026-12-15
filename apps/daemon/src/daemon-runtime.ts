@@ -66,9 +66,12 @@ import {
   CODEX_MODEL_ID,
   FALLBACK_BASE_MODELS,
   clampThoughtLevel,
+  deriveAutoConversationTitle,
   getSupportedThoughtLevels,
   isCodexModel,
+  isGenericMediaPlaceholderTitle,
   isInternalWorkerModel,
+  isUntitledConversationTitle,
   normalizeCodexModelId,
   parseAgyModelsOutput,
   parseModelAndThought,
@@ -484,6 +487,7 @@ export class DaemonRuntime {
     { cwd: string; projectId?: string; projectName: string; title: string; createdAt: string }
   >();
   private liveDesktopStates = new Map<string, DesktopConversationSummary>();
+  private syncedDesktopAutoTitles = new Map<string, string>();
   private liveTurns = new Map<string, LiveTurnSnapshot>();
   private liveDesktopSignature = "";
   private lastActiveSubagentsByParent = new Map<string, number>();
@@ -719,6 +723,63 @@ export class DaemonRuntime {
     return upper.includes("RUNNING") || upper.includes("CANCELLING");
   }
 
+  /**
+   * Resolves or derives an automatic title for a conversation whose Desktop title & summary are empty
+   * (such as GPT/Codex conversations created from PWA) and syncs it to Antigravity Desktop.
+   */
+  private resolveOrBackfillAutoTitle(sessionId: string): string {
+    const meta = this.metaStore.get(sessionId);
+    if (meta.customTitle && !isUntitledConversationTitle(meta.customTitle)) {
+      return meta.customTitle.trim();
+    }
+    if (meta.autoTitle && !isUntitledConversationTitle(meta.autoTitle)) {
+      return meta.autoTitle.trim();
+    }
+    const codexItems = this.codexTranscripts.readItems(sessionId);
+    if (codexItems.length > 0) {
+      const firstUser = codexItems.find((i) => i.role === "user");
+      const firstAssistant = codexItems.find((i) => i.role === "assistant");
+      const derived = deriveAutoConversationTitle({
+        userText: firstUser?.content,
+        assistantText: firstAssistant?.content,
+        imageCount: firstUser?.images?.length
+      });
+      if (derived) {
+        this.metaStore.update(sessionId, { autoTitle: derived });
+        return derived;
+      }
+    }
+    return "";
+  }
+
+  private async syncAutoTitleToDesktop(sessionId: string, title: string): Promise<void> {
+    const clean = title.trim();
+    if (!UUID_RE.test(sessionId) || !clean || isUntitledConversationTitle(clean)) return;
+    const meta = this.metaStore.get(sessionId);
+    if (meta.customTitle && meta.customTitle.trim() && meta.customTitle.trim() !== clean) {
+      return;
+    }
+    if (this.syncedDesktopAutoTitles.get(sessionId) === clean) return;
+    if (!(await this.desktopBridge.isAvailable())) return;
+    try {
+      await this.desktopBridge.updateConversation(sessionId, { title: clean });
+      if (this.syncedDesktopAutoTitles.size >= 512) {
+        const oldest = this.syncedDesktopAutoTitles.keys().next().value;
+        if (oldest !== undefined) this.syncedDesktopAutoTitles.delete(oldest);
+      }
+      this.syncedDesktopAutoTitles.set(sessionId, clean);
+      const live = this.liveDesktopStates.get(sessionId);
+      if (live && isUntitledConversationTitle(live.title)) {
+        live.title = clean;
+      }
+    } catch (err) {
+      console.warn(
+        "[agy-link-daemon] Failed to sync auto-generated conversation title to Desktop:",
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
   private async syncDesktopStatesNow(): Promise<void> {
     if (this.stopped || this.desktopSyncInFlight) return;
     this.desktopSyncInFlight = true;
@@ -737,6 +798,16 @@ export class DaemonRuntime {
       const sigParts: string[] = [];
 
       for (const c of list) {
+        const isRunning = this.isRunStateActive(c.runState);
+        if (isUntitledConversationTitle(c.title) && !c.summary?.trim()) {
+          const backfilled = this.resolveOrBackfillAutoTitle(c.id);
+          if (backfilled) {
+            c.title = backfilled;
+            if (!isRunning && this.syncedDesktopAutoTitles.get(c.id) !== backfilled) {
+              void this.syncAutoTitleToDesktop(c.id, backfilled);
+            }
+          }
+        }
         nextMap.set(c.id, c);
         sigParts.push(
           `${c.id}|${c.runState ?? ""}|${c.updateTime ?? ""}|${c.archived ?? ""}|${c.pinned ?? ""}|${c.starred ?? ""}|${c.title ?? ""}`
@@ -744,7 +815,6 @@ export class DaemonRuntime {
         const isWatched = this.brainWatcher.isWatching(c.id);
         const prev = this.liveDesktopStates.get(c.id);
         const wasRunning = Boolean(prev && this.isRunStateActive(prev.runState));
-        const isRunning = this.isRunStateActive(c.runState);
         if (isWatched) {
           this.brainWatcher.setFastPoll(
             c.id,
@@ -2353,10 +2423,15 @@ export class DaemonRuntime {
           const cleanAcpTitle = s.title?.trim();
           const title =
             meta.customTitle ||
-            (sqlMeta?.title && sqlMeta.title !== s.sessionId.slice(0, 8)
+            (sqlMeta?.title &&
+            sqlMeta.title !== s.sessionId.slice(0, 8) &&
+            !isUntitledConversationTitle(sqlMeta.title)
               ? sqlMeta.title
               : undefined) ||
-            cleanAcpTitle ||
+            meta.autoTitle ||
+            (cleanAcpTitle && !isUntitledConversationTitle(cleanAcpTitle)
+              ? cleanAcpTitle
+              : undefined) ||
             s.sessionId.slice(0, 8);
 
           merged.set(s.sessionId, {
@@ -2402,7 +2477,13 @@ export class DaemonRuntime {
             merged.set(b.sessionId, {
               sessionId: b.sessionId,
               cwd: b.projectPath || this.config.defaultCwd,
-              title: meta.customTitle || b.title,
+              title:
+                meta.customTitle ||
+                (!isUntitledConversationTitle(b.title) && b.title !== b.sessionId.slice(0, 8)
+                  ? b.title
+                  : "") ||
+                meta.autoTitle ||
+                b.title,
               updatedAt: b.updatedAt,
               source: "brain",
               running:
@@ -2459,7 +2540,7 @@ export class DaemonRuntime {
           merged.set(sid, {
             sessionId: sid,
             cwd: created.cwd,
-            title: meta.customTitle || "新对话",
+            title: meta.customTitle || meta.autoTitle || "新对话",
             updatedAt: created.createdAt,
             source: "brain",
             running:
@@ -2477,6 +2558,18 @@ export class DaemonRuntime {
         // Preserve sessions that have local Codex turns even if desktop placeholder was empty
         for (const meta of this.metaStore.listAll()) {
           if (meta.deleted || !meta.codexUpdatedAt) continue;
+          const codexItems = this.codexTranscripts.readItems(meta.sessionId);
+          const firstCodexUser = codexItems.find((i) => i.role === "user");
+          const firstCodexAssistant = codexItems.find((i) => i.role === "assistant");
+          const derivedTitle =
+            meta.customTitle ||
+            meta.autoTitle ||
+            deriveAutoConversationTitle({
+              userText: firstCodexUser?.content,
+              assistantText: firstCodexAssistant?.content,
+              imageCount: firstCodexUser?.images?.length
+            }) ||
+            "Codex 对话";
           const existing = merged.get(meta.sessionId);
           if (existing) {
             const exMs = Date.parse(existing.updatedAt);
@@ -2484,17 +2577,18 @@ export class DaemonRuntime {
             if (Number.isFinite(cxMs) && (!Number.isFinite(exMs) || cxMs > exMs)) {
               existing.updatedAt = meta.codexUpdatedAt;
             }
+            if (
+              !meta.customTitle &&
+              derivedTitle !== "Codex 对话" &&
+              (isUntitledConversationTitle(existing.title) ||
+                existing.title === meta.sessionId.slice(0, 8))
+            ) {
+              existing.title = derivedTitle;
+            }
             continue;
           }
           const resolvedCwd = meta.projectPath || this.config.defaultCwd;
           const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
-          const firstCodexUser = this.codexTranscripts
-            .readItems(meta.sessionId)
-            .find((i) => i.role === "user");
-          const derivedTitle =
-            meta.customTitle ||
-            firstCodexUser?.content.trim().replace(/\s+/g, " ").slice(0, 40) ||
-            "Codex 对话";
           merged.set(meta.sessionId, {
             sessionId: meta.sessionId,
             cwd: resolvedCwd,
@@ -2681,8 +2775,16 @@ export class DaemonRuntime {
               item.updatedAt = live.updateTime;
             }
             if (!item.meta.customTitle && (live.title || live.summary)) {
-              const liveTitle = live.title || live.summary;
-              if (liveTitle && (item.title === item.sessionId.slice(0, 8) || live.title)) {
+              const nonUntitledLiveTitle = !isUntitledConversationTitle(live.title)
+                ? live.title
+                : undefined;
+              const liveTitle = nonUntitledLiveTitle || live.summary;
+              if (
+                liveTitle &&
+                (item.title === item.sessionId.slice(0, 8) ||
+                  isUntitledConversationTitle(item.title) ||
+                  Boolean(nonUntitledLiveTitle))
+              ) {
                 item.title = liveTitle;
               }
             }
@@ -2933,6 +3035,11 @@ export class DaemonRuntime {
           typeof params.projectId === "string" && params.projectId.trim()
             ? params.projectId.trim()
             : undefined;
+        const rawInitialTitle =
+          typeof params.title === "string" && params.title.trim() ? params.title.trim() : "";
+        const cleanInitialTitle = rawInitialTitle
+          ? deriveAutoConversationTitle({ userText: rawInitialTitle })
+          : "";
         const { projectByPath } = this.brainWatcher.getSqliteSnapshot();
         const projectInfo = this.brainWatcher.getProjectForPath(cwd);
         const resolvedProjectId =
@@ -2948,7 +3055,8 @@ export class DaemonRuntime {
           this.lastDesktopBridgeAvailable = true;
           try {
             const created = await this.desktopBridge.createConversation({
-              projectId: resolvedProjectId
+              projectId: resolvedProjectId,
+              ...(cleanInitialTitle ? { title: cleanInitialTitle } : {})
             });
             if (UUID_RE.test(created.conversationId)) {
               const sid = created.conversationId;
@@ -2966,8 +3074,12 @@ export class DaemonRuntime {
               const metaPatch: Partial<SessionMeta> = {
                 execPolicy: effectivePolicy,
                 projectName: resolvedProjectName,
-                projectPath: cwd
+                projectPath: cwd,
+                ...(cleanInitialTitle ? { autoTitle: cleanInitialTitle } : {})
               };
+              if (cleanInitialTitle) {
+                this.syncedDesktopAutoTitles.set(sid, cleanInitialTitle);
+              }
               if (resolvedBaseModel || resolvedThought) {
                 metaPatch.lastModelUpdatedAt = Date.now();
                 if (resolvedBaseModel) metaPatch.lastModel = resolvedBaseModel;
@@ -3004,7 +3116,8 @@ export class DaemonRuntime {
         this.sessionAppDirs.set(cfg.sessionId, "antigravity");
         const acpMetaPatch: Partial<SessionMeta> = {
           projectName: resolvedProjectName,
-          projectPath: cwd
+          projectPath: cwd,
+          ...(cleanInitialTitle ? { autoTitle: cleanInitialTitle } : {})
         };
         if (resolvedBaseModel || resolvedThought) {
           acpMetaPatch.lastModelUpdatedAt = Date.now();
@@ -3435,15 +3548,51 @@ export class DaemonRuntime {
             }
           }
 
-          if (UUID_RE.test(sessionId) && (text.trim().length > 0 || images.length > 0)) {
+          const autoTitleCandidate = deriveAutoConversationTitle({
+            userText: rawText,
+            attachmentNames: attachments.map((a) => a.name),
+            imageCount: images.length
+          });
+          const prePromptMeta = this.metaStore.get(sessionId);
+          if (
+            autoTitleCandidate &&
+            !prePromptMeta.customTitle &&
+            (!prePromptMeta.autoTitle ||
+              (isGenericMediaPlaceholderTitle(prePromptMeta.autoTitle) &&
+                !isGenericMediaPlaceholderTitle(autoTitleCandidate)))
+          ) {
+            this.metaStore.update(sessionId, { autoTitle: autoTitleCandidate });
+          }
+          const effectiveAutoTitle =
+            this.metaStore.get(sessionId).autoTitle || autoTitleCandidate || "图片分析对话";
+          const liveDesktopEntry = this.liveDesktopStates.get(sessionId);
+          const needsDesktopTitleSync =
+            UUID_RE.test(sessionId) &&
+            !prePromptMeta.customTitle &&
+            Boolean(autoTitleCandidate) &&
+            (isCodexModel(sel.model) ||
+              (this.metaStore.get(sessionId).execPolicy ?? this.config.defaultExecPolicy) ===
+                "plan" ||
+              Boolean(
+                liveDesktopEntry &&
+                  isUntitledConversationTitle(liveDesktopEntry.title) &&
+                  !liveDesktopEntry.summary?.trim()
+              ));
+          if (needsDesktopTitleSync) {
+            void this.syncAutoTitleToDesktop(sessionId, effectiveAutoTitle);
+          }
+
+          if (
+            UUID_RE.test(sessionId) &&
+            (text.trim().length > 0 || images.length > 0 || attachments.length > 0)
+          ) {
             const created = this.createdDesktopMetadata.get(sessionId);
             this.createdDesktopMetadata.delete(sessionId);
             const alreadyInSql = this.brainWatcher.getSqliteSnapshot().summaries.has(sessionId);
             if (!alreadyInSql && (created || (await this.desktopBridge.isAvailable()))) {
               const resolvedCwd = created?.cwd || decodeCwd(cwd);
               const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
-              const title =
-                displayText.trim().replace(/\s+/g, " ").slice(0, 40) || "图片对话";
+              const title = prePromptMeta.customTitle || effectiveAutoTitle;
               this.promptedDesktopSessions.set(sessionId, {
                 cwd: resolvedCwd,
                 projectId: created?.projectId ?? fallbackProj?.projectId,
@@ -5498,8 +5647,24 @@ export class DaemonRuntime {
         durationMs: endTs - userTs,
         model: modelSwitchedDuringRun ? undefined : effectiveCodexModel
       });
+      let refinedAutoTitle: string | undefined;
+      if (
+        !latestMeta.customTitle &&
+        (!latestMeta.autoTitle || isGenericMediaPlaceholderTitle(latestMeta.autoTitle))
+      ) {
+        const candidate = deriveAutoConversationTitle({
+          userText: input.displayText ?? input.text,
+          assistantText: result.assistantText,
+          imageCount: input.images?.length
+        });
+        if (candidate && candidate !== latestMeta.autoTitle) {
+          refinedAutoTitle = candidate;
+        }
+      }
+
       this.metaStore.update(sessionId, {
         codexUpdatedAt: assistantCreatedAt,
+        ...(refinedAutoTitle ? { autoTitle: refinedAutoTitle } : {}),
         ...(modelSwitchedDuringRun
           ? {}
           : {
@@ -5508,6 +5673,10 @@ export class DaemonRuntime {
             }),
         ...(result.threadId ? { codexThreadId: result.threadId } : {})
       });
+      const finalAutoTitle = refinedAutoTitle ?? latestMeta.autoTitle;
+      if (!latestMeta.customTitle && finalAutoTitle) {
+        void this.syncAutoTitleToDesktop(sessionId, finalAutoTitle);
+      }
       void this.broadcastEvent("sessions.changed", { ts: Date.now() });
 
       if (!result.cancelled && !meta.isSideQuestion) {

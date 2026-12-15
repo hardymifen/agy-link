@@ -331,3 +331,158 @@ export function resolveFullModelId(
   }
   return `${clean}-${effectiveThought}`;
 }
+
+const UNTITLED_PLACEHOLDER_RE =
+  /^(?:untitled(?:\s+conversation)?|未命名(?:对话|会话)?|新对话|new\s+(?:chat|conversation)|codex\s*对话)$/i;
+
+const GENERIC_MEDIA_TITLE_RE = /^(?:图片对话|图片分析对话|文件分析对话)$/;
+
+const GENERIC_SHORT_MEDIA_PROMPT_RE =
+  /^(?:看看|看下|看图|看看这张图|帮我看看|分析一下|这是什么|什么问题|怎么回事)$/i;
+
+export function isUntitledConversationTitle(title?: string | null): boolean {
+  const t = (title ?? "").trim();
+  if (!t) return true;
+  return UNTITLED_PLACEHOLDER_RE.test(t);
+}
+
+export function isGenericMediaPlaceholderTitle(title?: string | null): boolean {
+  const t = (title ?? "").trim();
+  if (!t) return true;
+  return GENERIC_MEDIA_TITLE_RE.test(t) || isUntitledConversationTitle(t);
+}
+
+function truncateWeightedTitle(raw: string, maxUnits = 56): string {
+  const s = raw.trim();
+  if (!s) return "";
+  let units = 0;
+  let lastGoodIdx = 0;
+  let lastWordBoundaryIdx = 0;
+  for (let i = 0; i < s.length; ) {
+    const cp = s.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    const step = ch.length;
+    const isCjk = cp >= 0x2e80;
+    const w = isCjk ? 2 : 1;
+    if (units + w > maxUnits) {
+      if (!isCjk && lastWordBoundaryIdx >= Math.floor(lastGoodIdx * 0.65)) {
+        return s.slice(0, lastWordBoundaryIdx).trim();
+      }
+      return s.slice(0, lastGoodIdx).trim();
+    }
+    units += w;
+    i += step;
+    lastGoodIdx = i;
+    if (isCjk || /[\s\-_/,，、:：]/.test(ch)) {
+      lastWordBoundaryIdx = i;
+    }
+  }
+  return s;
+}
+
+function cleanSingleTitleCandidate(raw: string, stripLeadingCommands: boolean): string {
+  let text = String(raw ?? "");
+  if (!text.trim()) return "";
+
+  text = text
+    .replace(/<AGY_LINK_ATTACHED_FILE\b[^>]*>[\s\S]*?<\/AGY_LINK_ATTACHED_FILE[^>]*>/gi, " ")
+    .replace(/<AGY_LINK_CHANNEL>[\s\S]*?<\/AGY_LINK_CHANNEL>/gi, " ")
+    .replace(/\[已附文件:\s*[^\]]+\]/g, " ")
+    .replace(/\[Attached image:\s*[^\]]+\]/gi, " ")
+    .replace(/Comments on artifact URI:\s*file:\/\/[^\r\n]+/gi, " ");
+
+  const withoutFences = text.replace(/```[\s\S]*?```/g, " ").trim();
+  if (withoutFences) {
+    text = withoutFences;
+  } else {
+    text = text.replace(/```[A-Za-z0-9_-]*\r?\n?/g, " ").replace(/```/g, " ");
+  }
+
+  // Convert markdown links [label](url) -> label, then drop bare URLs
+  text = text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/`([^`]+)`/g, "$1");
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((ln) =>
+      ln
+        .replace(/^\s*(?:#{1,6}\s*|>\s*|\|\s*|(?:[-*+]|\d+[.)、])\s+)+/, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/^\*([^*\n]+)\*$/, "$1")
+        .replace(/^(?:核心结论|一句话结论|结论|总结|摘要)\s*[：:]\s*/, "")
+        .replace(/^(?:核心结论|一句话结论|结论|总结|摘要)\s*[：:]?$/, "")
+        .trim()
+    )
+    .filter(Boolean);
+
+  if (lines.length === 0) return "";
+  let line = lines[0]!;
+
+  if (stripLeadingCommands) {
+    const strippedCmd = line
+      .replace(
+        /^(?:\/(?:plan|boost|grill-me|browser|goal|teamwork|compact|learn|schedule|btw)\b\s*)+/i,
+        ""
+      )
+      .trim();
+    if (strippedCmd) {
+      line = strippedCmd;
+    }
+  }
+
+  line = line.replace(/\s+/g, " ").trim();
+
+  // Take first complete sentence if >= 6 chars
+  const sentenceSplit = line.split(/(?:[。！？；]|[!?;](?=\s|$))/)[0]?.trim() ?? "";
+  if (sentenceSplit.length >= 6) {
+    line = sentenceSplit;
+  }
+
+  const withoutPolitePrefix = line
+    .replace(/^(?:请帮我看看|请帮我|帮我看看|帮我|麻烦帮我|麻烦你|请问一下|请问|我想问一下|想问下)\s*/, "")
+    .trim();
+  if (withoutPolitePrefix.length >= 5) {
+    line = withoutPolitePrefix;
+  }
+
+  line = line.replace(/[，,。！？!?:：;；、\s]+$/, "").trim();
+  if (isUntitledConversationTitle(line)) return "";
+  return truncateWeightedTitle(line, 56);
+}
+
+/**
+ * Generates a concise, human-readable conversation title from user prompt / assistant reply / attachments
+ * so Codex / GPT / non-Desktop turns never remain "Untitled conversation" in Antigravity Desktop or PWA.
+ */
+export function deriveAutoConversationTitle(input: {
+  userText?: string;
+  assistantText?: string;
+  attachmentNames?: string[];
+  imageCount?: number;
+}): string {
+  const fromUser = cleanSingleTitleCandidate(input.userText ?? "", true);
+  const fromAssistant = cleanSingleTitleCandidate(input.assistantText ?? "", false);
+
+  if (fromUser && !(GENERIC_SHORT_MEDIA_PROMPT_RE.test(fromUser) && fromAssistant)) {
+    return fromUser;
+  }
+  if (fromAssistant) {
+    return fromAssistant;
+  }
+  if (fromUser) {
+    return fromUser;
+  }
+  const firstAttachment = (input.attachmentNames ?? [])
+    .map((n) => String(n ?? "").trim())
+    .find(Boolean);
+  if (firstAttachment) {
+    return truncateWeightedTitle(`文件分析：${firstAttachment}`, 56);
+  }
+  if ((input.imageCount ?? 0) > 0) {
+    return "图片分析对话";
+  }
+  return "";
+}
