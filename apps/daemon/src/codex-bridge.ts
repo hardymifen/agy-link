@@ -49,6 +49,7 @@ import { CODEX_MODEL_ID, extractCodexModelSlug } from "./model-utils.js";
 
 export const GPT6_CODEX_FALLBACK_SLUGS = [
   "gpt-6.3-astra",
+  "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6.1-terra",
   "gpt-6-luna"
@@ -72,6 +73,9 @@ function compareGpt6TierStrength(a: string, b: string): number {
   const rankA = varA in GPT6_VARIANT_ORDER ? GPT6_VARIANT_ORDER[varA] : 5;
   const rankB = varB in GPT6_VARIANT_ORDER ? GPT6_VARIANT_ORDER[varB] : 5;
   if (rankA !== rankB) return rankA - rankB;
+  const minorA = Number.parseInt(ma?.[1] ?? "0", 10);
+  const minorB = Number.parseInt(mb?.[1] ?? "0", 10);
+  if (minorA !== minorB) return minorB - minorA;
   return varA.localeCompare(varB);
 }
 
@@ -137,10 +141,19 @@ export function discoverCodexGpt6Slugs(
 
   const hasTieredVariant = Array.from(byTier.keys()).some((t) => t !== "");
   const curated: string[] = [];
+  const configuredTrimmed = configuredModel?.trim().toLowerCase() ?? "";
   for (const [tier, tierSlugs] of byTier.entries()) {
     if (tier === "" && hasTieredVariant) continue;
     tierSlugs.sort(compareGpt6Slugs);
     curated.push(tierSlugs[0]!);
+    if (tier === "astra") {
+      for (const extra of tierSlugs.slice(1)) {
+        const lower = extra.toLowerCase();
+        if (lower === "gpt-6.2-astra" || (configuredTrimmed && lower === configuredTrimmed)) {
+          curated.push(extra);
+        }
+      }
+    }
   }
 
   return curated.sort(compareGpt6TierStrength);

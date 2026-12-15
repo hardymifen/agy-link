@@ -706,11 +706,13 @@ test("GPT-6 Codex models preserve specific codex:<slug> IDs, discover catalog en
     const ids = (detected.modelOptions ?? []).map((m) => m.id);
     assert.deepEqual(ids, [
       "codex:gpt-6.4-astra",
+      "codex:gpt-6.3-astra",
+      "codex:gpt-6.2-astra",
       "codex:gpt-6.2-sol",
       "codex:gpt-6.1-terra",
       "codex:gpt-6-luna"
     ]);
-    assert.equal(GPT6_CODEX_FALLBACK_SLUGS.length, 4);
+    assert.equal(GPT6_CODEX_FALLBACK_SLUGS.length, 5);
   } finally {
     if (origBin === undefined) delete process.env.AGY_LINK_CODEX_BIN;
     else process.env.AGY_LINK_CODEX_BIN = origBin;

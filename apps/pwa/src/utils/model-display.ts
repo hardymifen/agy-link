@@ -115,6 +115,9 @@ export function getModelTagProfile(
     )?.toLowerCase();
 
     if (slug) {
+      if (slug === "gpt-6.2-astra") {
+        return { badge: "高阶旗舰", tone: "amber", traits: ["深度推理", "稳健编程"] };
+      }
       if (/^gpt-6(?:\.\d+)?-astra$/.test(slug)) {
         return { badge: "最强旗舰", tone: "amber", traits: ["复杂规划", "重度编程"] };
       }

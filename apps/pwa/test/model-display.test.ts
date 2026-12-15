@@ -47,6 +47,10 @@ test("formatModelDisplayName maps Codex options to actual GPT names and keeps ot
     "GPT-6.3 Astra"
   );
   assert.equal(
+    formatModelDisplayName({ id: "codex:gpt-6.2-astra", name: "Codex (gpt-6.2-astra)" }),
+    "GPT-6.2 Astra"
+  );
+  assert.equal(
     formatModelDisplayName({ id: "codex:gpt-6.2-sol", name: "Codex (gpt-6.2-sol)" }),
     "GPT-6.2 Sol"
   );
@@ -77,6 +81,10 @@ test("getModelTagProfile returns intuitive badges and traits for GPT-6, Gemini 4
   assert.deepEqual(
     getModelTagProfile({ id: "codex:gpt-6.3-astra", name: "Codex (gpt-6.3-astra)" }),
     { badge: "最强旗舰", tone: "amber", traits: ["复杂规划", "重度编程"] }
+  );
+  assert.deepEqual(
+    getModelTagProfile({ id: "codex:gpt-6.2-astra", name: "Codex (gpt-6.2-astra)" }),
+    { badge: "高阶旗舰", tone: "amber", traits: ["深度推理", "稳健编程"] }
   );
   assert.deepEqual(
     getModelTagProfile({ id: "codex:gpt-6.4-astra", name: "Codex (gpt-6.4-astra)" }),
