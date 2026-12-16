@@ -154,7 +154,7 @@ export function NavBackButton({
       {dot && (
         <span
           className={cx(
-            "absolute top-2 left-4 w-2 h-2 rounded-full ring-2 ring-[var(--glass-bg-strong)]",
+            "ml-1 w-2 h-2 rounded-full shrink-0",
             dot === "running" ? "bg-[var(--ios-green)] animate-pulse" : "bg-[var(--ios-blue)]"
           )}
         />

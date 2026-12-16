@@ -95,6 +95,7 @@ import {
 } from "../utils/artifact-utils";
 import {
   formatModelDisplayName,
+  formatSystemNoticeForDisplay,
   getModelTagProfile,
   pickCodexModelSlugFromGroupModels,
   type ModelBadgeTone
@@ -2578,11 +2579,55 @@ export function ChatView({
             }
 
             if (m.role === "system") {
+              const prevMsg = idx > 0 ? messages[idx - 1] : undefined;
+              const notice = formatSystemNoticeForDisplay(cleanContent, prevMsg?.role);
+              if (notice.hidden) {
+                return null;
+              }
+              const showRecoveryActions =
+                notice.isRecoverableFailure && idx === messages.length - 1 && !running;
               return (
-                <div key={m.id} className="flex justify-center">
-                  <span className="max-w-[88%] px-3 py-1 rounded-[14px] bg-[var(--fill-4)] text-[13px] leading-[18px] text-[var(--label-2)] text-center whitespace-pre-wrap break-words">
-                    {cleanContent}
-                  </span>
+                <div key={m.id} className="flex flex-col items-center gap-2 my-1">
+                  <div className="max-w-[90%] px-3.5 py-2 rounded-[16px] bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[13px] leading-[19px] text-[var(--label-2)] text-center whitespace-pre-wrap break-words">
+                    {notice.displayText}
+                    {showRecoveryActions && (
+                      <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            isNearBottomRef.current = true;
+                            if (prevMsg?.role === "assistant") {
+                              void onSendPrompt("请继续完成刚才中断的步骤", []);
+                            } else if (prevMsg?.role === "user") {
+                              const retryText = prevMsg.content.trim();
+                              const retryImgs = prevMsg.images ?? [];
+                              if (retryText || retryImgs.length > 0) {
+                                void onSendPrompt(retryText, retryImgs);
+                              } else {
+                                void onSendPrompt("请继续完成刚才中断的步骤", []);
+                              }
+                            } else {
+                              void onSendPrompt("请继续完成刚才中断的步骤", []);
+                            }
+                          }}
+                          className="ios-press h-7 px-3 rounded-full bg-[var(--ios-blue)] text-white text-[12px] font-medium inline-flex items-center gap-1 shadow-xs"
+                        >
+                          <span>继续执行</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAttachOpen(false);
+                            setSidePopoverOpen(false);
+                            setModelPopoverOpen(true);
+                          }}
+                          className="ios-press h-7 px-3 rounded-full bg-[var(--bg-elevated)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[var(--label)] text-[12px] font-medium inline-flex items-center gap-1"
+                        >
+                          <span>切换模型</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               );
             }

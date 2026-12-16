@@ -21,6 +21,8 @@ import {
   buildCodexExecArgs,
   detectCodexRuntime,
   formatPriorContextForCodex,
+  humanizeCodexErrorMessage,
+  isTransientCodexRetryNotice,
   mergeChronologicalTranscripts
 } from "../codex-bridge.js";
 
@@ -713,6 +715,18 @@ test("GPT-6 Codex models preserve specific codex:<slug> IDs, discover catalog en
       "codex:gpt-6-luna"
     ]);
     assert.equal(GPT6_CODEX_FALLBACK_SLUGS.length, 5);
+    assert.equal(
+      isTransientCodexRetryNotice(
+        "Reconnecting... 1/5 (stream disconnected before completion: Our servers are currently overloaded.)"
+      ),
+      true
+    );
+    assert.equal(isTransientCodexRetryNotice("exceeded retry limit, last status: 429"), false);
+    assert.ok(
+      humanizeCodexErrorMessage("exceeded retry limit, last status: 429 Too Many Requests").includes(
+        "触发限流"
+      )
+    );
   } finally {
     if (origBin === undefined) delete process.env.AGY_LINK_CODEX_BIN;
     else process.env.AGY_LINK_CODEX_BIN = origBin;

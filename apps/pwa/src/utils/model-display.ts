@@ -164,3 +164,72 @@ export function getModelTagProfile(
 
   return null;
 }
+
+export interface FormattedSystemNotice {
+  hidden: boolean;
+  displayText: string;
+  isRecoverableFailure: boolean;
+}
+
+export function formatSystemNoticeForDisplay(
+  raw: string,
+  prevRole?: string
+): FormattedSystemNotice {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return { hidden: true, displayText: "", isRecoverableFailure: false };
+  }
+
+  const codexPrefixMatch = trimmed.match(/^Codex\s*执行失败[：:]\s*([\s\S]*)$/i);
+  if (codexPrefixMatch) {
+    const body = (codexPrefixMatch[1] ?? "").trim();
+    if (/^Reconnecting\.\.\.\s*\d+\/\d+\b/i.test(body) && prevRole === "assistant") {
+      return { hidden: true, displayText: "", isRecoverableFailure: false };
+    }
+    if (/\b429\b|too many requests|exceeded retry limit/i.test(body)) {
+      return {
+        hidden: false,
+        displayText:
+          "模型服务请求密集触发限流（自动重试已达上限），当前已就绪时可点击继续执行或切换模型档位",
+        isRecoverableFailure: true
+      };
+    }
+    if (
+      /servers are currently overloaded|upstream service temporarily unavailable|stream disconnected before completion|\b503\b/i.test(
+        body
+      )
+    ) {
+      return {
+        hidden: false,
+        displayText: "上游模型算力繁忙导致连接中断，可点击继续执行或稍后重试",
+        isRecoverableFailure: true
+      };
+    }
+    if (/upstream access forbidden|\b403\b/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: "当前通道暂未开放该模型档位权限，请切换至其他可用模型档位",
+        isRecoverableFailure: true
+      };
+    }
+    if (/\b401\b|unauthorized|api[_ -]?key/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: "模型通道授权不可用，请在电脑端检查模型通道状态",
+        isRecoverableFailure: true
+      };
+    }
+    return {
+      hidden: false,
+      displayText: body.startsWith("模型") ? body : `模型回复中断：${body}`,
+      isRecoverableFailure: true
+    };
+  }
+
+  const isFailure = /^(?:模型回复中断|执行失败|发送失败|旁路发送失败)[：:]/.test(trimmed);
+  return {
+    hidden: false,
+    displayText: trimmed,
+    isRecoverableFailure: isFailure
+  };
+}

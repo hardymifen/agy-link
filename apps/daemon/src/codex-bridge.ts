@@ -24,6 +24,32 @@ export interface CodexPartialTurnResult {
   modelLabel: string;
 }
 
+export function isTransientCodexRetryNotice(raw: string): boolean {
+  return /^\s*Reconnecting\.\.\.\s*\d+\/\d+\b/i.test(raw);
+}
+
+export function humanizeCodexErrorMessage(raw: string): string {
+  const msg = raw.trim();
+  if (!msg) return "模型服务响应中断，请稍后重试";
+  if (/\b429\b|too many requests|exceeded retry limit/i.test(msg)) {
+    return "模型服务当前请求密集触发限流（自动重试已达上限），可点击继续执行或临时切换至其他模型档位";
+  }
+  if (
+    /servers are currently overloaded|upstream service temporarily unavailable|stream disconnected before completion|\b503\b/i.test(
+      msg
+    )
+  ) {
+    return "上游模型算力繁忙导致连接中断，可点击继续执行或稍后重试";
+  }
+  if (/upstream access forbidden|\b403\b/i.test(msg)) {
+    return "当前通道暂未开放该模型档位权限，请切换至其他可用模型档位";
+  }
+  if (/\b401\b|unauthorized|api[_ -]?key/i.test(msg)) {
+    return "模型通道授权不可用，请在电脑端检查模型通道状态";
+  }
+  return msg;
+}
+
 export class CodexTurnError extends Error {
   readonly stopReason = "error" as const;
   readonly exitCode: number | null;
@@ -743,6 +769,8 @@ export class CodexBridge {
       let thinkingText = "";
       let usage: CodexUsageSummary | undefined;
       let turnError: string | null = null;
+      let lastTransientRetryNotice: string | null = null;
+      let sawTurnCompleted = false;
       const toolMap = new Map<string, CodexToolCallRecord>();
       const streamedItemText = new Map<string, string>();
       let stderrTail = "";
@@ -779,7 +807,11 @@ export class CodexBridge {
               : typeof (ev.error as Record<string, unknown> | undefined)?.message === "string"
                 ? String((ev.error as Record<string, unknown>).message)
                 : "Codex 执行失败";
-          turnError = msg;
+          if (isTransientCodexRetryNotice(msg)) {
+            lastTransientRetryNotice = msg;
+          } else {
+            turnError = msg;
+          }
           return;
         }
 
@@ -789,18 +821,22 @@ export class CodexBridge {
           return;
         }
 
-        if (evType === "turn.completed" && ev.usage && typeof ev.usage === "object") {
-          const u = ev.usage as Record<string, unknown>;
-          const inp = typeof u.input_tokens === "number" ? u.input_tokens : undefined;
-          const out = typeof u.output_tokens === "number" ? u.output_tokens : undefined;
-          const cached =
-            typeof u.cached_input_tokens === "number" ? u.cached_input_tokens : undefined;
-          usage = {
-            inputTokens: inp,
-            outputTokens: out,
-            cachedReadTokens: cached,
-            totalTokens: (inp ?? 0) + (out ?? 0) || undefined
-          };
+        if (evType === "turn.completed") {
+          sawTurnCompleted = true;
+          turnError = null;
+          if (ev.usage && typeof ev.usage === "object") {
+            const u = ev.usage as Record<string, unknown>;
+            const inp = typeof u.input_tokens === "number" ? u.input_tokens : undefined;
+            const out = typeof u.output_tokens === "number" ? u.output_tokens : undefined;
+            const cached =
+              typeof u.cached_input_tokens === "number" ? u.cached_input_tokens : undefined;
+            usage = {
+              inputTokens: inp,
+              outputTokens: out,
+              cachedReadTokens: cached,
+              totalTokens: (inp ?? 0) + (out ?? 0) || undefined
+            };
+          }
           return;
         }
 
@@ -900,12 +936,14 @@ export class CodexBridge {
         };
       }
 
-      if (turnError || exitCode !== 0 || exitSignal !== null) {
+      if ((!sawTurnCompleted && turnError) || exitCode !== 0 || exitSignal !== null) {
         const detail = stderrTail.trim().slice(-240);
         const exitDesc = exitSignal ? `signal ${exitSignal}` : `${exitCode ?? "unknown"}`;
-        const errMessage =
+        const rawErr =
           turnError ||
+          lastTransientRetryNotice ||
           `Codex 退出 (${exitDesc})${detail ? `: ${detail}` : ""}`;
+        const errMessage = humanizeCodexErrorMessage(rawErr);
         if (isCurrentRun) {
           emit("turn_done", {
             stopReason: "error",

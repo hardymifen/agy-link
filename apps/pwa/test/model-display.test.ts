@@ -4,6 +4,7 @@ import {
   extractCodexUnderlyingModel,
   formatGptSlug,
   formatModelDisplayName,
+  formatSystemNoticeForDisplay,
   getModelTagProfile,
   pickCodexModelSlugFromGroupModels
 } from "../src/utils/model-display.ts";
@@ -135,4 +136,22 @@ test("getModelTagProfile returns intuitive badges and traits for GPT-6, Gemini 4
     { badge: "日常高效", tone: "blue", traits: ["常规开发", "文档写作"] }
   );
   assert.equal(getModelTagProfile({ id: "unknown-model", name: "Unknown" }), null);
+});
+
+test("formatSystemNoticeForDisplay hides false Reconnecting notices after successful replies and translates 429/overload errors", () => {
+  assert.deepEqual(
+    formatSystemNoticeForDisplay(
+      "Codex 执行失败：Reconnecting... 1/5 (stream disconnected before completion: Our servers are currently overloaded. Please try again later.)",
+      "assistant"
+    ),
+    { hidden: true, displayText: "", isRecoverableFailure: false }
+  );
+
+  const rateLimited = formatSystemNoticeForDisplay(
+    "Codex 执行失败：exceeded retry limit, last status: 429 Too Many Requests, request id: ac58cb59",
+    "assistant"
+  );
+  assert.equal(rateLimited.hidden, false);
+  assert.equal(rateLimited.isRecoverableFailure, true);
+  assert.ok(rateLimited.displayText.includes("触发限流"));
 });
