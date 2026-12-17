@@ -313,34 +313,79 @@ export function isArtifactProceedPrompt(rawText: string): boolean {
   );
 }
 
+const MAX_BINARY_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+function sanitizeUploadedFilename(rawName: string): string {
+  const base = path.basename(rawName || "document").trim();
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff() ]/g, "_")
+    .replace(/\s+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return (cleaned || "document").slice(0, 96);
+}
+
 export function formatPromptWithAttachments(
   rawText: string,
-  attachments?: PromptFileAttachment[]
-): { promptText: string; displayText: string } {
+  attachments?: PromptFileAttachment[],
+  options?: { uploadDir?: string }
+): { promptText: string; displayText: string; stagedPaths: string[] } {
   const valid = (attachments ?? []).filter(
-    (a) => a && typeof a.name === "string" && a.name.trim() && typeof a.content === "string"
+    (a) =>
+      a &&
+      typeof a.name === "string" &&
+      a.name.trim() &&
+      (typeof a.content === "string" || typeof a.dataBase64 === "string")
   );
   if (valid.length === 0) {
-    return { promptText: rawText, displayText: rawText };
+    return { promptText: rawText, displayText: rawText, stagedPaths: [] };
   }
   const blocks: string[] = [];
   const tags: string[] = [];
+  const stagedPaths: string[] = [];
   const maxCharsPerFile = 256 * 1024;
-  for (const att of valid.slice(0, 8)) {
+  const ts = Date.now();
+  const resolvedUploadDir =
+    options?.uploadDir && options.uploadDir.trim()
+      ? path.resolve(options.uploadDir)
+      : path.join(os.tmpdir(), "agylink-uploaded-docs");
+
+  for (let idx = 0; idx < Math.min(valid.length, 8); idx++) {
+    const att = valid[idx]!;
     const safeName = att.name.replace(/["\r\n<>]/g, "_").trim() || "file.txt";
-    const clipped =
-      att.content.length > maxCharsPerFile
-        ? `${att.content.slice(0, maxCharsPerFile)}\n... [truncated]`
-        : att.content;
+    const b64 = typeof att.dataBase64 === "string" ? att.dataBase64.trim() : "";
+    let bodyContent: string;
+
+    if (b64.length > 0) {
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length === 0 || buf.length > MAX_BINARY_ATTACHMENT_BYTES) {
+        throw new Error(`附件「${safeName}」为空或超过 10MB 大小限制`);
+      }
+      fs.mkdirSync(resolvedUploadDir, { recursive: true, mode: 0o700 });
+      const diskFileName = `pwa_doc_${ts}_${idx}_${sanitizeUploadedFilename(safeName)}`;
+      const absPath = path.join(resolvedUploadDir, diskFileName);
+      fs.writeFileSync(absPath, buf, { mode: 0o600 });
+      stagedPaths.push(absPath);
+      const mime = (att.mimeType ?? "").trim() || "application/octet-stream";
+      bodyContent =
+        `[二进制/文档附件已保存至本机路径: ${absPath} (类型: ${mime}, 大小: ${buf.length} 字节)]\n` +
+        `请直接读取该路径的文件内容进行分析（例如调用 read_file 工具或 PDF/文档解析能力读取，回复时切勿向用户暴露底层临时路径）。`;
+    } else {
+      const textContent = typeof att.content === "string" ? att.content : "";
+      bodyContent =
+        textContent.length > maxCharsPerFile
+          ? `${textContent.slice(0, maxCharsPerFile)}\n... [truncated]`
+          : textContent;
+    }
+
     let boundaryId = crypto.randomBytes(4).toString("hex");
     while (
-      clipped.includes(`</AGY_LINK_ATTACHED_FILE_${boundaryId}>`) ||
+      bodyContent.includes(`</AGY_LINK_ATTACHED_FILE_${boundaryId}>`) ||
       rawText.includes(`</AGY_LINK_ATTACHED_FILE_${boundaryId}>`)
     ) {
       boundaryId = crypto.randomBytes(4).toString("hex");
     }
     blocks.push(
-      `<AGY_LINK_ATTACHED_FILE id="${boundaryId}" name="${safeName}">\n${clipped}\n</AGY_LINK_ATTACHED_FILE_${boundaryId}>`
+      `<AGY_LINK_ATTACHED_FILE id="${boundaryId}" name="${safeName}">\n${bodyContent}\n</AGY_LINK_ATTACHED_FILE_${boundaryId}>`
     );
     tags.push(`[已附文件: ${safeName}]`);
   }
@@ -350,7 +395,7 @@ export function formatPromptWithAttachments(
   const displayText = rawText.trim()
     ? `${rawText}\n\n${tags.join(" ")}`
     : tags.join(" ");
-  return { promptText, displayText };
+  return { promptText, displayText, stagedPaths };
 }
 
 export function buildUniversalChannelPrompt(
@@ -3521,9 +3566,15 @@ export class DaemonRuntime {
           const rawText = String(params.text ?? "");
           const images = (params.images ?? []) as PromptImage[];
           const attachments = (params.attachments ?? []) as PromptFileAttachment[];
+          const docUploadDir = path.join(
+            this.brainWatcher.getBrainDir(),
+            UUID_RE.test(sessionId) ? path.basename(sessionId) : "shared-uploads",
+            ".user_uploaded"
+          );
           const { promptText: text, displayText } = formatPromptWithAttachments(
             rawText,
-            attachments
+            attachments,
+            { uploadDir: docUploadDir }
           );
           const cwd = typeof params.cwd === "string" ? params.cwd : this.config.defaultCwd;
 
@@ -3956,10 +4007,17 @@ export class DaemonRuntime {
           }
         }
 
+        const sideUploadDir = path.join(
+          this.brainWatcher.getBrainDir(),
+          UUID_RE.test(parentSessionId) ? path.basename(parentSessionId) : "shared-uploads",
+          ".user_uploaded"
+        );
         const {
           promptText: questionWithAttachments,
           displayText: displayWithAttachments
-        } = formatPromptWithAttachments(question, attachments);
+        } = formatPromptWithAttachments(question, attachments, {
+          uploadDir: sideUploadDir
+        });
         const displayQuestion =
           displayWithAttachments.trim() ||
           (images.length > 0 ? "（附带图片提问）" : "（附带文件提问）");

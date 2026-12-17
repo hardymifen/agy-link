@@ -484,6 +484,31 @@ test("DaemonRuntime preserves tool names on status updates, keeps empty created 
   assert.equal(cleanUserInput(planWrapped), "分析架构");
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-rt-parity-"));
+  const pdfBytes = Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF", "utf8");
+  const uploadDir = path.join(tmp, "pdf-uploads");
+  const withPdf = formatPromptWithAttachments(
+    "请提取这份PDF的核心条款",
+    [
+      {
+        name: "../../季度采购合同.pdf",
+        mimeType: "application/pdf",
+        content: "",
+        dataBase64: pdfBytes.toString("base64"),
+        size: pdfBytes.length
+      }
+    ],
+    { uploadDir }
+  );
+  assert.equal(withPdf.stagedPaths.length, 1);
+  const stagedPdf = withPdf.stagedPaths[0]!;
+  assert.equal(path.dirname(stagedPdf), uploadDir);
+  assert.ok(path.basename(stagedPdf).endsWith("季度采购合同.pdf"));
+  assert.deepEqual(fs.readFileSync(stagedPdf), pdfBytes);
+  assert.ok(withPdf.promptText.includes(stagedPdf));
+  assert.equal(
+    cleanUserInput(withPdf.promptText),
+    "请提取这份PDF的核心条款\n\n[已附文件: ../../季度采购合同.pdf]"
+  );
   const prevBrainDir = process.env.AGY_BRAIN_DIR;
   const homeDir = path.join(tmp, "home");
   const brainDir = path.join(tmp, "brain");

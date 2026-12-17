@@ -18,6 +18,7 @@ export const PromptFileAttachmentSchema = z.object({
   name: z.string().min(1),
   mimeType: z.string().optional(),
   content: z.string(),
+  dataBase64: z.string().optional(),
   size: z.number().int().nonnegative().optional()
 });
 export type PromptFileAttachment = z.infer<typeof PromptFileAttachmentSchema>;

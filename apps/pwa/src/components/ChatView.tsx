@@ -418,24 +418,79 @@ function splitInlineThoughts(
   return { cleanContent, combinedThinking };
 }
 
-const MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024;
+const MAX_INLINE_TEXT_ATTACHMENT_BYTES = 256 * 1024;
+const MAX_BINARY_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
-async function readTextAttachmentFile(file: File): Promise<PromptFileAttachment> {
-  if (file.size > MAX_TEXT_ATTACHMENT_BYTES) {
-    throw new Error(`文件「${file.name}」超过 256KB 上限，请改用 @引用项目文件`);
+const BINARY_DOC_EXT_MIME: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".rtf": "application/rtf",
+  ".epub": "application/epub+zip",
+  ".zip": "application/zip"
+};
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, i + chunkSize);
+    chunks.push(String.fromCharCode(...sub));
   }
+  return btoa(chunks.join(""));
+}
+
+async function readAttachmentFile(file: File): Promise<PromptFileAttachment> {
+  if (file.size > MAX_BINARY_ATTACHMENT_BYTES) {
+    throw new Error(`文件「${file.name}」超过 8MB 上传上限，请先压缩或放到电脑目录后 @引用`);
+  }
+  const fileName = file.name || "attachment";
+  const lowerName = fileName.toLowerCase();
+  const dotIdx = lowerName.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : "";
+  const knownBinaryMime = BINARY_DOC_EXT_MIME[ext];
   const buf = await file.arrayBuffer();
-  const sample = new Uint8Array(buf, 0, Math.min(4096, buf.byteLength));
-  for (let i = 0; i < sample.length; i++) {
-    if (sample[i] === 0) {
-      throw new Error(`文件「${file.name}」包含二进制字节，仅支持附加文本或代码文件`);
+
+  let forceBinary =
+    Boolean(knownBinaryMime) ||
+    /^application\/(pdf|msword|zip|epub\+zip|rtf|vnd\.)/i.test(file.type || "") ||
+    file.size > MAX_INLINE_TEXT_ATTACHMENT_BYTES;
+
+  if (!forceBinary) {
+    const sample = new Uint8Array(buf, 0, Math.min(8192, buf.byteLength));
+    for (let i = 0; i < sample.length; i++) {
+      if (sample[i] === 0) {
+        forceBinary = true;
+        break;
+      }
     }
   }
-  const content = new TextDecoder("utf-8").decode(buf);
+
+  if (!forceBinary) {
+    try {
+      const content = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      return {
+        name: fileName,
+        mimeType: file.type || "text/plain",
+        content,
+        size: file.size
+      };
+    } catch {
+      forceBinary = true;
+    }
+  }
+
   return {
-    name: file.name || "attachment.txt",
-    mimeType: file.type || "text/plain",
-    content,
+    name: fileName,
+    mimeType: file.type || knownBinaryMime || "application/octet-stream",
+    content: "",
+    dataBase64: arrayBufferToBase64(buf),
     size: file.size
   };
 }
@@ -1444,8 +1499,17 @@ export function ChatView({
     if (docBatch.length === 0) return;
     try {
       const parsed: PromptFileAttachment[] = [];
+      let totalBytes = attachments.reduce(
+        (sum, a) => sum + (a.size ?? a.content.length),
+        0
+      );
       for (const f of docBatch.slice(0, 6)) {
-        parsed.push(await readTextAttachmentFile(f));
+        if (totalBytes + f.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+          throw new Error("单次附加文件总大小不能超过 10MB，请分批发送");
+        }
+        const att = await readAttachmentFile(f);
+        totalBytes += f.size;
+        parsed.push(att);
       }
       if (activeContextKeyRef.current === originDraftKey) {
         setAttachments((prev) => mergeAttachmentsIntoList(prev, parsed, 6));
@@ -4208,7 +4272,7 @@ export function ChatView({
               <input
                 ref={docInputRef}
                 type="file"
-                accept=".txt,.md,.markdown,.json,.jsonl,.yaml,.yml,.toml,.xml,.csv,.tsv,.log,.sql,.sh,.zsh,.py,.ts,.tsx,.js,.jsx,.mjs,.cjs,.css,.scss,.html,.go,.rs,.java,.kt,.swift,.c,.h,.cpp,.hpp,.diff,.patch"
+                accept="application/pdf,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.epub,.zip,.txt,.md,.markdown,.json,.jsonl,.yaml,.yml,.toml,.xml,.csv,.tsv,.log,.sql,.sh,.zsh,.py,.ts,.tsx,.js,.jsx,.mjs,.cjs,.css,.scss,.html,.go,.rs,.java,.kt,.swift,.c,.h,.cpp,.hpp,.diff,.patch"
                 multiple
                 className="hidden"
                 onChange={(e) => {

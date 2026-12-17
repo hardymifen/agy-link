@@ -102,13 +102,17 @@ export function sanitizeQueuedItems(raw: unknown): CachedQueuedPrompt[] {
                   typeof a === "object" &&
                   typeof (a as Record<string, unknown>).name === "string" &&
                   String((a as Record<string, unknown>).name).trim() &&
-                  typeof (a as Record<string, unknown>).content === "string"
+                  (typeof (a as Record<string, unknown>).content === "string" ||
+                    typeof (a as Record<string, unknown>).dataBase64 === "string")
               )
           )
           .map((a) => ({
             name: String(a.name).trim(),
             ...(typeof a.mimeType === "string" ? { mimeType: a.mimeType } : {}),
-            content: String(a.content),
+            content: typeof a.content === "string" ? a.content : "",
+            ...(typeof a.dataBase64 === "string" && a.dataBase64.length > 0
+              ? { dataBase64: a.dataBase64 }
+              : {}),
             ...(typeof a.size === "number" && a.size >= 0 ? { size: a.size } : {})
           }))
       : [];
@@ -200,8 +204,8 @@ function writeQueuesLocalMirror(
           ...(imgCount > 0 ? { strippedImageCount: imgCount } : {}),
           ...(it.attachments && it.attachments.length > 0
             ? {
-                attachments: it.attachments.map((a) => ({
-                  ...a,
+                attachments: it.attachments.map(({ dataBase64: _omitB64, ...restAtt }) => ({
+                  ...restAtt,
                   content: ""
                 }))
               }
@@ -941,7 +945,14 @@ export function mergeAttachmentsIntoList(
   const out = [...existing];
   for (const item of incoming) {
     if (out.length >= maxAttachments) break;
-    if (out.some((p) => p.name === item.name && p.content === item.content)) {
+    if (
+      out.some(
+        (p) =>
+          p.name === item.name &&
+          p.content === item.content &&
+          (p.dataBase64 ?? "") === (item.dataBase64 ?? "")
+      )
+    ) {
       continue;
     }
     let candidateName = item.name;
