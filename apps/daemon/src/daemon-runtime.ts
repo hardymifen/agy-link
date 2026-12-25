@@ -564,29 +564,26 @@ function compactInitialTranscriptWireItems(
   }
 
   let usedImageBytes = 0;
-  let keptImageMessages = 0;
   const keepImagesByIdx = new Map<number, { images?: PromptImage[]; droppedNames: string[] }>();
   if (fastInitial) {
+    // Only inline base64 images on the very latest turn (last 2 items) during fast initial open
+    // so multi-hundred-KB screenshots from 3-6 turns ago never stall mobile first paint for 20+ seconds.
+    const latestTurnFloor = Math.max(0, items.length - 2);
     for (let i = items.length - 1; i >= 0; i--) {
       const imgs = items[i].images;
       if (!imgs || imgs.length === 0) continue;
       const kept: PromptImage[] = [];
       const dropped: string[] = [];
-      const allowMsg = keptImageMessages < 2;
+      const isLatestTurn = i >= latestTurnFloor;
       for (const img of imgs) {
         const approx = Math.ceil((img.dataBase64.length * 3) / 4);
-        if (
-          allowMsg &&
-          (usedImageBytes + approx <= FAST_INITIAL_RECENT_IMAGE_BYTE_BUDGET ||
-            (usedImageBytes === 0 && approx <= 360 * 1024))
-        ) {
+        if (isLatestTurn && usedImageBytes + approx <= FAST_INITIAL_RECENT_IMAGE_BYTE_BUDGET) {
           usedImageBytes += approx;
           kept.push(img);
         } else {
           dropped.push(img.name || "image");
         }
       }
-      if (kept.length > 0) keptImageMessages += 1;
       if (dropped.length > 0) {
         keepImagesByIdx.set(i, {
           images: kept.length > 0 ? kept : undefined,
