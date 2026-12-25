@@ -125,6 +125,27 @@ test("compactInitialTranscriptWireItems removes duplicate steps, strips diff hun
   const full = compactInitialTranscriptWireItems(items, { fastInitial: false });
   assert.equal(full[1].steps?.length, 1);
   assert.equal(full[1].fileChanges?.[0]?.hunks.length, 1);
+
+  // Oversized Codex shell command names are flattened and capped on fastInitial
+  const codexLike: TranscriptItem[] = [
+    {
+      id: "codex-a-1",
+      role: "assistant",
+      content: "done",
+      toolCalls: [
+        {
+          id: "item_1",
+          name: `/bin/zsh -lc "cat <<'JS'\n${"a".repeat(8000)}\nJS"`,
+          status: "completed",
+          input: "cmd",
+          output: "ok"
+        }
+      ]
+    }
+  ];
+  const codexCompacted = compactInitialTranscriptWireItems(codexLike, { fastInitial: true });
+  assert.ok((codexCompacted[0].toolCalls?.[0]?.name.length ?? 999) <= 141);
+  assert.ok(!codexCompacted[0].toolCalls?.[0]?.name.includes("\n"));
 });
 
 test("BrainWatcher falls back to sibling antigravity-cli brain directory for CLI sessions", () => {

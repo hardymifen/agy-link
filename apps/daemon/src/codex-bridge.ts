@@ -525,9 +525,11 @@ function toCodexToolCall(item: Record<string, unknown>): {
   }
 
   if (type === "command_execution") {
+    const rawCmd = String(item.command ?? "Shell").replace(/\s+/g, " ").trim();
+    const shortName = rawCmd.length > 120 ? `${rawCmd.slice(0, 120)}…` : rawCmd || "Shell";
     return {
       id,
-      name: String(item.command ?? "Shell"),
+      name: shortName,
       status,
       rawInput: item.command,
       rawOutput: stringifyUnknown(item.aggregated_output)

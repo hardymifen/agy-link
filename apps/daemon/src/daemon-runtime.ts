@@ -716,11 +716,16 @@ export function compactInitialTranscriptWireItems(
     const nextCalls = selectedCalls.map((tc) => {
       const isStructuredUi =
         tc.name === "update_steps" || tc.name === "update_focus" || tc.name === "ask_question";
+      let nextName = tc.name;
+      if (fastInitial && !isStructuredUi && nextName.length > 140) {
+        const flat = nextName.replace(/\s+/g, " ").trim();
+        nextName = flat.length > 140 ? `${flat.slice(0, 140)}…` : flat;
+      }
       const nextIn = isStructuredUi ? tc.input : compactInitialToolField(tc.input, inLimit);
       const nextOut = compactInitialToolField(tc.output, outLimit);
-      if (nextIn === tc.input && nextOut === tc.output) return tc;
+      if (nextName === tc.name && nextIn === tc.input && nextOut === tc.output) return tc;
       tcChanged = true;
-      return { ...tc, input: nextIn, output: nextOut };
+      return { ...tc, name: nextName, input: nextIn, output: nextOut };
     });
     if (!tcChanged) return nextIt;
     anyChanged = true;
@@ -6314,6 +6319,12 @@ export class DaemonRuntime {
         });
       }
       this.codexTranscripts.appendItems(sessionId, itemsToPersist);
+      void this.broadcastEvent("brain.transcript.chunk", {
+        sessionId,
+        items: compactInitialTranscriptWireItems(itemsToPersist, { fastInitial: true }),
+        rev: ++this.brainEmitSeq,
+        upsert: true
+      });
 
       const latestMeta = this.metaStore.get(sessionId);
       const modelSwitchedDuringRun = Boolean(
@@ -6410,6 +6421,12 @@ export class DaemonRuntime {
         createdAt: errCreatedAt
       });
       this.codexTranscripts.appendItems(sessionId, errItems);
+      void this.broadcastEvent("brain.transcript.chunk", {
+        sessionId,
+        items: compactInitialTranscriptWireItems(errItems, { fastInitial: true }),
+        rev: ++this.brainEmitSeq,
+        upsert: true
+      });
       const latestErrMeta = this.metaStore.get(sessionId);
       const modelSwitchedBeforeErr = Boolean(
         latestErrMeta.lastModel &&

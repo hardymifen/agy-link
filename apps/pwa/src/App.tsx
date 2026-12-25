@@ -1491,7 +1491,7 @@ export function App() {
       if (nextItems) {
         const committed = commitActiveMessages(devId, sessionId, (prevMsgs) => {
           if (hasNewerChunkThanSnapshot) {
-            return upsertBrainTranscriptItems(nextItems!, prevMsgs);
+            return upsertBrainTranscriptItems(prevMsgs, nextItems!);
           }
           const merged = mergeResyncedMessages(
             prevMsgs,
@@ -3106,7 +3106,7 @@ export function App() {
           typeof res.snapshotRev === "number" &&
           res.snapshotRev < latestRev;
         commitActiveMessages(devId, s.sessionId, (prevMsgs) =>
-          preserveNewer ? upsertBrainTranscriptItems(res.items, prevMsgs) : res.items
+          preserveNewer ? upsertBrainTranscriptItems(prevMsgs, res.items) : res.items
         );
         dispatchSessionLoad({
           type: "sync-succeeded",
@@ -3176,7 +3176,7 @@ export function App() {
           res.snapshotRev < latestRev;
         commitActiveMessages(devId, s.sessionId, (prevMsgs) =>
           preserveNewer
-            ? upsertBrainTranscriptItems(res.transcript, prevMsgs)
+            ? upsertBrainTranscriptItems(prevMsgs, res.transcript)
             : res.transcript
         );
         dispatchSessionLoad({
@@ -4720,7 +4720,7 @@ export function App() {
         typeof res.snapshotRev === "number" &&
         res.snapshotRev < latestRevSide;
       commitActiveMessages(devId, sessionId, (prevMsgs) =>
-        preserveNewerSide ? upsertBrainTranscriptItems(res.items, prevMsgs) : res.items
+        preserveNewerSide ? upsertBrainTranscriptItems(prevMsgs, res.items) : res.items
       );
       dispatchSessionLoad({
         type: "sync-succeeded",
