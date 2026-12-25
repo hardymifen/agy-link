@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fastSessionLoadParams, fastWatchParams, FAST_WATCH_MAX_TURNS } from "../src/store/session-load-policy.ts";
+import {
+  FAST_WATCH_MAX_TURNS,
+  fastSessionLoadParams,
+  fastWatchParams,
+  isCachedSessionFresh
+} from "../src/store/session-load-policy.ts";
 import { isNonRetryableError, recoveryPolicy } from "../src/store/rpc-policy.ts";
 import {
   INITIAL_SESSION_LOAD_STATE,
@@ -293,4 +298,31 @@ test("client transcript-sync applies ordered deltas, drops duplicates, detects g
     operations: []
   });
   assert.equal(gap.action, "resync");
+});
+
+test("isCachedSessionFresh blocks serving stale caches ending in an unanswered user turn", () => {
+  const base = {
+    messages: [{ role: "user" }, { role: "assistant" }],
+    running: false,
+    unread: false,
+    markedAsUnread: false,
+    hasUnparsedImage: false,
+    hasMoreHistoryKnown: true,
+    cachedUpdatedAt: "2026-12-25T12:00:00.000Z",
+    serverUpdatedAt: "2026-12-25T12:00:00.000Z",
+    hasConfig: true
+  };
+  assert.equal(isCachedSessionFresh(base), true);
+  assert.equal(
+    isCachedSessionFresh({ ...base, messages: [{ role: "user" }, { role: "assistant" }, { role: "user" }] }),
+    false
+  );
+  assert.equal(isCachedSessionFresh({ ...base, running: true }), false);
+  assert.equal(isCachedSessionFresh({ ...base, unread: true }), false);
+  assert.equal(isCachedSessionFresh({ ...base, markedAsUnread: true }), false);
+  assert.equal(isCachedSessionFresh({ ...base, hasUnparsedImage: true }), false);
+  assert.equal(isCachedSessionFresh({ ...base, hasMoreHistoryKnown: false }), false);
+  assert.equal(isCachedSessionFresh({ ...base, hasConfig: false }), false);
+  assert.equal(isCachedSessionFresh({ ...base, cachedUpdatedAt: "2026-12-25T11:59:00.000Z" }), false);
+  assert.equal(isCachedSessionFresh({ ...base, messages: [] }), false);
 });

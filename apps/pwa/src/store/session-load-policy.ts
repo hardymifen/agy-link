@@ -35,3 +35,33 @@ export function fastSessionLoadParams(
     maxTurns: FAST_WATCH_MAX_TURNS
   };
 }
+
+export interface CacheFreshnessInput {
+  messages: ReadonlyArray<{ role: string }>;
+  running?: boolean;
+  unread?: boolean;
+  markedAsUnread?: boolean;
+  hasUnparsedImage?: boolean;
+  hasMoreHistoryKnown?: boolean;
+  cachedUpdatedAt?: string;
+  serverUpdatedAt?: string;
+  hasConfig: boolean;
+}
+
+/**
+ * Returns true only when a cached transcript is safe to serve without revalidating.
+ * A cache ending in an unanswered user bubble while the server reports idle must
+ * always be revalidated so a newly finished reply is never hidden behind a stale cache.
+ */
+export function isCachedSessionFresh(input: CacheFreshnessInput): boolean {
+  if (input.messages.length === 0) return false;
+  if (input.running || input.unread || input.markedAsUnread) return false;
+  if (input.hasUnparsedImage) return false;
+  if (input.hasMoreHistoryKnown === false) return false;
+  if (!input.hasConfig) return false;
+  if (!input.cachedUpdatedAt || !input.serverUpdatedAt) return false;
+  if (input.cachedUpdatedAt !== input.serverUpdatedAt) return false;
+  const lastMsg = input.messages[input.messages.length - 1];
+  if (lastMsg?.role === "user") return false;
+  return true;
+}

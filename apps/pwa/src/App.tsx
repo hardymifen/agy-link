@@ -117,7 +117,11 @@ import {
   setActiveCachedSessionKey,
   syncSessionsRunningForAutoDrain
 } from "./store/session-cache";
-import { fastSessionLoadParams, fastWatchParams } from "./store/session-load-policy";
+import {
+  fastSessionLoadParams,
+  fastWatchParams,
+  isCachedSessionFresh
+} from "./store/session-load-policy";
 import {
   INITIAL_SESSION_LOAD_STATE,
   describeSessionLoadPhase,
@@ -1127,6 +1131,13 @@ export function App() {
             hasMoreHistory: cached.hasMoreHistory,
             oldestLineIdx: cached.oldestLineIdx
           });
+          dispatchSessionLoad({
+            type: "cache-hit",
+            deviceId: devId,
+            sessionId: targetSid,
+            generation: loadSeq,
+            online: activeOnlineRef.current
+          });
           if (readLastMobileView() === "chat") {
             mobileViewRef.current = "chat";
             setMobileView("chat");
@@ -1144,19 +1155,24 @@ export function App() {
             };
           }
         } else if (readLastMobileView() === "chat") {
-          const loadSeq = activateSessionContext({
-            deviceId: devId,
-            sessionId: targetSid,
-            messages: [],
-            config: null,
-            running: false
-          });
+          const loadSeq =
+            activeSessionRef.current === targetSid
+              ? sessionLoadSeqRef.current
+              : activateSessionContext({
+                  deviceId: devId,
+                  sessionId: targetSid,
+                  messages: [],
+                  config: null,
+                  running: false
+                });
           mobileViewRef.current = "chat";
           setMobileView("chat");
           setLoadingSession(true);
           if (activeOnlineRef.current) {
-            const sum = sessionsRef.current.find((s) => s.sessionId === targetSid);
-            void revalidateSessionInBackground(devId, targetSid, sum, loadSeq);
+            if (!resyncInFlightByKeyRef.current.has(`${devId}::${targetSid}`)) {
+              const sum = sessionsRef.current.find((s) => s.sessionId === targetSid);
+              void revalidateSessionInBackground(devId, targetSid, sum, loadSeq);
+            }
           } else {
             pendingOnlineSyncRef.current = {
               deviceId: devId,
@@ -1184,6 +1200,16 @@ export function App() {
     };
   }, [activeDevice?.deviceId]);
 
+  function getSafeSyncedUpdatedAt(devId: string, sid: string): string | undefined {
+    if (
+      lastSyncedSessionRef.current?.sessionId === sid &&
+      lastSyncedSessionRef.current.updatedAt
+    ) {
+      return lastSyncedSessionRef.current.updatedAt;
+    }
+    return getCachedSessionSync(devId, sid)?.updatedAt;
+  }
+
   // Persist active session messages & config to L1/L2 cache cleanly (debounced)
   useEffect(() => {
     const devId = activeDevice?.deviceId;
@@ -1191,13 +1217,12 @@ export function App() {
     if (!devId || !sid || loadingSession || messages.length === 0) return;
     const timer = window.setTimeout(() => {
       if (activeDeviceIdRef.current !== devId || activeSessionRef.current !== sid) return;
-      const summary = sessionsRef.current.find((item) => item.sessionId === sid);
       saveCachedSession({
         deviceId: devId,
         sessionId: sid,
         messages,
         config: sessionConfig,
-        updatedAt: summary?.updatedAt,
+        updatedAt: getSafeSyncedUpdatedAt(devId, sid),
         hasMoreHistory:
           historyStateRef.current.sessionId === sid
             ? historyStateRef.current.hasMore
@@ -1333,13 +1358,12 @@ export function App() {
       void flushCachedSessions();
       return;
     }
-    const summary = sessionsRef.current.find((item) => item.sessionId === sid);
     saveCachedSession({
       deviceId: devId,
       sessionId: sid,
       messages: messagesRef.current,
       config: sessionConfigRef.current,
-      updatedAt: summary?.updatedAt,
+      updatedAt: getSafeSyncedUpdatedAt(devId, sid),
       hasMoreHistory:
         historyStateRef.current.sessionId === sid
           ? historyStateRef.current.hasMore
@@ -1535,12 +1559,16 @@ export function App() {
             promptAt
           );
           const effectiveHist = historyStateRef.current;
+          const syncedUpdatedAt =
+            !resolvedRunning && !mergedMeta.needsFollowUp
+              ? (summary?.updatedAt ?? getSafeSyncedUpdatedAt(devId, sessionId))
+              : getSafeSyncedUpdatedAt(devId, sessionId);
           saveCachedSession({
             deviceId: devId,
             sessionId,
             messages: committed.next,
             config: nextConfig,
-            updatedAt: summary?.updatedAt,
+            updatedAt: syncedUpdatedAt,
             hasMoreHistory:
               effectiveHist.sessionId === sessionId ? effectiveHist.hasMore : nextHasMore,
             oldestLineIdx:
@@ -1550,7 +1578,7 @@ export function App() {
           });
           lastSyncedSessionRef.current = {
             sessionId,
-            updatedAt: summary?.updatedAt,
+            updatedAt: syncedUpdatedAt,
             running: Boolean(resolvedRunning),
             at: Date.now()
           };
@@ -1605,12 +1633,27 @@ export function App() {
     } finally {
       resyncInFlightByKeyRef.current.delete(resyncKey);
       const shouldRetry = pendingResyncByKeyRef.current.delete(resyncKey);
-      if (isStillTarget()) {
-        setSyncingSession(false);
-        setLoadingSession(false);
+      const stillSameSession =
+        activeDeviceIdRef.current === devId && activeSessionRef.current === sessionId;
+      if (stillSameSession) {
         if (shouldRetry) {
           const latestSummary = sessionsRef.current.find((s) => s.sessionId === sessionId);
-          void revalidateSessionInBackground(devId, sessionId, latestSummary, loadSeq);
+          void revalidateSessionInBackground(
+            devId,
+            sessionId,
+            latestSummary,
+            sessionLoadSeqRef.current
+          );
+        } else if (isStillTarget()) {
+          setSyncingSession(false);
+          setLoadingSession(false);
+        } else {
+          // Another call bumped loadSeq for the same session without starting its own flight
+          // (or its flight already settled); never leave loading/syncing spinners wedged.
+          setSyncingSession(false);
+          if (messagesRef.current.length > 0 || !activeOnlineRef.current) {
+            setLoadingSession(false);
+          }
         }
       }
     }
@@ -2059,14 +2102,18 @@ export function App() {
         }
         const isFresh =
           !shouldForceResync &&
-          messagesRef.current.length > 0 &&
-          !hasUnparsedImagePath(messagesRef.current) &&
           Boolean(freshSummary) &&
-          !freshSummary!.running &&
-          !freshSummary!.unread &&
-          Boolean(pending.cachedUpdatedAt) &&
-          freshSummary!.updatedAt === pending.cachedUpdatedAt &&
-          sessionConfigRef.current !== null;
+          isCachedSessionFresh({
+            messages: messagesRef.current,
+            running: Boolean(freshSummary!.running),
+            unread: Boolean(freshSummary!.unread),
+            markedAsUnread: Boolean(freshSummary!.meta.markedAsUnread),
+            hasUnparsedImage: hasUnparsedImagePath(messagesRef.current),
+            hasMoreHistoryKnown: true,
+            cachedUpdatedAt: pending.cachedUpdatedAt,
+            serverUpdatedAt: freshSummary!.updatedAt,
+            hasConfig: sessionConfigRef.current !== null
+          });
         if (isFresh) {
           setLoadingSession(false);
           dispatchSessionLoad({
@@ -2289,7 +2336,7 @@ export function App() {
     }>(devId, "session.history", {
       sessionId: sid,
       beforeLineIdx,
-      maxTurns: 25
+      maxTurns: 12
     });
     historyPrefetchRef.current = { key, promise };
     promise.catch(() => {
@@ -2330,13 +2377,12 @@ export function App() {
         loading: false
       });
       if (committed) {
-        const summary = sessionsRef.current.find((s) => s.sessionId === sid);
         saveCachedSession({
           deviceId: devId,
           sessionId: sid,
           messages: committed.next,
           config: sessionConfigRef.current,
-          updatedAt: summary?.updatedAt,
+          updatedAt: getSafeSyncedUpdatedAt(devId, sid),
           hasMoreHistory: Boolean(page.hasMoreHistory),
           oldestLineIdx: page.oldestLineIdx ?? 0
         });
@@ -2994,16 +3040,17 @@ export function App() {
         return;
       }
 
-      const isCacheFresh =
-        !s.running &&
-        !s.unread &&
-        !s.meta.markedAsUnread &&
-        !hasUnparsedImagePath(cached.messages) &&
-        typeof cached.hasMoreHistory === "boolean" &&
-        Boolean(cached.updatedAt) &&
-        Boolean(s.updatedAt) &&
-        cached.updatedAt === s.updatedAt &&
-        cached.config !== null;
+      const isCacheFresh = isCachedSessionFresh({
+        messages: cached.messages,
+        running: Boolean(s.running),
+        unread: Boolean(s.unread),
+        markedAsUnread: Boolean(s.meta.markedAsUnread),
+        hasUnparsedImage: hasUnparsedImagePath(cached.messages),
+        hasMoreHistoryKnown: typeof cached.hasMoreHistory === "boolean",
+        cachedUpdatedAt: cached.updatedAt,
+        serverUpdatedAt: s.updatedAt,
+        hasConfig: cached.config !== null
+      });
 
       if (isCacheFresh) {
         setSyncingSession(false);
@@ -3235,6 +3282,15 @@ export function App() {
           loading: false
         });
         commitActiveMessages(devId, s.sessionId, () => res.items);
+        dispatchSessionLoad({
+          type: "sync-succeeded",
+          deviceId: devId,
+          sessionId: s.sessionId,
+          generation: loadSeq,
+          hasReadableMessages: res.items.length > 0
+        });
+        markLoadStage("messages-committed", undefined, m.loadId);
+        commitLoadMetric(m.loadId);
         saveCachedSession({
           deviceId: devId,
           sessionId: s.sessionId,
@@ -3244,15 +3300,33 @@ export function App() {
           hasMoreHistory: Boolean(res.hasMoreHistory),
           oldestLineIdx: res.oldestLineIdx ?? 0
         });
+        lastSyncedSessionRef.current = {
+          sessionId: s.sessionId,
+          updatedAt: s.updatedAt,
+          running: Boolean(s.running),
+          at: Date.now()
+        };
       } catch (fallbackErr) {
-        if (isStillSelected() && messagesRef.current.length === 0) {
-          setSessionLoadError(
-            fallbackErr instanceof Error
-              ? fallbackErr.message
-              : err instanceof Error
-                ? err.message
-                : "加载会话失败"
-          );
+        if (isStillSelected()) {
+          dispatchSessionLoad({
+            type: "sync-failed",
+            deviceId: devId,
+            sessionId: s.sessionId,
+            generation: loadSeq,
+            online: activeOnlineRef.current,
+            errorCode: "SYNC_FAILED"
+          });
+          markLoadStage("sync-complete", { failureKind: "sync-error" }, m.loadId);
+          commitLoadMetric(m.loadId);
+          if (messagesRef.current.length === 0) {
+            setSessionLoadError(
+              fallbackErr instanceof Error
+                ? fallbackErr.message
+                : err instanceof Error
+                  ? err.message
+                  : "加载会话失败"
+            );
+          }
         }
       }
       if (isStillSelected() && messagesRef.current.length === 0) {

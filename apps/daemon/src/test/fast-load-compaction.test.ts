@@ -5,7 +5,11 @@ import path from "node:path";
 import test from "node:test";
 import type { TranscriptItem } from "@agy-link/protocol";
 import { BrainWatcher } from "../brain-watcher.js";
-import { compactInitialTranscriptWireItems } from "../daemon-runtime.js";
+import {
+  buildCodexAwareTranscriptWindow,
+  compactInitialTranscriptWireItems,
+  mergeCodexItemsIntoHistoryPage
+} from "../daemon-runtime.js";
 
 function makeToolCall(idx: number, name = "run_command") {
   return {
@@ -175,4 +179,113 @@ test("BrainWatcher falls back to sibling antigravity-cli brain directory for CLI
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("compactInitialTranscriptWireItems omits even latest-turn inline images when includeLatestImages is false", () => {
+  const items: TranscriptItem[] = [
+    {
+      id: "u-img",
+      role: "user",
+      content: "look at this",
+      images: [
+        {
+          name: "shot.png",
+          mimeType: "image/png",
+          dataBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        }
+      ]
+    },
+    { id: "a-img", role: "assistant", content: "seen" }
+  ];
+  const withLatest = compactInitialTranscriptWireItems(items, { fastInitial: true });
+  assert.equal(withLatest[0].images?.length, 1);
+
+  const historyPage = compactInitialTranscriptWireItems(items, {
+    fastInitial: true,
+    includeLatestImages: false
+  });
+  assert.equal(historyPage[0].images, undefined);
+  assert.match(historyPage[0].content, /\[历史附图: shot\.png\]/);
+});
+
+test("buildCodexAwareTranscriptWindow and mergeCodexItemsIntoHistoryPage preserve all Codex history", () => {
+  const mkCodex = (count: number): TranscriptItem[] =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `codex-${i}`,
+      role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `msg ${i}`,
+      createdAt: new Date(Date.UTC(2026, 11, 25, 0, i, 0)).toISOString()
+    }));
+
+  // Case A: pure Codex session with 30 items and maxTurns=6 keeps last 12 and exposes pagination
+  const pureCodex = mkCodex(30);
+  const pureWin = buildCodexAwareTranscriptWindow({
+    ownSnap: { items: [], lineCount: 0, hasMoreHistory: false, oldestLineIdx: 0 },
+    codexItemsAll: pureCodex,
+    maxTurns: 6
+  });
+  assert.equal(pureWin.items.length, 12);
+  assert.equal(pureWin.items[0].id, "codex-18");
+  assert.equal(pureWin.hasMoreHistory, true);
+  assert.equal(pureWin.oldestLineIdx, 18);
+
+  // Case B: mixed session where Brain has no more history keeps all older Codex items
+  const mixedFullWin = buildCodexAwareTranscriptWindow({
+    ownSnap: {
+      items: [{ id: "b-0", role: "user", content: "hi", createdAt: new Date(Date.UTC(2026, 11, 25, 0, 5, 0)).toISOString() }],
+      lineCount: 2,
+      hasMoreHistory: false,
+      oldestLineIdx: 0
+    },
+    codexItemsAll: pureCodex.slice(0, 18),
+    maxTurns: 6
+  });
+  assert.equal(mixedFullWin.items.length, 19);
+  assert.equal(mixedFullWin.hasMoreHistory, false);
+
+  // Case C: mixed session with Brain history merges matching Codex turns into older pages
+  const pageWithMore = mergeCodexItemsIntoHistoryPage({
+    pageItems: [
+      { id: "b-1", role: "user", content: "p1", createdAt: new Date(Date.UTC(2026, 11, 25, 0, 6, 0)).toISOString() },
+      { id: "b-2", role: "assistant", content: "p2", createdAt: new Date(Date.UTC(2026, 11, 25, 0, 10, 0)).toISOString() }
+    ],
+    hasMoreHistory: true,
+    codexItemsAll: pureCodex
+  });
+  assert.deepEqual(
+    pageWithMore.filter((m) => m.id.startsWith("codex-")).map((m) => m.id),
+    ["codex-6", "codex-7", "codex-8", "codex-9", "codex-10"]
+  );
+
+  const finalPage = mergeCodexItemsIntoHistoryPage({
+    pageItems: [
+      { id: "b-0", role: "user", content: "p0", createdAt: new Date(Date.UTC(2026, 11, 25, 0, 5, 0)).toISOString() }
+    ],
+    hasMoreHistory: false,
+    codexItemsAll: pureCodex
+  });
+  assert.deepEqual(
+    finalPage.filter((m) => m.id.startsWith("codex-")).map((m) => m.id),
+    ["codex-0", "codex-1", "codex-2", "codex-3", "codex-4", "codex-5"]
+  );
+
+  // Case D: mixed session where Brain's initial window spans older timestamps than codex.slice(-12)
+  // keeps all Codex items >= oldestBrainMs so no in-window Codex turns are silently dropped.
+  const mixedSpanWin = buildCodexAwareTranscriptWindow({
+    ownSnap: {
+      items: [
+        { id: "b-early", role: "user", content: "early", createdAt: new Date(Date.UTC(2026, 11, 25, 0, 10, 0)).toISOString() },
+        { id: "b-late", role: "assistant", content: "late", createdAt: new Date(Date.UTC(2026, 11, 25, 0, 29, 0)).toISOString() }
+      ],
+      lineCount: 40,
+      hasMoreHistory: true,
+      oldestLineIdx: 20
+    },
+    codexItemsAll: pureCodex,
+    maxTurns: 6
+  });
+  const spanCodexIds = mixedSpanWin.items.filter((m) => m.id.startsWith("codex-")).map((m) => m.id);
+  assert.equal(spanCodexIds.length, 20);
+  assert.equal(spanCodexIds[0], "codex-10");
+  assert.equal(spanCodexIds[spanCodexIds.length - 1], "codex-29");
 });

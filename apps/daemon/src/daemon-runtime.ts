@@ -585,11 +585,103 @@ function compactInitialToolField(val: unknown, maxChars = MAX_INITIAL_WIRE_TOOL_
   return val;
 }
 
+export function buildCodexAwareTranscriptWindow(input: {
+  ownSnap: {
+    items: TranscriptItem[];
+    lineCount: number;
+    hasMoreHistory: boolean;
+    oldestLineIdx: number;
+  };
+  codexItemsAll: TranscriptItem[];
+  maxTurns?: number;
+}): {
+  items: TranscriptItem[];
+  hasMoreHistory: boolean;
+  oldestLineIdx: number;
+} {
+  const { ownSnap, codexItemsAll, maxTurns } = input;
+  if (ownSnap.lineCount === 0 && codexItemsAll.length > 0) {
+    if (maxTurns !== undefined && codexItemsAll.length > maxTurns * 2) {
+      const start = codexItemsAll.length - maxTurns * 2;
+      return {
+        items: codexItemsAll.slice(start),
+        hasMoreHistory: true,
+        oldestLineIdx: start
+      };
+    }
+    return {
+      items: codexItemsAll,
+      hasMoreHistory: false,
+      oldestLineIdx: 0
+    };
+  }
+  if (!ownSnap.hasMoreHistory) {
+    return {
+      items: mergeChronologicalTranscripts(ownSnap.items, codexItemsAll),
+      hasMoreHistory: false,
+      oldestLineIdx: ownSnap.oldestLineIdx
+    };
+  }
+  let oldestBrainMs = Number.POSITIVE_INFINITY;
+  for (const it of ownSnap.items) {
+    const ms = it.createdAt ? Date.parse(it.createdAt) : Number.NaN;
+    if (Number.isFinite(ms) && ms < oldestBrainMs) oldestBrainMs = ms;
+  }
+  const tailStart =
+    maxTurns !== undefined && codexItemsAll.length > maxTurns * 2
+      ? codexItemsAll.length - maxTurns * 2
+      : 0;
+  const codexWindow =
+    tailStart > 0 && Number.isFinite(oldestBrainMs)
+      ? codexItemsAll.filter((it, idx) => {
+          if (idx >= tailStart) return true;
+          const ms = it.createdAt ? Date.parse(it.createdAt) : Number.NaN;
+          return Number.isFinite(ms) && ms >= oldestBrainMs;
+        })
+      : codexItemsAll.slice(tailStart);
+  return {
+    items: mergeChronologicalTranscripts(ownSnap.items, codexWindow),
+    hasMoreHistory: true,
+    oldestLineIdx: ownSnap.oldestLineIdx
+  };
+}
+
+export function mergeCodexItemsIntoHistoryPage(input: {
+  pageItems: TranscriptItem[];
+  hasMoreHistory: boolean;
+  codexItemsAll: TranscriptItem[];
+}): TranscriptItem[] {
+  const { pageItems, hasMoreHistory, codexItemsAll } = input;
+  if (codexItemsAll.length === 0) return pageItems;
+  let pageMinMs = Number.POSITIVE_INFINITY;
+  let pageMaxMs = Number.NEGATIVE_INFINITY;
+  for (const it of pageItems) {
+    const ms = it.createdAt ? Date.parse(it.createdAt) : Number.NaN;
+    if (Number.isFinite(ms)) {
+      if (ms < pageMinMs) pageMinMs = ms;
+      if (ms > pageMaxMs) pageMaxMs = ms;
+    }
+  }
+  if (!Number.isFinite(pageMaxMs)) {
+    return !hasMoreHistory
+      ? mergeChronologicalTranscripts(pageItems, codexItemsAll)
+      : pageItems;
+  }
+  const matchedCodex = codexItemsAll.filter((it) => {
+    const ms = it.createdAt ? Date.parse(it.createdAt) : Number.NaN;
+    if (!Number.isFinite(ms)) return !hasMoreHistory;
+    return ms <= pageMaxMs && (!hasMoreHistory || ms >= pageMinMs);
+  });
+  if (matchedCodex.length === 0) return pageItems;
+  return mergeChronologicalTranscripts(pageItems, matchedCodex);
+}
+
 export function compactInitialTranscriptWireItems(
   items: TranscriptItem[],
-  opts: { fastInitial?: boolean } = {}
+  opts: { fastInitial?: boolean; includeLatestImages?: boolean } = {}
 ): TranscriptItem[] {
   const fastInitial = Boolean(opts.fastInitial);
+  const includeLatestImages = opts.includeLatestImages !== false;
   let lastAssistantIdx = -1;
   for (let i = items.length - 1; i >= 0; i--) {
     if (items[i].role === "assistant") {
@@ -602,8 +694,9 @@ export function compactInitialTranscriptWireItems(
   const keepImagesByIdx = new Map<number, { images?: PromptImage[]; droppedNames: string[] }>();
   if (fastInitial) {
     // Only inline base64 images on the very latest turn (last 2 items) during fast initial open
-    // so multi-hundred-KB screenshots from 3-6 turns ago never stall mobile first paint for 20+ seconds.
-    const latestTurnFloor = Math.max(0, items.length - 2);
+    // (or omit all inline images for older history pages) so multi-hundred-KB screenshots never
+    // stall mobile transfer over Funnel.
+    const latestTurnFloor = includeLatestImages ? Math.max(0, items.length - 2) : items.length;
     for (let i = items.length - 1; i >= 0; i--) {
       const imgs = items[i].images;
       if (!imgs || imgs.length === 0) continue;
@@ -3683,16 +3776,18 @@ export class DaemonRuntime {
             : 15;
         const buildCursorTranscriptAndWatch = (effRunning: boolean) => {
           const ownSnap = this.brainWatcher.readTranscript(sessionId, maxTurns);
-          const mergedOwn = mergeChronologicalTranscripts(
-            ownSnap.items,
-            this.codexTranscripts.readItems(sessionId)
-          );
-          const mergedAll = ownSnap.hasMoreHistory
-            ? mergedOwn
+          const codexItemsAll = this.codexTranscripts.readItems(sessionId);
+          const windowRes = buildCodexAwareTranscriptWindow({
+            ownSnap,
+            codexItemsAll,
+            maxTurns
+          });
+          const mergedAll = windowRes.hasMoreHistory
+            ? windowRes.items
             : this.prependContinuedAncestors(
                 sessionId,
-                mergedOwn,
-                Math.max(250, mergedOwn.length + 100)
+                windowRes.items,
+                Math.max(250, windowRes.items.length + 100)
               );
           const transcript = this.mergeLiveTurnIntoTranscript(
             sessionId,
@@ -3719,8 +3814,8 @@ export class DaemonRuntime {
             watching: autoWatch,
             watchToken,
             snapshotRev,
-            hasMoreHistory: ownSnap.hasMoreHistory,
-            oldestLineIdx: ownSnap.oldestLineIdx,
+            hasMoreHistory: windowRes.hasMoreHistory,
+            oldestLineIdx: windowRes.oldestLineIdx,
             // When this snapshot was taken, on this computer's clock. Lets the phone tell
             // whether a list entry's `updatedAt` is already covered by what it just loaded.
             serverTime: Date.now()
@@ -3749,6 +3844,18 @@ export class DaemonRuntime {
             // Fall through to ACP load on transient desktop bridge error
           }
         }
+        if (
+          UUID_RE.test(sessionId) &&
+          this.resolveSessionAppDataDir(sessionId) === "antigravity-cli" &&
+          this.brainWatcher.readTranscript(sessionId, 1).items.length > 0
+        ) {
+          return {
+            config: this.buildDesktopSessionConfig(sessionId),
+            via: "brain",
+            running: runningNow,
+            ...buildCursorTranscriptAndWatch(runningNow)
+          };
+        }
         try {
           const { cfg } = await this.loadSessionSmart(sessionId, cwd);
           const syncedCfg = this.mergeConfigWithTranscriptTruth(sessionId, cfg);
@@ -3772,6 +3879,14 @@ export class DaemonRuntime {
               ...buildCursorTranscriptAndWatch(runningNow)
             };
           }
+          if (this.brainWatcher.readTranscript(sessionId, 1).items.length > 0) {
+            return {
+              config: this.buildDesktopSessionConfig(sessionId),
+              via: "brain",
+              running: runningNow,
+              ...buildCursorTranscriptAndWatch(runningNow)
+            };
+          }
           throw err;
         }
       }
@@ -3789,21 +3904,46 @@ export class DaemonRuntime {
         const maxTurns = Number.isFinite(rawMax)
           ? Math.min(50, Math.max(5, Math.floor(rawMax)))
           : 25;
+        const codexItemsAll = this.codexTranscripts.readItems(sessionId);
+        if (!fs.existsSync(this.brainWatcher.getTranscriptPath(sessionId))) {
+          if (codexItemsAll.length === 0) {
+            return { items: [], oldestLineIdx: 0, hasMoreHistory: false };
+          }
+          const endIdx = Math.max(0, Math.min(beforeLineIdx, codexItemsAll.length));
+          const startIdx = Math.max(0, endIdx - maxTurns * 2);
+          const rawPage = codexItemsAll.slice(startIdx, endIdx);
+          return {
+            items: compactInitialTranscriptWireItems(rawPage, {
+              fastInitial: true,
+              includeLatestImages: false
+            }),
+            oldestLineIdx: startIdx,
+            hasMoreHistory: startIdx > 0
+          };
+        }
         const page = this.brainWatcher.readTranscriptHistory(
           sessionId,
           beforeLineIdx,
           maxTurns
         );
+        const withCodex = mergeCodexItemsIntoHistoryPage({
+          pageItems: page.items,
+          hasMoreHistory: page.hasMoreHistory,
+          codexItemsAll
+        });
         const items =
           !page.hasMoreHistory && page.oldestLineIdx === 0
             ? this.prependContinuedAncestors(
                 sessionId,
-                page.items,
-                Math.max(250, page.items.length + 100)
+                withCodex,
+                Math.max(250, withCodex.length + 100)
               )
-            : page.items;
+            : withCodex;
         return {
-          items,
+          items: compactInitialTranscriptWireItems(items, {
+            fastInitial: true,
+            includeLatestImages: false
+          }),
           oldestLineIdx: page.oldestLineIdx,
           hasMoreHistory: page.hasMoreHistory
         };
@@ -5022,20 +5162,29 @@ export class DaemonRuntime {
           this.brainWatcher.setFastPoll(sessionId, true);
         }
         const codexItemsAll = skipInitial ? [] : this.codexTranscripts.readItems(sessionId);
-        const codexItems =
-          maxTurns !== undefined && codexItemsAll.length > maxTurns * 2
-            ? codexItemsAll.slice(-maxTurns * 2)
-            : codexItemsAll;
-        const mergedOwnDisk = skipInitial
-          ? watchRes.initial
-          : mergeChronologicalTranscripts(watchRes.initial, codexItems);
+        const windowRes = skipInitial
+          ? {
+              items: watchRes.initial,
+              hasMoreHistory: watchRes.hasMoreHistory,
+              oldestLineIdx: watchRes.oldestLineIdx
+            }
+          : buildCodexAwareTranscriptWindow({
+              ownSnap: {
+                items: watchRes.initial,
+                lineCount: watchRes.lineCount,
+                hasMoreHistory: watchRes.hasMoreHistory,
+                oldestLineIdx: watchRes.oldestLineIdx
+              },
+              codexItemsAll,
+              maxTurns
+            });
         const mergedDisk =
-          skipInitial || watchRes.hasMoreHistory
-            ? mergedOwnDisk
+          skipInitial || windowRes.hasMoreHistory
+            ? windowRes.items
             : this.prependContinuedAncestors(
                 sessionId,
-                mergedOwnDisk,
-                Math.max(250, mergedOwnDisk.length + 100)
+                windowRes.items,
+                Math.max(250, windowRes.items.length + 100)
               );
         const rawItems = skipInitial
           ? mergedDisk
@@ -5060,8 +5209,8 @@ export class DaemonRuntime {
           running: runningNow,
           watchToken: watchRes.watchToken,
           snapshotRev,
-          hasMoreHistory: watchRes.hasMoreHistory,
-          oldestLineIdx: watchRes.oldestLineIdx,
+          hasMoreHistory: windowRes.hasMoreHistory,
+          oldestLineIdx: windowRes.oldestLineIdx,
           serverTime: Date.now(),
           cursor: {
             byteOffset: watchRes.byteOffset,
