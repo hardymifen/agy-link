@@ -443,6 +443,29 @@ export function saveCachedSession(input: {
   });
 }
 
+const LS_LAST_SESSION_PREFIX = "agy_link_last_session_v1:";
+
+export function loadLastSessionIdSync(deviceId: string): string | null {
+  if (!deviceId || typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(LS_LAST_SESSION_PREFIX + deviceId);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastSessionIdSync(deviceId: string, sessionId: string | null): void {
+  if (!deviceId || typeof localStorage === "undefined") return;
+  try {
+    const clean = sessionId && sessionId.trim() ? sessionId.trim() : null;
+    if (clean) localStorage.setItem(LS_LAST_SESSION_PREFIX + deviceId, clean);
+    else localStorage.removeItem(LS_LAST_SESSION_PREFIX + deviceId);
+  } catch {
+    // Ignore private-mode storage errors
+  }
+}
+
 export function getCachedDeviceSync(deviceId: string): CachedDeviceSnapshot | null {
   return memDevices.get(deviceId) ?? null;
 }
@@ -461,16 +484,36 @@ export async function getCachedDevice(
     const snap = await idbReq<CachedDeviceSnapshot | undefined>(
       tx.objectStore(STORE_DEVICES).get(deviceId)
     );
+    if (snap?.lastSessionId && !loadLastSessionIdSync(deviceId)) {
+      saveLastSessionIdSync(deviceId, snap.lastSessionId);
+    }
     const existingL1 = memDevices.get(deviceId);
     if ((memDeviceWriteSeq.get(deviceId) ?? 0) !== seqBefore) {
+      if (existingL1 && snap && snap.deviceId === deviceId) {
+        const backfilled: CachedDeviceSnapshot = {
+          ...existingL1,
+          deviceInfo: existingL1.deviceInfo ?? snap.deviceInfo ?? null,
+          sessions: existingL1.sessions.length > 0 ? existingL1.sessions : (snap.sessions ?? []),
+          skills: existingL1.skills.length > 0 ? existingL1.skills : (snap.skills ?? []),
+          lastSessionId:
+            existingL1.lastSessionId ?? snap.lastSessionId ?? loadLastSessionIdSync(deviceId),
+          modelUsage: existingL1.modelUsage ?? snap.modelUsage ?? null
+        };
+        memDevices.set(deviceId, backfilled);
+        return backfilled;
+      }
       return existingL1 ?? null;
     }
     if (!snap || snap.deviceId !== deviceId) return null;
     if (existingL1 && existingL1.savedAt >= snap.savedAt) {
       return existingL1;
     }
-    memDevices.set(deviceId, snap);
-    return snap;
+    const hydrated: CachedDeviceSnapshot = {
+      ...snap,
+      lastSessionId: snap.lastSessionId ?? loadLastSessionIdSync(deviceId)
+    };
+    memDevices.set(deviceId, hydrated);
+    return hydrated;
   } catch {
     return null;
   }
@@ -481,26 +524,74 @@ export function saveCachedDevice(
   patch: Partial<Omit<CachedDeviceSnapshot, "deviceId" | "savedAt">>
 ): void {
   if (!deviceId) return;
-  memDeviceWriteSeq.set(deviceId, ++cacheWriteSeq);
+  const writeSeq = ++cacheWriteSeq;
+  memDeviceWriteSeq.set(deviceId, writeSeq);
+  if (patch.lastSessionId !== undefined) {
+    saveLastSessionIdSync(deviceId, patch.lastSessionId);
+  }
   const prev = memDevices.get(deviceId);
+  const fallbackLastSid = prev?.lastSessionId ?? loadLastSessionIdSync(deviceId);
   const next: CachedDeviceSnapshot = {
     deviceId,
     deviceInfo: patch.deviceInfo !== undefined ? patch.deviceInfo : (prev?.deviceInfo ?? null),
     sessions: patch.sessions !== undefined ? patch.sessions : (prev?.sessions ?? []),
     skills: patch.skills !== undefined ? patch.skills : (prev?.skills ?? []),
     lastSessionId:
-      patch.lastSessionId !== undefined ? patch.lastSessionId : (prev?.lastSessionId ?? null),
+      patch.lastSessionId !== undefined ? patch.lastSessionId : fallbackLastSid,
     modelUsage:
       patch.modelUsage !== undefined ? patch.modelUsage : (prev?.modelUsage ?? null),
     savedAt: Date.now()
   };
   memDevices.set(deviceId, next);
 
-  void openCacheDb().then((db) => {
+  void openCacheDb().then(async (db) => {
     if (!db) return;
     try {
       const tx = db.transaction(STORE_DEVICES, "readwrite");
-      tx.objectStore(STORE_DEVICES).put(next);
+      const store = tx.objectStore(STORE_DEVICES);
+      let toWrite = next;
+      if (!prev) {
+        const existingIdb = await idbReq<CachedDeviceSnapshot | undefined>(
+          store.get(deviceId)
+        ).catch(() => undefined);
+        if (existingIdb && existingIdb.deviceId === deviceId) {
+          const mergedLastSid =
+            patch.lastSessionId !== undefined
+              ? patch.lastSessionId
+              : (next.lastSessionId ?? existingIdb.lastSessionId ?? null);
+          if (mergedLastSid && !loadLastSessionIdSync(deviceId)) {
+            saveLastSessionIdSync(deviceId, mergedLastSid);
+          }
+          toWrite = {
+            ...next,
+            deviceInfo:
+              patch.deviceInfo !== undefined
+                ? patch.deviceInfo
+                : (next.deviceInfo ?? existingIdb.deviceInfo ?? null),
+            sessions:
+              patch.sessions !== undefined
+                ? patch.sessions
+                : next.sessions.length > 0
+                  ? next.sessions
+                  : (existingIdb.sessions ?? []),
+            skills:
+              patch.skills !== undefined
+                ? patch.skills
+                : next.skills.length > 0
+                  ? next.skills
+                  : (existingIdb.skills ?? []),
+            lastSessionId: mergedLastSid,
+            modelUsage:
+              patch.modelUsage !== undefined
+                ? patch.modelUsage
+                : (next.modelUsage ?? existingIdb.modelUsage ?? null)
+          };
+          if (memDeviceWriteSeq.get(deviceId) === writeSeq) {
+            memDevices.set(deviceId, toWrite);
+          }
+        }
+      }
+      store.put(toWrite);
     } catch {
       // Ignore storage errors
     }
@@ -836,6 +927,7 @@ export async function deleteCachedSession(
 export async function clearDeviceCache(deviceId: string): Promise<void> {
   memDeviceWriteSeq.set(deviceId, ++cacheWriteSeq);
   memDevices.delete(deviceId);
+  saveLastSessionIdSync(deviceId, null);
   for (const [k, v] of memSessions.entries()) {
     if (v.deviceId === deviceId) {
       memSessionWriteSeq.set(k, ++cacheWriteSeq);

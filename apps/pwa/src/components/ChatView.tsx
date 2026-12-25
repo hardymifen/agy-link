@@ -277,6 +277,7 @@ interface ChatViewProps {
   loadingSession?: boolean;
   syncingSession?: boolean;
   loadingSessions?: boolean;
+  bootHydrating?: boolean;
   running: boolean;
   liveReveal?: { messageId: string; fromLen: number } | null;
   hasOtherRunning?: boolean;
@@ -565,6 +566,7 @@ export function ChatView({
   loadingSession = false,
   syncingSession = false,
   loadingSessions = false,
+  bootHydrating = false,
   running,
   liveReveal = null,
   hasOtherRunning = false,
@@ -2140,10 +2142,13 @@ export function ChatView({
           </>
         }
         bottom={
-          (loadingSession || syncingSession) && (
+          (loadingSession ||
+            syncingSession ||
+            bootHydrating ||
+            (!linkRevoked && Boolean(activeDevice) && !relayConnected)) && (
             <div
               role="progressbar"
-              aria-label={loadingSession ? "正在加载会话历史" : "正在后台同步最新消息"}
+              aria-label={loadingSession || bootHydrating ? "正在加载会话历史" : "正在后台同步最新消息"}
               className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-[var(--accent-soft)] pointer-events-none"
             >
               <div className="h-full w-2/5 rounded-full bg-[var(--ios-blue)] agy-indeterminate-bar" />
@@ -2398,13 +2403,19 @@ export function ChatView({
           </div>
         )}
 
-        {activeDevice && loadingSession && messages.length === 0 && (
+        {activeDevice && (loadingSession || bootHydrating) && messages.length === 0 && (
           <div aria-busy="true" aria-live="polite" className="max-w-3xl mx-auto pt-2 pb-6 space-y-6">
             <div className="flex items-center justify-center">
-              <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--fill-4)] ios-footnote text-[var(--label-2)]">
+              <span className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[var(--fill-4)] ios-footnote text-[var(--label-2)]">
                 <Loader2 className="w-3.5 h-3.5 text-[var(--ios-blue)] animate-spin shrink-0" />
-                <span className="truncate max-w-[68vw]">
-                  正在加载「{activeSession?.title || "会话"}」历史记录...
+                <span className="truncate max-w-[72vw]">
+                  {!relayConnected
+                    ? "正在建立端到端加密连接…"
+                    : !deviceOnline
+                      ? `正在连接「${activeDevice.deviceName}」…`
+                      : activeSession?.title
+                        ? `正在加载「${activeSession.title}」最新消息…`
+                        : "正在恢复最近对话与消息记录…"}
                 </span>
               </span>
             </div>
@@ -2437,7 +2448,7 @@ export function ChatView({
           </div>
         )}
 
-        {activeDevice && !loadingSession && messages.length === 0 && (
+        {activeDevice && !loadingSession && !bootHydrating && messages.length === 0 && (
           <div className="max-w-sm mx-auto pt-16 px-4 flex flex-col items-center text-center">
             <img
               src="./icons/icon-192.png?v=2"
@@ -2469,6 +2480,17 @@ export function ChatView({
         )}
 
         <div ref={attachRowsObserver} className="chat-rows max-w-3xl mx-auto flex flex-col gap-5">
+          {activeDevice &&
+            messages.length > 0 &&
+            !linkRevoked &&
+            (!relayConnected || syncingSession) && (
+              <div className="flex justify-center pt-0.5" aria-live="polite">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--fill-4)] text-[12px] text-[var(--label-2)]">
+                  <Loader2 className="w-3 h-3 text-[var(--ios-blue)] animate-spin shrink-0" />
+                  <span>{!relayConnected ? "正在恢复加密连接…" : "正在同步最新消息…"}</span>
+                </span>
+              </div>
+            )}
           {activeDevice && messages.length > 0 && (hasMoreHistory || loadingHistory) && (
             <div className="flex justify-center pt-1">
               <button

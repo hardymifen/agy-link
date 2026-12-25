@@ -105,6 +105,7 @@ import {
   getCachedSessionSync,
   getWebRelockAfterMs,
   loadFullPendingQueuesFromIdb,
+  loadLastSessionIdSync,
   loadQueuedStateSync,
   persistSessionQueue,
   reconcileHydratedPendingQueues,
@@ -318,8 +319,12 @@ export function App() {
   const [skills, setSkills] = useState<SlashCommandItem[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
+  const [hydratingCache, setHydratingCache] = useState(() => loadPairedDevices().length > 0);
+  const [initialDeviceSynced, setInitialDeviceSynced] = useState(false);
   const [loadingSession, setLoadingSession] = useState(false);
   const [syncingSession, setSyncingSession] = useState(false);
+  const clientCreatedAtRef = useRef(0);
+  const initialUsageTimerRef = useRef<number | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [draftTarget, setDraftTarget] = useState<{
     cwd: string;
@@ -679,6 +684,7 @@ export function App() {
         });
 
         cli.connect();
+        clientCreatedAtRef.current = Date.now();
         setClient(cli);
       })
       .catch((err) => {
@@ -706,13 +712,20 @@ export function App() {
       triggered = true;
       setProfileInitRetryKey((k) => k + 1);
     };
+    const autoTimer =
+      profileInitRetryKey < 4
+        ? window.setTimeout(() => {
+            retryOnce();
+          }, 1100)
+        : null;
     document.addEventListener("visibilitychange", retryOnce);
     window.addEventListener("focus", retryOnce);
     return () => {
+      if (autoTimer !== null) window.clearTimeout(autoTimer);
       document.removeEventListener("visibilitychange", retryOnce);
       window.removeEventListener("focus", retryOnce);
     };
-  }, [identityStorageError]);
+  }, [identityStorageError, profileInitRetryKey]);
 
   const activeDevice = useMemo(() => {
     if (devices.length === 0) return null;
@@ -957,91 +970,167 @@ export function App() {
   // Hydrate cached device snapshot & last viewed session immediately on mount or device switch (0ms cold resume)
   useEffect(() => {
     const devId = activeDevice?.deviceId;
-    if (!devId) return;
+    if (!devId) {
+      setHydratingCache(false);
+      return;
+    }
+    setHydratingCache(true);
     const startRefreshSeq = deviceRefreshSeqRef.current;
-    const startLoadSeq = sessionLoadSeqRef.current;
     let cancelled = false;
+
+    const syncLastSid = loadLastSessionIdSync(devId);
+    if (
+      syncLastSid &&
+      !pendingDeepLinkRef.current &&
+      activeSessionRef.current === null &&
+      !draftTargetRef.current &&
+      readLastMobileView() === "chat"
+    ) {
+      const syncCached = getCachedSessionSync(devId, syncLastSid);
+      if (syncCached && syncCached.messages.length > 0) {
+        activateSessionContext({
+          deviceId: devId,
+          sessionId: syncLastSid,
+          messages: syncCached.messages,
+          config: syncCached.config,
+          running: false,
+          hasMoreHistory: syncCached.hasMoreHistory,
+          oldestLineIdx: syncCached.oldestLineIdx
+        });
+        setLoadingSession(false);
+        pendingOnlineSyncRef.current = {
+          deviceId: devId,
+          sessionId: syncLastSid,
+          cachedUpdatedAt: syncCached.updatedAt
+        };
+      } else {
+        activateSessionContext({
+          deviceId: devId,
+          sessionId: syncLastSid,
+          messages: [],
+          config: null,
+          running: false
+        });
+        setLoadingSession(true);
+        pendingOnlineSyncRef.current = {
+          deviceId: devId,
+          sessionId: syncLastSid,
+          cachedUpdatedAt: ""
+        };
+      }
+    }
+    const startLoadSeq = sessionLoadSeqRef.current;
 
     const applyDeviceSnapshot = async (
       snap: Awaited<ReturnType<typeof getCachedDevice>>
     ) => {
-      if (
-        cancelled ||
-        !snap ||
-        activeDeviceIdRef.current !== devId ||
-        deviceRefreshSeqRef.current !== startRefreshSeq
-      ) {
+      if (cancelled || activeDeviceIdRef.current !== devId) {
         return;
       }
-      if (snap.deviceInfo) {
-        setDeviceInfo(snap.deviceInfo);
-        if (
-          !activeSessionRef.current &&
-          !sessionConfigRef.current &&
-          !draftConfigDirtyRef.current
-        ) {
-          setSessionConfig(
-            buildDraftSessionConfig(
-              devId,
-              null,
-              snap.deviceInfo.availableModels ?? [],
-              snap.skills ?? []
-            )
-          );
+      const noNewerNetworkRefresh = deviceRefreshSeqRef.current === startRefreshSeq;
+      if (snap && noNewerNetworkRefresh) {
+        if (snap.deviceInfo) {
+          setDeviceInfo(snap.deviceInfo);
+          if (
+            !activeSessionRef.current &&
+            !sessionConfigRef.current &&
+            !draftConfigDirtyRef.current
+          ) {
+            setSessionConfig(
+              buildDraftSessionConfig(
+                devId,
+                null,
+                snap.deviceInfo.availableModels ?? [],
+                snap.skills ?? []
+              )
+            );
+          }
         }
+        if (snap.modelUsage) setModelUsage(snap.modelUsage);
+        if (snap.skills.length > 0) setSkills(snap.skills);
+        if (snap.sessions.length > 0) setSessions(snap.sessions);
       }
-      if (snap.modelUsage) setModelUsage(snap.modelUsage);
-      if (snap.skills.length > 0) setSkills(snap.skills);
-      if (snap.sessions.length > 0) setSessions(snap.sessions);
 
+      const targetSid = snap?.lastSessionId || syncLastSid;
       if (
-        snap.lastSessionId &&
+        targetSid &&
         !pendingDeepLinkRef.current &&
-        activeSessionRef.current === null &&
+        (activeSessionRef.current === null ||
+          (activeSessionRef.current === targetSid && messagesRef.current.length === 0)) &&
         !draftTargetRef.current &&
         sessionLoadSeqRef.current === startLoadSeq
       ) {
-        const cached = await getCachedSession(devId, snap.lastSessionId);
+        const cached = await getCachedSession(devId, targetSid);
         if (
           cancelled ||
-          !cached ||
-          cached.messages.length === 0 ||
           activeDeviceIdRef.current !== devId ||
-          activeSessionRef.current !== null ||
           draftTargetRef.current ||
-          sessionLoadSeqRef.current !== startLoadSeq
+          messagesRef.current.length > 0 ||
+          (activeSessionRef.current !== null && activeSessionRef.current !== targetSid)
         ) {
           return;
         }
-        activateSessionContext({
-          deviceId: devId,
-          sessionId: snap.lastSessionId,
-          messages: cached.messages,
-          config: cached.config,
-          running: false,
-          hasMoreHistory: cached.hasMoreHistory,
-          oldestLineIdx: cached.oldestLineIdx
-        });
-        if (readLastMobileView() === "chat") {
+        if (cached && cached.messages.length > 0) {
+          const loadSeq = activateSessionContext({
+            deviceId: devId,
+            sessionId: targetSid,
+            messages: cached.messages,
+            config: cached.config,
+            running: false,
+            hasMoreHistory: cached.hasMoreHistory,
+            oldestLineIdx: cached.oldestLineIdx
+          });
+          if (readLastMobileView() === "chat") {
+            mobileViewRef.current = "chat";
+            setMobileView("chat");
+          }
+          setLoadingSession(false);
+          setSyncingSession(false);
+          if (activeOnlineRef.current) {
+            const sum = sessionsRef.current.find((s) => s.sessionId === targetSid);
+            void revalidateSessionInBackground(devId, targetSid, sum, loadSeq);
+          } else {
+            pendingOnlineSyncRef.current = {
+              deviceId: devId,
+              sessionId: targetSid,
+              cachedUpdatedAt: cached.updatedAt
+            };
+          }
+        } else if (readLastMobileView() === "chat") {
+          const loadSeq = activateSessionContext({
+            deviceId: devId,
+            sessionId: targetSid,
+            messages: [],
+            config: null,
+            running: false
+          });
           mobileViewRef.current = "chat";
           setMobileView("chat");
+          setLoadingSession(true);
+          if (activeOnlineRef.current) {
+            const sum = sessionsRef.current.find((s) => s.sessionId === targetSid);
+            void revalidateSessionInBackground(devId, targetSid, sum, loadSeq);
+          } else {
+            pendingOnlineSyncRef.current = {
+              deviceId: devId,
+              sessionId: targetSid,
+              cachedUpdatedAt: ""
+            };
+          }
         }
-        setLoadingSession(false);
-        setSyncingSession(false);
-        pendingOnlineSyncRef.current = {
-          deviceId: devId,
-          sessionId: snap.lastSessionId,
-          cachedUpdatedAt: cached.updatedAt
-        };
       }
     };
 
     const syncSnap = getCachedDeviceSync(devId);
-    if (syncSnap) {
-      void applyDeviceSnapshot(syncSnap);
-    } else {
-      void getCachedDevice(devId).then((snap) => void applyDeviceSnapshot(snap));
-    }
+    const hydrationPromise = syncSnap
+      ? applyDeviceSnapshot(syncSnap)
+      : getCachedDevice(devId).then((snap) => applyDeviceSnapshot(snap));
+
+    void hydrationPromise.finally(() => {
+      if (!cancelled && activeDeviceIdRef.current === devId) {
+        setHydratingCache(false);
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -1423,6 +1512,7 @@ export function App() {
       const shouldRetry = pendingResyncByKeyRef.current.delete(resyncKey);
       if (isStillTarget()) {
         setSyncingSession(false);
+        setLoadingSession(false);
         if (shouldRetry) {
           const latestSummary = sessionsRef.current.find((s) => s.sessionId === sessionId);
           void revalidateSessionInBackground(devId, sessionId, latestSummary, loadSeq);
@@ -1564,10 +1654,14 @@ export function App() {
 
     const triggerResume = async (fromFocus = false) => {
       const now = Date.now();
-      if (now - lastResumeAtRef.current < (fromFocus ? 1200 : 450)) return;
+      // Skip redundant ping probes right after initial cold-boot socket creation so slow tunnels aren't torn down
+      if (now - clientCreatedAtRef.current < 4000 && !needsActiveSessionResyncRef.current) {
+        return;
+      }
+      if (now - lastResumeAtRef.current < (fromFocus ? 1500 : 600)) return;
       lastResumeAtRef.current = now;
 
-      const alive = await client.ensureAliveAndResume(1200);
+      const alive = await client.ensureAliveAndResume(4500);
       if (!alive) {
         needsActiveSessionResyncRef.current = true;
         return;
@@ -1765,25 +1859,69 @@ export function App() {
       ) {
         saveCachedDevice(devId, cachePatch);
       }
-      void fetchModelUsage(devId, Boolean(opts.forceUsage), false);
+      if (opts.forceUsage || usageOpenRef.current) {
+        void fetchModelUsage(devId, Boolean(opts.forceUsage), false);
+      } else {
+        if (initialUsageTimerRef.current !== null) {
+          window.clearTimeout(initialUsageTimerRef.current);
+        }
+        initialUsageTimerRef.current = window.setTimeout(() => {
+          initialUsageTimerRef.current = null;
+          if (activeDeviceIdRef.current === devId && activeOnlineRef.current) {
+            void fetchModelUsage(devId, false, false);
+          }
+        }, 1600);
+      }
 
-      // Reconcile any cached session hydrated offline / on cold boot OR after returning from background
+      const fetchedList = slRes.status === "fulfilled" ? slRes.value.sessions : sessionsRef.current;
+
+      // Reconcile any cached session hydrated offline / on cold boot OR auto-restore last/latest session in Chat view
       const pending = pendingOnlineSyncRef.current;
-      const curSid = activeSessionRef.current;
+      let curSid = activeSessionRef.current;
+
+      if (
+        !curSid &&
+        !pendingDeepLinkRef.current &&
+        !draftTargetRef.current &&
+        mobileViewRef.current === "chat" &&
+        fetchedList.length > 0
+      ) {
+        const savedSid = loadLastSessionIdSync(devId);
+        const autoTarget =
+          (savedSid ? fetchedList.find((s) => s.sessionId === savedSid) : undefined) ??
+          fetchedList.find((s) => !s.meta.archived && !s.meta.deleted && !s.isCliTemp) ??
+          fetchedList[0];
+        if (autoTarget) {
+          pendingOnlineSyncRef.current = null;
+          needsActiveSessionResyncRef.current = false;
+          void handleSelectSession(autoTarget);
+          return;
+        }
+      }
+
       const shouldForceResync =
         Boolean(curSid) &&
         !draftTargetRef.current &&
-        (needsActiveSessionResyncRef.current || Boolean(opts.resyncActiveSession));
+        (needsActiveSessionResyncRef.current ||
+          Boolean(opts.resyncActiveSession) ||
+          messagesRef.current.length === 0);
 
       if (pending && pending.deviceId === devId && pending.sessionId === curSid) {
         pendingOnlineSyncRef.current = null;
         needsActiveSessionResyncRef.current = false;
-        const freshSummary =
-          slRes.status === "fulfilled"
-            ? slRes.value.sessions.find((s) => s.sessionId === pending.sessionId)
-            : sessionsRef.current.find((s) => s.sessionId === pending.sessionId);
+        const freshSummary = fetchedList.find((s) => s.sessionId === pending.sessionId);
+        if (!freshSummary && messagesRef.current.length === 0 && fetchedList.length > 0) {
+          const fallback =
+            fetchedList.find((s) => !s.meta.archived && !s.meta.deleted && !s.isCliTemp) ??
+            fetchedList[0];
+          if (fallback) {
+            void handleSelectSession(fallback);
+            return;
+          }
+        }
         const isFresh =
           !shouldForceResync &&
+          messagesRef.current.length > 0 &&
           !hasUnparsedImagePath(messagesRef.current) &&
           Boolean(freshSummary) &&
           !freshSummary!.running &&
@@ -1792,8 +1930,12 @@ export function App() {
           freshSummary!.updatedAt === pending.cachedUpdatedAt &&
           sessionConfigRef.current !== null;
         if (isFresh) {
+          setLoadingSession(false);
           void startBackgroundWatch(devId, pending.sessionId, sessionLoadSeqRef.current);
         } else {
+          if (messagesRef.current.length === 0) {
+            setLoadingSession(true);
+          }
           void revalidateSessionInBackground(
             devId,
             pending.sessionId,
@@ -1803,10 +1945,10 @@ export function App() {
         }
       } else if (shouldForceResync && curSid && !triggeredEarlyResync) {
         needsActiveSessionResyncRef.current = false;
-        const freshSummary =
-          slRes.status === "fulfilled"
-            ? slRes.value.sessions.find((s) => s.sessionId === curSid)
-            : sessionsRef.current.find((s) => s.sessionId === curSid);
+        const freshSummary = fetchedList.find((s) => s.sessionId === curSid);
+        if (messagesRef.current.length === 0) {
+          setLoadingSession(true);
+        }
         void revalidateSessionInBackground(
           devId,
           curSid,
@@ -1830,6 +1972,7 @@ export function App() {
         activeDeviceIdRef.current === devId
       ) {
         setLoadingSessions(false);
+        setInitialDeviceSynced(true);
       }
     }
   }
@@ -2498,6 +2641,8 @@ export function App() {
     }
     setActiveDevId(id);
     setActiveDeviceId(id);
+    setInitialDeviceSynced(false);
+    setHydratingCache(true);
     setLoadingSession(false);
     setSyncingSession(false);
     setDraftTarget(null);
@@ -4939,12 +5084,25 @@ export function App() {
             alt="AgyLink"
             width={72}
             height={72}
-            className="w-[72px] h-[72px] rounded-[16px] shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
+            className="w-[72px] h-[72px] rounded-[16px] shadow-[0_8px_24px_rgba(0,0,0,0.12)] animate-pulse"
           />
-          <div className="w-28 h-[3px] rounded-full bg-[var(--fill-3)] overflow-hidden">
+          <div className="w-32 h-[3px] rounded-full bg-[var(--fill-3)] overflow-hidden">
             <div className="h-full w-2/5 rounded-full bg-[var(--ios-blue)] agy-indeterminate-bar" />
           </div>
-          <div className="ios-footnote text-[var(--label-2)]">正在初始化本地端到端密钥…</div>
+          <div className="ios-footnote text-[var(--label-2)] text-center">
+            {identityStorageError
+              ? "正在唤醒本地安全存储，稍候自动重试…"
+              : "正在建立加密通道并恢复最近对话…"}
+          </div>
+          {identityStorageError && (
+            <IOSButton
+              variant="tinted"
+              size="sm"
+              onClick={() => setProfileInitRetryKey((k) => k + 1)}
+            >
+              立即重试
+            </IOSButton>
+          )}
         </div>
         {lockOverlay}
       </>
@@ -4953,6 +5111,13 @@ export function App() {
 
   const currentProjectDir = activeProjectDir;
   const effectiveMobileView: "list" | "chat" = activeDevice ? mobileView : "chat";
+  const drawerBootLoading =
+    loadingSessions ||
+    hydratingCache ||
+    (Boolean(activeDevice) && !initialDeviceSynced && !activeRevoked);
+  const chatBootHydrating =
+    hydratingCache ||
+    (Boolean(activeDevice) && !initialDeviceSynced && !activeRevoked && !draftTarget);
 
   return (
     <>
@@ -4991,7 +5156,7 @@ export function App() {
           workspaceRoots={deviceInfo?.workspaceRoots ?? []}
           projectParentRoots={deviceInfo?.projectParentRoots ?? []}
           defaultCwd={deviceInfo?.defaultCwd ?? "."}
-          loading={loadingSessions}
+          loading={drawerBootLoading}
           modelUsage={modelUsage}
           loadingUsage={loadingUsage}
           onOpenUsage={handleOpenUsage}
@@ -5061,7 +5226,7 @@ export function App() {
             workspaceRoots={deviceInfo?.workspaceRoots ?? []}
             projectParentRoots={deviceInfo?.projectParentRoots ?? []}
             defaultCwd={deviceInfo?.defaultCwd ?? "."}
-            loading={loadingSessions}
+            loading={drawerBootLoading}
             modelUsage={modelUsage}
             loadingUsage={loadingUsage}
             onOpenUsage={handleOpenUsage}
@@ -5199,6 +5364,7 @@ export function App() {
             loadingSession={loadingSession}
             syncingSession={syncingSession}
             loadingSessions={loadingSessions}
+            bootHydrating={chatBootHydrating}
             running={running || Boolean(activeSession?.running)}
             liveReveal={liveReveal}
             hasOtherRunning={sessions.some(

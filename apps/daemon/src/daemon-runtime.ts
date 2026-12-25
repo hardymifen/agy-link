@@ -502,6 +502,36 @@ export function mergeLiveTurnSnapshot(
   return out;
 }
 
+const MAX_INITIAL_WIRE_TOOL_FIELD_CHARS = 12_000;
+
+function compactInitialToolField(val: unknown): unknown {
+  if (typeof val === "string") {
+    return val.length > MAX_INITIAL_WIRE_TOOL_FIELD_CHARS
+      ? `${val.slice(0, MAX_INITIAL_WIRE_TOOL_FIELD_CHARS)}\n… [输出较长已折叠]`
+      : val;
+  }
+  return val;
+}
+
+function compactInitialTranscriptWireItems(items: TranscriptItem[]): TranscriptItem[] {
+  let anyChanged = false;
+  const mapped = items.map((it) => {
+    if (!it.toolCalls || it.toolCalls.length === 0) return it;
+    let tcChanged = false;
+    const nextCalls = it.toolCalls.map((tc) => {
+      const nextIn = compactInitialToolField(tc.input);
+      const nextOut = compactInitialToolField(tc.output);
+      if (nextIn === tc.input && nextOut === tc.output) return tc;
+      tcChanged = true;
+      return { ...tc, input: nextIn, output: nextOut };
+    });
+    if (!tcChanged) return it;
+    anyChanged = true;
+    return { ...it, toolCalls: nextCalls };
+  });
+  return anyChanged ? mapped : items;
+}
+
 export class DaemonRuntime {
   private readonly homeDir: string;
   private identity!: DeviceIdentityFile;
@@ -3472,7 +3502,7 @@ export class DaemonRuntime {
           }
           const snapshotRev = ++this.brainEmitSeq;
           return {
-            transcript,
+            transcript: compactInitialTranscriptWireItems(transcript),
             watching: autoWatch,
             watchToken,
             snapshotRev,
@@ -4680,9 +4710,10 @@ export class DaemonRuntime {
                 mergedOwnDisk,
                 Math.max(250, mergedOwnDisk.length + 100)
               );
-        const items = skipInitial
+        const rawItems = skipInitial
           ? mergedDisk
           : this.mergeLiveTurnIntoTranscript(sessionId, mergedDisk, runningNow);
+        const items = skipInitial ? rawItems : compactInitialTranscriptWireItems(rawItems);
         const snapshotRev = ++this.brainEmitSeq;
         const artifacts = this.brainWatcher.listArtifacts(
           sessionId,

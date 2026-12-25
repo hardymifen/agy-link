@@ -18,12 +18,16 @@ import {
   evaluateQueueAutoDrain,
   getComposerDraft,
   getWebRelockAfterMs,
+  getCachedDeviceSync,
+  loadLastSessionIdSync,
   loadQueuedStateSync,
   loadWebRelockMinutes,
   mergeUnsentComposerDraft,
   persistSessionQueue,
   reconcileHydratedPendingQueues,
   rollbackOptimisticSessionMetaPatch,
+  saveCachedDevice,
+  saveLastSessionIdSync,
   saveWebRelockMinutes,
   setComposerDraft,
   syncSessionsRunningForAutoDrain,
@@ -524,6 +528,12 @@ test("Defects 7 & 8: 0-minute immediate relock works cleanly and sw.js cache ver
     assert.equal(getWebRelockAfterMs(), 0);
     // Any background visit (even 0ms elapsed) triggers immediate relock when set to 0 minutes
     assert.equal(shouldRelock(1_000, 1_000, true, getWebRelockAfterMs()), true);
+
+    // Cold-boot partial saveCachedDevice({ sessions: [] }) must never wipe persisted lastSessionId
+    saveLastSessionIdSync("dev-cold-1", "sess-keep-99");
+    saveCachedDevice("dev-cold-1", { sessions: [] });
+    assert.equal(loadLastSessionIdSync("dev-cold-1"), "sess-keep-99");
+    assert.equal(getCachedDeviceSync("dev-cold-1")?.lastSessionId, "sess-keep-99");
   } finally {
     if (prevLs === undefined) delete g.localStorage;
     else g.localStorage = prevLs;

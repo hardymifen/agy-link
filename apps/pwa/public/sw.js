@@ -1,4 +1,4 @@
-const CACHE_NAME = "agy-link-shell-v68";
+const CACHE_NAME = "agy-link-shell-v69";
 const CACHE_PREFIX = "agy-link-shell-";
 const NAV_NETWORK_TIMEOUT_MS = 1800;
 
@@ -148,8 +148,8 @@ self.addEventListener("fetch", (event) => {
   // Explicit version checks bypass cache completely
   if (req.cache === "no-store") return;
 
-  // Network-First (with fast timeout fallback to cache) for HTML navigation & manifest
-  // so reopening PWA immediately receives updated top-bar styling and bundle refs.
+  // Instant App-Shell response from the active versioned cache (0ms cold launch without white screen);
+  // background version watcher (`pwa-update.ts`) polls `/version.json` and prompts cleanly on upgrades.
   if (
     req.mode === "navigate" ||
     url.pathname.endsWith(".html") ||
@@ -157,7 +157,12 @@ self.addEventListener("fetch", (event) => {
   ) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
+        const hasBypassQuery =
+          url.searchParams.has("_upd") || url.searchParams.has("pair");
         const cached = (await cache.match(req)) || (await cache.match("./"));
+        if (cached && !hasBypassQuery && !url.pathname.endsWith("manifest.webmanifest")) {
+          return cached;
+        }
         const controller =
           typeof AbortController !== "undefined" ? new AbortController() : null;
         const timeoutId = controller
