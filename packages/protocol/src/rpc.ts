@@ -76,6 +76,10 @@ export interface DeviceInfo {
   uptimeSec: number;
   desktopBridgeConnected?: boolean;
   availableModels?: ModelOption[];
+  /** Optional negotiated capabilities announced by the daemon build. */
+  features?: {
+    transcriptSyncV1?: boolean;
+  };
 }
 
 export interface ModelOption {

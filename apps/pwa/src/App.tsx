@@ -99,6 +99,7 @@ import {
   createSessionMetaMutationTracker,
   deleteCachedSession,
   evaluateQueueAutoDrain,
+  flushCachedSessions,
   getCachedDevice,
   getCachedDeviceSync,
   getCachedSession,
@@ -113,8 +114,23 @@ import {
   rollbackOptimisticSessionMetaPatch,
   saveCachedDevice,
   saveCachedSession,
+  setActiveCachedSessionKey,
   syncSessionsRunningForAutoDrain
 } from "./store/session-cache";
+import { fastSessionLoadParams, fastWatchParams } from "./store/session-load-policy";
+import {
+  INITIAL_SESSION_LOAD_STATE,
+  describeSessionLoadPhase,
+  reduceSessionLoadState,
+  type SessionLoadAction,
+  type SessionLoadState
+} from "./store/session-load-state";
+import {
+  commitLoadMetric,
+  estimateJsonUtf8Bytes,
+  markLoadStage,
+  startLoadMetric
+} from "./store/load-metrics";
 import { ChatView, type QueuedPromptItem } from "./components/ChatView";
 // Settings and usage panels are opened rarely: keep them out of the startup bundle.
 const DevicesView = lazy(() =>
@@ -324,6 +340,15 @@ export function App() {
   const [loadingSession, setLoadingSession] = useState(false);
   const [syncingSession, setSyncingSession] = useState(false);
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null);
+  const [sessionLoadState, setSessionLoadState] = useState<SessionLoadState>(
+    INITIAL_SESSION_LOAD_STATE
+  );
+  const dispatchSessionLoad = useCallback((action: SessionLoadAction) => {
+    setSessionLoadState((prev) => reduceSessionLoadState(prev, action));
+  }, []);
+  const deviceInfoReqSeqRef = useRef(0);
+  const skillsReqSeqRef = useRef(0);
+  const activeLoadMetricIdRef = useRef<string | null>(null);
   const clientCreatedAtRef = useRef(0);
   const initialUsageTimerRef = useRef<number | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -987,9 +1012,13 @@ export function App() {
       !draftTargetRef.current &&
       readLastMobileView() === "chat"
     ) {
+      const m = startLoadMetric("cold-boot");
+      activeLoadMetricIdRef.current = m.loadId;
+      markLoadStage("cache-read-start", undefined, m.loadId);
       const syncCached = getCachedSessionSync(devId, syncLastSid);
       if (syncCached && syncCached.messages.length > 0) {
-        activateSessionContext({
+        markLoadStage("cache-read-end", { cacheHit: true }, m.loadId);
+        const bootLoadSeq = activateSessionContext({
           deviceId: devId,
           sessionId: syncLastSid,
           messages: syncCached.messages,
@@ -998,6 +1027,15 @@ export function App() {
           hasMoreHistory: syncCached.hasMoreHistory,
           oldestLineIdx: syncCached.oldestLineIdx
         });
+        dispatchSessionLoad({
+          type: "begin",
+          deviceId: devId,
+          sessionId: syncLastSid,
+          generation: bootLoadSeq,
+          hasReadableMessages: true,
+          online: activeOnlineRef.current
+        });
+        markLoadStage("cache-rendered", { cacheHit: true }, m.loadId);
         setLoadingSession(false);
         pendingOnlineSyncRef.current = {
           deviceId: devId,
@@ -1005,12 +1043,20 @@ export function App() {
           cachedUpdatedAt: syncCached.updatedAt
         };
       } else {
-        activateSessionContext({
+        const bootLoadSeq = activateSessionContext({
           deviceId: devId,
           sessionId: syncLastSid,
           messages: [],
           config: null,
           running: false
+        });
+        dispatchSessionLoad({
+          type: "begin",
+          deviceId: devId,
+          sessionId: syncLastSid,
+          generation: bootLoadSeq,
+          hasReadableMessages: false,
+          online: activeOnlineRef.current
         });
         setLoadingSession(true);
         pendingOnlineSyncRef.current = {
@@ -1201,6 +1247,7 @@ export function App() {
     contextEpochRef.current++;
     activeDeviceIdRef.current = params.deviceId;
     activeSessionRef.current = params.sessionId;
+    setActiveCachedSessionKey(params.deviceId, params.sessionId);
     messagesRef.current = params.messages;
     sessionConfigRef.current = params.config;
     runningRef.current = params.running;
@@ -1283,6 +1330,7 @@ export function App() {
     const devId = activeDeviceIdRef.current;
     const sid = activeSessionRef.current;
     if (!devId || !sid || loadingSessionRef.current || messagesRef.current.length === 0) {
+      void flushCachedSessions();
       return;
     }
     const summary = sessionsRef.current.find((item) => item.sessionId === sid);
@@ -1299,7 +1347,8 @@ export function App() {
       oldestLineIdx:
         historyStateRef.current.sessionId === sid
           ? historyStateRef.current.oldestLineIdx
-          : undefined
+          : undefined,
+      immediate: true
     });
   }
 
@@ -1317,6 +1366,14 @@ export function App() {
     }
     resyncInFlightByKeyRef.current.add(resyncKey);
     setSyncingSession(true);
+    dispatchSessionLoad({
+      type: "sync-started",
+      deviceId: devId,
+      sessionId,
+      generation: loadSeq
+    });
+    const metricId = activeLoadMetricIdRef.current ?? undefined;
+    markLoadStage("sync-sent", { isSnapshot: true }, metricId);
     const isStillTarget = () =>
       sessionLoadSeqRef.current === loadSeq &&
       activeDeviceIdRef.current === devId &&
@@ -1341,11 +1398,7 @@ export function App() {
           snapshotRev?: number;
           hasMoreHistory?: boolean;
           oldestLineIdx?: number;
-        }>(devId, "brain.watch", {
-          sessionId,
-          maxTurns: 6,
-          includeArtifacts: false
-        });
+        }>(devId, "brain.watch", fastWatchParams(sessionId));
         if (!isStillTarget()) {
           if (res.watchToken) {
             void client
@@ -1366,6 +1419,11 @@ export function App() {
           resolvedRunning = res.running;
         }
         nextItems = res.items;
+        markLoadStage(
+          "sync-result",
+          { payloadBytes: estimateJsonUtf8Bytes(res), pageCount: 1 },
+          metricId
+        );
       } else {
         const res = await client.call<{
           config: SessionConfigState;
@@ -1376,11 +1434,7 @@ export function App() {
           snapshotRev?: number;
           hasMoreHistory?: boolean;
           oldestLineIdx?: number;
-        }>(devId, "session.load", {
-          sessionId,
-          cwd: summary.cwd,
-          maxTurns: 6
-        });
+        }>(devId, "session.load", fastSessionLoadParams(sessionId, summary.cwd));
         if (!isStillTarget()) {
           if (res.watching && res.watchToken) {
             void client
@@ -1457,6 +1511,23 @@ export function App() {
           return merged.messages;
         });
         if (committed) {
+          dispatchSessionLoad({
+            type: "sync-succeeded",
+            deviceId: devId,
+            sessionId,
+            generation: loadSeq,
+            hasReadableMessages: committed.next.length > 0
+          });
+          setSessionLoadError(null);
+          markLoadStage("messages-committed", undefined, metricId);
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              markLoadStage("messages-painted", undefined, metricId);
+              commitLoadMetric(metricId);
+            });
+          } else {
+            commitLoadMetric(metricId);
+          }
           const mergedMeta = mergeResyncedMessages(
             committed.prev,
             nextItems,
@@ -1514,10 +1585,22 @@ export function App() {
       }
     } catch (err) {
       // Keep cached transcript visible on transient background sync failure; surface retry if cold empty
-      if (isStillTarget() && messagesRef.current.length === 0) {
-        setSessionLoadError(
-          err instanceof Error ? err.message : "网络较慢或连接波动，未能拉取该会话记录"
-        );
+      if (isStillTarget()) {
+        const msg =
+          err instanceof Error ? err.message : "网络较慢或连接波动，未能拉取该会话记录";
+        dispatchSessionLoad({
+          type: "sync-failed",
+          deviceId: devId,
+          sessionId,
+          generation: loadSeq,
+          online: activeOnlineRef.current,
+          errorCode: "SYNC_FAILED"
+        });
+        markLoadStage("sync-complete", { failureKind: "sync-error" }, metricId);
+        commitLoadMetric(metricId);
+        if (messagesRef.current.length === 0) {
+          setSessionLoadError(msg);
+        }
       }
     } finally {
       resyncInFlightByKeyRef.current.delete(resyncKey);
@@ -1624,6 +1707,10 @@ export function App() {
       refreshSessionsOnly(devId);
     }
   }
+
+  useEffect(() => {
+    dispatchSessionLoad({ type: "connection-changed", online: activeOnline });
+  }, [activeOnline, dispatchSessionLoad]);
 
   useEffect(() => {
     if (!client || !activeDevice || !activeOnline) return;
@@ -1784,20 +1871,33 @@ export function App() {
   ) {
     if (!client) return;
     const reqSeq = ++deviceRefreshSeqRef.current;
+    const infoSeq = ++deviceInfoReqSeqRef.current;
+    const skSeq = ++skillsReqSeqRef.current;
+    const slSeq = ++sessionListReqSeqRef.current;
     setLoadingSessions(true);
     syncPendingApprovals(client, devId);
 
-    // Fire active conversation hot-reload immediately in parallel (zero waterfall behind device.info/session.list)
-    const earlySid = activeSessionRef.current;
+    // 1. Fire active or restorable conversation sync immediately (never blocked by device.info/skills/session.list)
+    const savedLastSid = loadLastSessionIdSync(devId);
+    const earlySid =
+      activeSessionRef.current ||
+      (!pendingDeepLinkRef.current &&
+      !draftTargetRef.current &&
+      mobileViewRef.current === "chat"
+        ? savedLastSid
+        : null);
     const earlyPending = pendingOnlineSyncRef.current;
     const earlyNeedsResync =
       Boolean(earlySid) &&
       !draftTargetRef.current &&
-      (needsActiveSessionResyncRef.current || Boolean(opts.resyncActiveSession));
+      (needsActiveSessionResyncRef.current ||
+        Boolean(opts.resyncActiveSession) ||
+        messagesRef.current.length === 0);
     let triggeredEarlyResync = false;
     if (
       earlyNeedsResync &&
       earlySid &&
+      activeSessionRef.current === earlySid &&
       (!earlyPending || earlyPending.deviceId !== devId || earlyPending.sessionId !== earlySid)
     ) {
       needsActiveSessionResyncRef.current = false;
@@ -1809,34 +1909,37 @@ export function App() {
         cachedSummary,
         sessionLoadSeqRef.current
       );
+    } else if (
+      earlySid &&
+      earlyPending &&
+      earlyPending.deviceId === devId &&
+      earlyPending.sessionId === earlySid &&
+      messagesRef.current.length === 0 &&
+      activeSessionRef.current === earlySid
+    ) {
+      // Cold empty session whose ID is already known: start fast watch immediately in parallel with session.list
+      pendingOnlineSyncRef.current = null;
+      needsActiveSessionResyncRef.current = false;
+      triggeredEarlyResync = true;
+      const cachedSummary = sessionsRef.current.find((s) => s.sessionId === earlySid);
+      setLoadingSession(true);
+      void revalidateSessionInBackground(
+        devId,
+        earlySid,
+        cachedSummary,
+        sessionLoadSeqRef.current
+      );
     }
 
-    try {
-      const slSeq = ++sessionListReqSeqRef.current;
-      const skillCwd = activeProjectDirRef.current;
-      const [infoRes, skRes, slRes] = await Promise.allSettled([
-        client.call<DeviceInfo>(devId, "device.info"),
-        client.call<{ skills: SlashCommandItem[] }>(
-          devId,
-          "skills.list",
-          skillCwd ? { cwd: skillCwd } : {}
-        ),
-        client.call<{ sessions: SessionSummary[] }>(devId, "session.list")
-      ]);
-      if (
-        deviceRefreshSeqRef.current !== reqSeq ||
-        activeDeviceIdRef.current !== devId
-      ) {
-        return;
-      }
-      const cachePatch: {
-        deviceInfo?: DeviceInfo | null;
-        skills?: SlashCommandItem[];
-        sessions?: SessionSummary[];
-      } = {};
-      if (infoRes.status === "fulfilled") {
-        setDeviceInfo(infoRes.value);
-        cachePatch.deviceInfo = infoRes.value;
+    // 2. Fire device.info independently with its own request sequence (never blocks chat or session.list)
+    void client
+      .call<DeviceInfo>(devId, "device.info")
+      .then((info) => {
+        if (deviceInfoReqSeqRef.current !== infoSeq || activeDeviceIdRef.current !== devId) {
+          return;
+        }
+        setDeviceInfo(info);
+        saveCachedDevice(devId, { deviceInfo: info });
         if (
           !activeSessionRef.current &&
           (!sessionConfigRef.current ||
@@ -1846,39 +1949,54 @@ export function App() {
             buildDraftSessionConfig(
               devId,
               sessionConfigRef.current,
-              infoRes.value.availableModels ?? [],
-              skRes.status === "fulfilled" ? skRes.value.skills : skillsRef.current
+              info.availableModels ?? [],
+              skillsRef.current
             )
           );
         }
+      })
+      .catch(() => undefined);
+
+    // 3. Fire skills.list independently with its own request sequence (never blocks chat or session.list)
+    const skillCwd = activeProjectDirRef.current;
+    void client
+      .call<{ skills: SlashCommandItem[] }>(
+        devId,
+        "skills.list",
+        skillCwd ? { cwd: skillCwd } : {}
+      )
+      .then((res) => {
+        if (skillsReqSeqRef.current !== skSeq || activeDeviceIdRef.current !== devId) {
+          return;
+        }
+        setSkills(res.skills);
+        saveCachedDevice(devId, { skills: res.skills });
+      })
+      .catch(() => undefined);
+
+    // 4. Only await session.list to reconcile list & discover restorable session when none is active
+    try {
+      const slValue = await client.call<{ sessions: SessionSummary[] }>(devId, "session.list");
+      if (
+        deviceRefreshSeqRef.current !== reqSeq ||
+        activeDeviceIdRef.current !== devId
+      ) {
+        return;
       }
-      if (skRes.status === "fulfilled") {
-        setSkills(skRes.value.skills);
-        cachePatch.skills = skRes.value.skills;
-      }
-      if (slRes.status === "fulfilled" && sessionListReqSeqRef.current === slSeq) {
+      if (sessionListReqSeqRef.current === slSeq) {
         setSessions((prev) => {
           const curSid = activeSessionRef.current;
-          if (!curSid || slRes.value.sessions.some((s) => s.sessionId === curSid)) {
-            return slRes.value.sessions;
+          if (!curSid || slValue.sessions.some((s) => s.sessionId === curSid)) {
+            return slValue.sessions;
           }
           const preserved = prev.find((s) => s.sessionId === curSid);
           return preserved && !preserved.meta.deleted && !preserved.meta.isSideQuestion
-            ? [...slRes.value.sessions, preserved]
-            : slRes.value.sessions;
+            ? [...slValue.sessions, preserved]
+            : slValue.sessions;
         });
-        cachePatch.sessions = slRes.value.sessions;
-      } else if (slRes.status === "rejected") {
-        const reason = slRes.reason;
-        showToast(reason instanceof Error ? reason.message : "同步会话列表失败");
+        saveCachedDevice(devId, { sessions: slValue.sessions });
       }
-      if (
-        cachePatch.deviceInfo !== undefined ||
-        cachePatch.skills !== undefined ||
-        cachePatch.sessions !== undefined
-      ) {
-        saveCachedDevice(devId, cachePatch);
-      }
+
       if (opts.forceUsage || usageOpenRef.current) {
         void fetchModelUsage(devId, Boolean(opts.forceUsage), false);
       } else {
@@ -1893,11 +2011,11 @@ export function App() {
         }, 1600);
       }
 
-      const fetchedList = slRes.status === "fulfilled" ? slRes.value.sessions : sessionsRef.current;
+      const fetchedList = slValue.sessions;
 
       // Reconcile any cached session hydrated offline / on cold boot OR auto-restore last/latest session in Chat view
       const pending = pendingOnlineSyncRef.current;
-      let curSid = activeSessionRef.current;
+      const curSid = activeSessionRef.current;
 
       if (
         !curSid &&
@@ -1951,6 +2069,13 @@ export function App() {
           sessionConfigRef.current !== null;
         if (isFresh) {
           setLoadingSession(false);
+          dispatchSessionLoad({
+            type: "sync-succeeded",
+            deviceId: devId,
+            sessionId: pending.sessionId,
+            generation: sessionLoadSeqRef.current,
+            hasReadableMessages: messagesRef.current.length > 0
+          });
           void startBackgroundWatch(devId, pending.sessionId, sessionLoadSeqRef.current);
         } else {
           if (messagesRef.current.length === 0) {
@@ -1985,10 +2110,10 @@ export function App() {
       ) {
         return;
       }
-      showToast(err instanceof Error ? err.message : "同步设备信息失败");
+      showToast(err instanceof Error ? err.message : "同步会话列表失败");
     } finally {
       if (
-        deviceRefreshSeqRef.current === reqSeq &&
+        sessionListReqSeqRef.current === slSeq &&
         activeDeviceIdRef.current === devId
       ) {
         setLoadingSessions(false);
@@ -2796,6 +2921,20 @@ export function App() {
       hasMoreHistory: cached?.hasMoreHistory,
       oldestLineIdx: cached?.oldestLineIdx
     });
+    const m = startLoadMetric("select-session");
+    activeLoadMetricIdRef.current = m.loadId;
+    markLoadStage("cache-read-start", undefined, m.loadId);
+    dispatchSessionLoad({
+      type: "begin",
+      deviceId: devId,
+      sessionId: s.sessionId,
+      generation: loadSeq,
+      hasReadableMessages: hasSyncCache,
+      online: activeOnline
+    });
+    if (hasSyncCache) {
+      markLoadStage("cache-rendered", { cacheHit: true }, m.loadId);
+    }
     saveCachedDevice(devId, { lastSessionId: s.sessionId });
     setSessions((prev) => {
       const cleanItem: SessionSummary =
@@ -2837,6 +2976,13 @@ export function App() {
     const hasCachedMessages = Boolean(cached && cached.messages.length > 0);
     if (hasCachedMessages && cached) {
       setLoadingSession(false);
+      dispatchSessionLoad({
+        type: "cache-hit",
+        deviceId: devId,
+        sessionId: s.sessionId,
+        generation: loadSeq,
+        online: activeOnline
+      });
 
       if (!activeOnline) {
         pendingOnlineSyncRef.current = {
@@ -2861,6 +3007,14 @@ export function App() {
 
       if (isCacheFresh) {
         setSyncingSession(false);
+        dispatchSessionLoad({
+          type: "sync-succeeded",
+          deviceId: devId,
+          sessionId: s.sessionId,
+          generation: loadSeq,
+          hasReadableMessages: true
+        });
+        commitLoadMetric(m.loadId);
         lastSyncedSessionRef.current = {
           sessionId: s.sessionId,
           updatedAt: s.updatedAt,
@@ -2877,6 +3031,13 @@ export function App() {
     }
 
     // Cold cache miss -> show skeleton & fetch full transcript
+    dispatchSessionLoad({
+      type: "cache-miss",
+      deviceId: devId,
+      sessionId: s.sessionId,
+      generation: loadSeq,
+      online: activeOnline
+    });
     if (!activeOnline) {
       setLoadingSession(false);
       setSyncingSession(false);
@@ -2886,6 +3047,7 @@ export function App() {
 
     setLoadingSession(true);
     setSyncingSession(false);
+    markLoadStage("sync-sent", { isSnapshot: true }, m.loadId);
 
     const isStillSelected = () =>
       sessionLoadSeqRef.current === loadSeq &&
@@ -2908,7 +3070,7 @@ export function App() {
         }>(
           devId,
           "brain.watch",
-          { sessionId: s.sessionId, maxTurns: 6, includeArtifacts: false }
+          fastWatchParams(s.sessionId)
         );
         if (!isStillSelected()) {
           if (res.watchToken) {
@@ -2921,6 +3083,11 @@ export function App() {
           }
           return;
         }
+        markLoadStage(
+          "sync-result",
+          { payloadBytes: estimateJsonUtf8Bytes(res), pageCount: 1 },
+          m.loadId
+        );
         if (res.config) {
           sessionConfigRef.current = res.config;
           setSessionConfig(res.config);
@@ -2941,6 +3108,15 @@ export function App() {
         commitActiveMessages(devId, s.sessionId, (prevMsgs) =>
           preserveNewer ? upsertBrainTranscriptItems(res.items, prevMsgs) : res.items
         );
+        dispatchSessionLoad({
+          type: "sync-succeeded",
+          deviceId: devId,
+          sessionId: s.sessionId,
+          generation: loadSeq,
+          hasReadableMessages: messagesRef.current.length > 0
+        });
+        markLoadStage("messages-committed", undefined, m.loadId);
+        commitLoadMetric(m.loadId);
         saveCachedSession({
           deviceId: devId,
           sessionId: s.sessionId,
@@ -2966,11 +3142,7 @@ export function App() {
           snapshotRev?: number;
           hasMoreHistory?: boolean;
           oldestLineIdx?: number;
-        }>(devId, "session.load", {
-          sessionId: s.sessionId,
-          cwd: s.cwd,
-          maxTurns: 6
-        });
+        }>(devId, "session.load", fastSessionLoadParams(s.sessionId, s.cwd));
         if (!isStillSelected()) {
           if (res.watching && res.watchToken) {
             void client
@@ -2982,6 +3154,11 @@ export function App() {
           }
           return;
         }
+        markLoadStage(
+          "sync-result",
+          { payloadBytes: estimateJsonUtf8Bytes(res), pageCount: 1 },
+          m.loadId
+        );
         sessionConfigRef.current = res.config;
         setSessionConfig(res.config);
         const isRun = typeof res.running === "boolean" ? res.running : Boolean(s.running);
@@ -3002,6 +3179,15 @@ export function App() {
             ? upsertBrainTranscriptItems(res.transcript, prevMsgs)
             : res.transcript
         );
+        dispatchSessionLoad({
+          type: "sync-succeeded",
+          deviceId: devId,
+          sessionId: s.sessionId,
+          generation: loadSeq,
+          hasReadableMessages: messagesRef.current.length > 0
+        });
+        markLoadStage("messages-committed", undefined, m.loadId);
+        commitLoadMetric(m.loadId);
         saveCachedSession({
           deviceId: devId,
           sessionId: s.sessionId,
@@ -3035,7 +3221,7 @@ export function App() {
         }>(
           devId,
           "brain.watch",
-          { sessionId: s.sessionId, maxTurns: 6, includeArtifacts: false }
+          fastWatchParams(s.sessionId)
         );
         if (!isStillSelected()) return;
         setSessionLoadError(null);
@@ -4488,19 +4674,31 @@ export function App() {
     }
 
     try {
+      const revKey = `${devId}::${sessionId}`;
+      const revBeforeSide = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
       watchedSessionRef.current = sessionId;
       const res = await client.call<{
         items: TranscriptItem[];
         config?: SessionConfigState;
         running?: boolean;
+        watchToken?: string;
+        snapshotRev?: number;
         hasMoreHistory?: boolean;
         oldestLineIdx?: number;
-      }>(devId, "brain.watch", { sessionId });
+      }>(devId, "brain.watch", fastWatchParams(sessionId));
       if (
         sessionLoadSeqRef.current !== loadSeq ||
         activeDeviceIdRef.current !== devId ||
         activeSessionRef.current !== sessionId
       ) {
+        if (res.watchToken) {
+          void client
+            .call(devId, "brain.unwatch", {
+              sessionId,
+              watchToken: res.watchToken
+            })
+            .catch(() => undefined);
+        }
         return;
       }
       if (res.config) {
@@ -4516,11 +4714,25 @@ export function App() {
         oldestLineIdx: res.oldestLineIdx ?? 0,
         loading: false
       });
-      commitActiveMessages(devId, sessionId, () => res.items);
+      const latestRevSide = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
+      const preserveNewerSide =
+        latestRevSide > revBeforeSide &&
+        typeof res.snapshotRev === "number" &&
+        res.snapshotRev < latestRevSide;
+      commitActiveMessages(devId, sessionId, (prevMsgs) =>
+        preserveNewerSide ? upsertBrainTranscriptItems(res.items, prevMsgs) : res.items
+      );
+      dispatchSessionLoad({
+        type: "sync-succeeded",
+        deviceId: devId,
+        sessionId,
+        generation: loadSeq,
+        hasReadableMessages: messagesRef.current.length > 0
+      });
       saveCachedSession({
         deviceId: devId,
         sessionId,
-        messages: res.items,
+        messages: messagesRef.current,
         config: res.config ?? cached?.config ?? null,
         hasMoreHistory: Boolean(res.hasMoreHistory),
         oldestLineIdx: res.oldestLineIdx ?? 0
@@ -4533,6 +4745,14 @@ export function App() {
       ) {
         return;
       }
+      dispatchSessionLoad({
+        type: "sync-failed",
+        deviceId: devId,
+        sessionId,
+        generation: loadSeq,
+        online: activeOnlineRef.current,
+        errorCode: "SIDE_LOAD_FAILED"
+      });
       if (!hasCached) {
         showToast(err instanceof Error ? err.message : "打开分支对话失败");
       }
@@ -5397,6 +5617,19 @@ export function App() {
             syncingSession={syncingSession}
             loadingSessions={loadingSessions}
             bootHydrating={chatBootHydrating}
+            loadPhaseText={
+              sessionLoadState.sessionId === activeSessionId
+                ? describeSessionLoadPhase(sessionLoadState, {
+                    deviceName: activeDevice?.deviceName,
+                    sessionTitle: activeSession?.title,
+                    relayConnected
+                  })
+                : ""
+            }
+            serverConfirmedEmpty={
+              sessionLoadState.sessionId === activeSessionId &&
+              sessionLoadState.serverConfirmed
+            }
             sessionLoadError={sessionLoadError}
             onRetryLoadSession={() => {
               setSessionLoadError(null);

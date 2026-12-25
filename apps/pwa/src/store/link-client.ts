@@ -20,6 +20,7 @@ import {
   type ClientProfile,
   type PairedDevice
 } from "./crypto-store";
+import { isNonRetryableError, recoveryPolicy } from "./rpc-policy";
 
 declare global {
   interface Window {
@@ -104,6 +105,11 @@ interface DeviceSessionState {
   waiters: Array<(s: SecureSession | null) => void>;
 }
 
+export interface CallOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const HELLO_CHALLENGE_WAIT_MS = 4500;
 const PAIR_CONFIRM_WAIT_MS = 150_000;
@@ -153,6 +159,8 @@ export class AgyLinkClient {
       waitingForReconnect: boolean;
       waitingForDeviceOnline?: boolean;
       retryDeadlineTimer: number | null;
+      aborted?: boolean;
+      cleanupAbort?: () => void;
     }
   >();
   private pendingPairClaim: {
@@ -700,21 +708,16 @@ export class AgyLinkClient {
   }
 
   private schedulePingTimeout(ws: WebSocket): void {
-    if (this.pingTimeoutTimer) {
-      window.clearTimeout(this.pingTimeoutTimer);
-    }
-    // Allow longer head-of-line transfer window when an RPC response is actively streaming over slow DERP links
-    const timeoutMs = this.pendingRpc.size > 0 ? 45_000 : 18_000;
+    // Keep the first unanswered ping's deadline; do NOT postpone it on subsequent pings.
+    if (this.pingTimeoutTimer !== null) return;
+    const graceMs = this.pendingRpc.size > 0 ? 45_000 : 18_000;
+    const inboundAtArm = this.lastInboundAt;
     this.pingTimeoutTimer = window.setTimeout(() => {
       this.pingTimeoutTimer = null;
-      const maxSilentMs = this.pendingRpc.size > 0 ? 42_000 : 15_000;
-      if (this.lastInboundAt > 0 && Date.now() - this.lastInboundAt < maxSilentMs) {
-        return;
-      }
-      if (this.ws === ws && !this.destroyed) {
-        this.forceReconnect();
-      }
-    }, timeoutMs);
+      if (this.ws !== ws || this.destroyed) return;
+      if (this.lastInboundAt !== inboundAtArm) return;
+      this.forceReconnect();
+    }, graceMs);
   }
 
   private resolvePongWaiters(alive: boolean): void {
@@ -736,6 +739,7 @@ export class AgyLinkClient {
       if (entry.retryDeadlineTimer) {
         window.clearTimeout(entry.retryDeadlineTimer);
       }
+      entry.cleanupAbort?.();
       window.clearTimeout(entry.timer);
       entry.reject(new Error(reason));
     }
@@ -744,7 +748,14 @@ export class AgyLinkClient {
   private holdOrRejectPendingRpc(reason: string, allowRetry: boolean): void {
     if (this.pendingRpc.size === 0) return;
     for (const [reqId, entry] of Array.from(this.pendingRpc.entries())) {
-      if (allowRetry && !this.destroyed && !entry.retried) {
+      const canReplay =
+        allowRetry &&
+        !this.destroyed &&
+        !entry.retried &&
+        !entry.aborted &&
+        !this.revokedDevices.has(entry.deviceId) &&
+        recoveryPolicy(entry.method) === "retry-read";
+      if (canReplay) {
         entry.retried = true;
         entry.waitingForReconnect = true;
         if (!entry.retryDeadlineTimer) {
@@ -752,6 +763,7 @@ export class AgyLinkClient {
             const cur = this.pendingRpc.get(reqId);
             if (!cur || !cur.waitingForReconnect) return;
             this.pendingRpc.delete(reqId);
+            cur.cleanupAbort?.();
             window.clearTimeout(cur.timer);
             cur.reject(new Error(reason));
           }, RPC_RECONNECT_WAIT_MS);
@@ -761,8 +773,13 @@ export class AgyLinkClient {
         if (entry.retryDeadlineTimer) {
           window.clearTimeout(entry.retryDeadlineTimer);
         }
+        entry.cleanupAbort?.();
         window.clearTimeout(entry.timer);
-        entry.reject(new Error(reason));
+        const msg =
+          recoveryPolicy(entry.method) === "manual-confirm" && allowRetry && !this.destroyed
+            ? "连接已中断，结果待确认，请刷新核对后再重试"
+            : reason;
+        entry.reject(new Error(msg));
       }
     }
   }
@@ -773,6 +790,18 @@ export class AgyLinkClient {
     );
     for (const [reqId, entry] of entries) {
       if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (entry.aborted || this.revokedDevices.has(entry.deviceId)) {
+        this.pendingRpc.delete(reqId);
+        if (entry.retryDeadlineTimer) window.clearTimeout(entry.retryDeadlineTimer);
+        entry.cleanupAbort?.();
+        window.clearTimeout(entry.timer);
+        entry.reject(
+          entry.aborted
+            ? Object.assign(new Error("请求已取消"), { name: "AbortError" })
+            : new DeviceRevokedError()
+        );
+        continue;
+      }
       if (entry.retryDeadlineTimer) {
         window.clearTimeout(entry.retryDeadlineTimer);
         entry.retryDeadlineTimer = null;
@@ -781,6 +810,7 @@ export class AgyLinkClient {
       const device = this.devices.find((d) => d.deviceId === entry.deviceId);
       if (!device) {
         this.pendingRpc.delete(reqId);
+        entry.cleanupAbort?.();
         window.clearTimeout(entry.timer);
         entry.reject(new Error("未找到已配对设备"));
         continue;
@@ -797,9 +827,13 @@ export class AgyLinkClient {
           entry.waitingForReconnect = true;
           continue;
         }
+        if (entry.aborted) {
+          continue;
+        }
         this.sendRouted(device.deviceId, envelope);
       } catch (err) {
         this.pendingRpc.delete(reqId);
+        entry.cleanupAbort?.();
         window.clearTimeout(entry.timer);
         entry.reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -1143,8 +1177,19 @@ export class AgyLinkClient {
     deviceId: string,
     method: string,
     params: Record<string, unknown> = {},
-    timeoutMs = 45_000
+    timeoutOrOptions: number | CallOptions = 45_000
   ): Promise<T> {
+    const timeoutMs =
+      typeof timeoutOrOptions === "number"
+        ? timeoutOrOptions
+        : (timeoutOrOptions.timeoutMs ?? 45_000);
+    const signal =
+      typeof timeoutOrOptions === "object" && timeoutOrOptions !== null
+        ? timeoutOrOptions.signal
+        : undefined;
+    if (signal?.aborted) {
+      throw Object.assign(new Error("请求已取消"), { name: "AbortError" });
+    }
     const device = this.findDevice(deviceId);
     if (!device) throw new Error("未找到已配对设备");
     if (this.revokedDevices.has(deviceId)) throw new DeviceRevokedError();
@@ -1153,6 +1198,9 @@ export class AgyLinkClient {
       if (!opened || !this.isReady()) {
         throw new Error("未连接到中继服务器");
       }
+    }
+    if (signal?.aborted) {
+      throw Object.assign(new Error("请求已取消"), { name: "AbortError" });
     }
 
     const reqId = randomToken(12);
@@ -1164,6 +1212,9 @@ export class AgyLinkClient {
       params
     });
 
+    if (signal?.aborted) {
+      throw Object.assign(new Error("请求已取消"), { name: "AbortError" });
+    }
     if (!this.isReady()) {
       const opened = await this.waitForOpen(RPC_RECONNECT_WAIT_MS);
       if (!opened || !this.isReady()) {
@@ -1172,11 +1223,31 @@ export class AgyLinkClient {
     }
 
     return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        const entry = this.pendingRpc.get(reqId);
+        if (!entry) return;
+        entry.aborted = true;
+        this.pendingRpc.delete(reqId);
+        if (entry.retryDeadlineTimer) {
+          window.clearTimeout(entry.retryDeadlineTimer);
+        }
+        window.clearTimeout(entry.timer);
+        entry.cleanupAbort?.();
+        entry.reject(Object.assign(new Error("请求已取消"), { name: "AbortError" }));
+      };
+      const cleanupAbort = () => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
       const timer = window.setTimeout(() => {
         const entry = this.pendingRpc.get(reqId);
         if (entry?.retryDeadlineTimer) {
           window.clearTimeout(entry.retryDeadlineTimer);
         }
+        entry?.cleanupAbort?.();
         this.pendingRpc.delete(reqId);
         reject(new Error(`请求超时: ${method}`));
       }, timeoutMs);
@@ -1190,23 +1261,41 @@ export class AgyLinkClient {
         timer,
         retried: false,
         waitingForReconnect: false,
-        retryDeadlineTimer: null
+        retryDeadlineTimer: null,
+        cleanupAbort
       });
 
       try {
         this.sendRouted(device.deviceId, envelope);
-      } catch {
+      } catch (sendErr) {
         const entry = this.pendingRpc.get(reqId);
-        if (entry && !this.destroyed) {
+        if (
+          entry &&
+          !this.destroyed &&
+          !isNonRetryableError(sendErr) &&
+          recoveryPolicy(method) === "retry-read"
+        ) {
           entry.retried = true;
           entry.waitingForReconnect = true;
           entry.retryDeadlineTimer = window.setTimeout(() => {
             const cur = this.pendingRpc.get(reqId);
             if (!cur || !cur.waitingForReconnect) return;
             this.pendingRpc.delete(reqId);
+            cur.cleanupAbort?.();
             window.clearTimeout(cur.timer);
             cur.reject(new Error("连接已断开，正在重连..."));
           }, RPC_RECONNECT_WAIT_MS);
+        } else if (entry) {
+          this.pendingRpc.delete(reqId);
+          entry.cleanupAbort?.();
+          window.clearTimeout(entry.timer);
+          entry.reject(
+            isNonRetryableError(sendErr)
+              ? sendErr instanceof Error
+                ? sendErr
+                : new Error(String(sendErr))
+              : new Error("连接已中断，结果待确认，请刷新核对后再重试")
+          );
         }
         this.forceReconnect();
       }

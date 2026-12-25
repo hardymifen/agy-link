@@ -21,6 +21,9 @@ import {
   randomToken,
   sealHandshake,
   RpcRequestPayloadSchema,
+  TranscriptDetailsRequestSchema,
+  TranscriptMediaRequestSchema,
+  TranscriptSyncRequestSchema,
   type CreateProjectResult,
   type EncryptedEnvelope,
   type DeviceInfo,
@@ -58,6 +61,7 @@ import {
   isTempWorkspacePath,
   unwrapToolArg
 } from "./brain-watcher.js";
+import { TranscriptSyncService } from "./transcript-sync.js";
 import {
   DesktopBridgeClient,
   type DesktopConversationSummary
@@ -718,6 +722,7 @@ export class DaemonRuntime {
   private internalDesktopWatches = new Map<string, () => void>();
   private sideErrorTurns = new Map<string, TranscriptItem>();
   private brainEmitSeq = 0;
+  private readonly transcriptSync = new TranscriptSyncService();
   private notifiedDesktopDoneKeys = new Map<string, number>();
   private pendingPairResolvers = new Map<
     string,
@@ -1974,6 +1979,7 @@ export class DaemonRuntime {
     kept.push({ clientId, publicJwk: rec.publicJwk, revokedAt: now });
     this.identity.revokedClients = kept.slice(-REVOKED_CLIENT_MAX);
     this.revokeClientAuth(clientId);
+    this.transcriptSync.revokeClient(clientId);
     this.revokedClientKeys.delete(clientId);
     this.clientForegroundAt.delete(clientId);
     this.webPush.unsubscribe(clientId);
@@ -2667,7 +2673,10 @@ export class DaemonRuntime {
           defaultExecPolicy: this.config.defaultExecPolicy,
           uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
           desktopBridgeConnected,
-          availableModels: this.getAvailableModels()
+          availableModels: this.getAvailableModels(),
+          features: {
+            transcriptSyncV1: true
+          }
         };
         return info;
       }
@@ -4753,6 +4762,112 @@ export class DaemonRuntime {
         );
       }
 
+      case "transcript.sync": {
+        const parsed = TranscriptSyncRequestSchema.safeParse(params);
+        if (!parsed.success) {
+          throw new Error(`Invalid transcript.sync params: ${parsed.error.message}`);
+        }
+        const { sessionId, cursor, maxBytes, maxTurns } = parsed.data;
+        if (!fromClientId) {
+          throw new Error("Unauthorized client for transcript.sync");
+        }
+        const effTurns = maxTurns ?? 6;
+        const runningNow = this.isSessionRunningNow(sessionId);
+        const watchRes = this.subscribeClientToBrainWatch(fromClientId, sessionId, {
+          skipInitial: false,
+          maxTurns: effTurns
+        });
+        if (runningNow) {
+          this.brainWatcher.setFastPoll(sessionId, true);
+        }
+        const codexItemsAll = this.codexTranscripts.readItems(sessionId);
+        const codexItems =
+          codexItemsAll.length > effTurns * 2
+            ? codexItemsAll.slice(-effTurns * 2)
+            : codexItemsAll;
+        const mergedOwnDisk = mergeChronologicalTranscripts(watchRes.initial, codexItems);
+        const mergedDisk = watchRes.hasMoreHistory
+          ? mergedOwnDisk
+          : this.prependContinuedAncestors(
+              sessionId,
+              mergedOwnDisk,
+              Math.max(250, mergedOwnDisk.length + 100)
+            );
+        const normalized = this.mergeLiveTurnIntoTranscript(sessionId, mergedDisk, runningNow);
+        const { response, flushBuffered } = await this.transcriptSync.sync({
+          clientId: fromClientId,
+          deviceId: this.identity.deviceId,
+          sessionId,
+          cursor,
+          maxBytes,
+          maxTurns: effTurns,
+          items: normalized,
+          config: this.buildDesktopSessionConfig(sessionId),
+          running: runningNow,
+          hasMoreHistory: watchRes.hasMoreHistory,
+          historyCursor: watchRes.hasMoreHistory ? String(watchRes.oldestLineIdx) : undefined,
+          emitEvent: (batch) => {
+            void this.sendEncryptedToClient(fromClientId, {
+              kind: "rpc.event",
+              event: "transcript.delta",
+              data: batch
+            }).catch(() => undefined);
+          }
+        });
+        // Release post-snapshot buffered events on the next tick so the RPC response queues first.
+        setImmediate(() => flushBuffered());
+        return response;
+      }
+
+      case "transcript.media": {
+        const parsed = TranscriptMediaRequestSchema.safeParse(params);
+        if (!parsed.success) {
+          throw new Error(`Invalid transcript.media params: ${parsed.error.message}`);
+        }
+        const asset = this.transcriptSync.store.getMedia(
+          parsed.data.sessionId,
+          parsed.data.mediaId
+        );
+        if (!asset) {
+          throw new Error("未找到对应的会话图片资源或已过期");
+        }
+        return {
+          mediaId: asset.id,
+          mimeType: asset.mimeType,
+          ...(asset.name ? { name: asset.name } : {}),
+          dataBase64: asset.dataBase64
+        };
+      }
+
+      case "transcript.details": {
+        const parsed = TranscriptDetailsRequestSchema.safeParse(params);
+        if (!parsed.success) {
+          throw new Error(`Invalid transcript.details params: ${parsed.error.message}`);
+        }
+        const details = this.transcriptSync.store.getDetails(
+          parsed.data.sessionId,
+          parsed.data.detailsRef
+        );
+        if (!details) {
+          throw new Error("未找到对应的消息详情或已刷新");
+        }
+        const offset = parsed.data.offset ?? 0;
+        const maxChars = parsed.data.maxChars ?? 16_000;
+        const fullContent = details.content ?? "";
+        const chunk = fullContent.slice(offset, offset + maxChars);
+        return {
+          detailsRef: details.ref,
+          messageId: details.messageId,
+          messageRevision: details.messageRevision,
+          content: chunk,
+          contentOffset: offset,
+          contentTotalChars: fullContent.length,
+          hasMoreContent: offset + maxChars < fullContent.length,
+          ...(offset === 0 && details.thinking !== undefined ? { thinking: details.thinking } : {}),
+          ...(offset === 0 && details.toolCalls !== undefined ? { toolCalls: details.toolCalls } : {})
+        };
+      }
+
       case "brain.list":
         return { conversations: this.brainWatcher.listConversations(50) };
 
@@ -4868,6 +4983,7 @@ export class DaemonRuntime {
           typeof params.watchToken === "string" ? params.watchToken : undefined;
         if (fromClientId) {
           this.unsubscribeClientBrainWatch(fromClientId, sessionId, watchToken);
+          this.transcriptSync.unsubscribe(fromClientId, sessionId, watchToken);
         } else {
           this.brainWatcher.unwatch(sessionId);
         }

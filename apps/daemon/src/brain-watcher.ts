@@ -2745,7 +2745,8 @@ export class BrainWatcher {
 
   readTranscript(
     convId: string,
-    maxTurns = 15
+    maxTurns = 15,
+    options: { loadImages?: boolean } = {}
   ): {
     items: TranscriptItem[];
     byteOffset: number;
@@ -2784,7 +2785,7 @@ export class BrainWatcher {
         slice.map((l) => l.text),
         startIdx,
         {
-          loadImages: true,
+          loadImages: options.loadImages !== false,
           brainDir: this.brainDir,
           convId,
           markPendingToolsRunning: true

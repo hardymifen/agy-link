@@ -59,12 +59,33 @@ const LS_QUEUES_KEY = "agy_link_queues_v1";
 
 const MAX_MEM_SESSIONS = 40;
 const MAX_IDB_SESSIONS = 35;
+const MAX_IDB_SESSION_BYTES = 20 * 1024 * 1024;
+const SESSION_PERSIST_DEBOUNCE_MS = 250;
+const SESSION_PERSIST_MAX_WAIT_MS = 1_000;
+const PRUNE_EVERY_N_WRITES = 8;
+
+interface PendingSessionWrite {
+  key: string;
+  entry: CachedSessionEntry;
+  generation: number;
+  firstQueuedAt: number;
+  estimatedBytes: number;
+}
 
 const memSessions = new Map<string, CachedSessionEntry>();
 const memDevices = new Map<string, CachedDeviceSnapshot>();
 const memQueues = new Map<string, CachedQueueEntry>();
 const memSessionWriteSeq = new Map<string, number>();
 const memDeviceWriteSeq = new Map<string, number>();
+const pendingSessionWrites = new Map<string, PendingSessionWrite>();
+const sessionDirtyKeys = new Set<string>();
+let sessionFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let sessionFlushMaxTimer: ReturnType<typeof setTimeout> | null = null;
+let sessionWriterRunning: Promise<void> | null = null;
+let writesSinceLastPrune = 0;
+let memoryOnlyDegraded = false;
+let activeProtectedSessionKey: string | null = null;
+let lastSessionPersistStats = { writes: 0, flushes: 0, lastWriteMs: 0, degraded: false };
 let cacheWriteSeq = 0;
 const dirtyQueueKeys = new Set<string>();
 let memQueuesSeeded = false;
@@ -327,31 +348,209 @@ function idbReq<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
-async function pruneOldSessions(db: IDBDatabase): Promise<void> {
+function estimateSessionEntryBytes(entry: CachedSessionEntry): number {
+  try {
+    return new TextEncoder().encode(JSON.stringify(entry)).byteLength;
+  } catch {
+    return 0;
+  }
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = String((err as { name?: unknown }).name ?? "");
+  return name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED";
+}
+
+export function setActiveCachedSessionKey(deviceId: string | null, sessionId: string | null): void {
+  activeProtectedSessionKey = deviceId && sessionId ? sessionKey(deviceId, sessionId) : null;
+}
+
+export function getSessionCacheStats() {
+  return {
+    ...lastSessionPersistStats,
+    dirtyCount: sessionDirtyKeys.size,
+    pendingCount: pendingSessionWrites.size
+  };
+}
+
+export function __resetSessionCacheForTests(): void {
+  clearSessionFlushTimers();
+  memSessions.clear();
+  memDevices.clear();
+  memSessionWriteSeq.clear();
+  memDeviceWriteSeq.clear();
+  pendingSessionWrites.clear();
+  sessionDirtyKeys.clear();
+  sessionWriterRunning = null;
+  writesSinceLastPrune = 0;
+  memoryOnlyDegraded = false;
+  activeProtectedSessionKey = null;
+  lastSessionPersistStats = { writes: 0, flushes: 0, lastWriteMs: 0, degraded: false };
+}
+
+async function pruneOldSessions(
+  db: IDBDatabase,
+  opts: { aggressive?: boolean; extraBytes?: number } = {}
+): Promise<void> {
   try {
     const tx = db.transaction(STORE_SESSIONS, "readwrite");
     const store = tx.objectStore(STORE_SESSIONS);
-    const total = await idbReq(store.count());
-    if (total <= MAX_IDB_SESSIONS) return;
-    let toDelete = total - MAX_IDB_SESSIONS;
-    const idx = store.index("by_savedAt");
+    const records: Array<{ key: string; savedAt: number; bytes: number }> = [];
     await new Promise<void>((resolve) => {
-      const cursorReq = idx.openCursor();
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (!cursor || toDelete <= 0) {
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
           resolve();
           return;
         }
-        cursor.delete();
-        toDelete -= 1;
+        const val = cursor.value as CachedSessionEntry;
+        records.push({
+          key: val.key,
+          savedAt: typeof val.savedAt === "number" ? val.savedAt : 0,
+          bytes: estimateSessionEntryBytes(val)
+        });
         cursor.continue();
       };
-      cursorReq.onerror = () => resolve();
+      req.onerror = () => resolve();
+    });
+
+    const maxCount = opts.aggressive ? Math.max(5, Math.floor(MAX_IDB_SESSIONS / 2)) : MAX_IDB_SESSIONS;
+    const maxBytes = opts.aggressive
+      ? Math.floor(MAX_IDB_SESSION_BYTES / 2)
+      : MAX_IDB_SESSION_BYTES;
+    let totalBytes =
+      records.reduce((sum, r) => sum + r.bytes, 0) + Math.max(0, opts.extraBytes ?? 0);
+    let totalCount = records.length;
+
+    if (totalCount <= maxCount && totalBytes <= maxBytes) return;
+
+    records.sort((a, b) => a.savedAt - b.savedAt);
+    for (const rec of records) {
+      if (totalCount <= maxCount && totalBytes <= maxBytes) break;
+      if (rec.key === activeProtectedSessionKey || sessionDirtyKeys.has(rec.key)) continue;
+      store.delete(rec.key);
+      totalCount -= 1;
+      totalBytes -= rec.bytes;
+    }
+    await new Promise<void>((resolve) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     });
   } catch {
     // Non-fatal
   }
+}
+
+function clearSessionFlushTimers(): void {
+  if (sessionFlushTimer !== null) {
+    clearTimeout(sessionFlushTimer);
+    sessionFlushTimer = null;
+  }
+  if (sessionFlushMaxTimer !== null) {
+    clearTimeout(sessionFlushMaxTimer);
+    sessionFlushMaxTimer = null;
+  }
+}
+
+async function writeSingleSessionEntry(
+  db: IDBDatabase,
+  entry: CachedSessionEntry
+): Promise<{ ok: boolean; quotaExceeded: boolean }> {
+  try {
+    const tx = db.transaction(STORE_SESSIONS, "readwrite");
+    tx.objectStore(STORE_SESSIONS).put(entry);
+    const outcome = await new Promise<{ ok: boolean; quotaExceeded: boolean }>((resolve) => {
+      let failedErr: unknown = null;
+      tx.oncomplete = () => resolve({ ok: true, quotaExceeded: false });
+      tx.onerror = () => {
+        failedErr = tx.error;
+        resolve({ ok: false, quotaExceeded: isQuotaExceededError(failedErr) });
+      };
+      tx.onabort = () => {
+        failedErr = tx.error;
+        resolve({ ok: false, quotaExceeded: isQuotaExceededError(failedErr) });
+      };
+    });
+    return outcome;
+  } catch (err) {
+    return { ok: false, quotaExceeded: isQuotaExceededError(err) };
+  }
+}
+
+async function drainPendingSessionWrites(): Promise<void> {
+  if (sessionWriterRunning) return sessionWriterRunning;
+  sessionWriterRunning = (async () => {
+    const t0 = Date.now();
+    try {
+      while (pendingSessionWrites.size > 0) {
+        if (memoryOnlyDegraded) {
+          pendingSessionWrites.clear();
+          break;
+        }
+        const batch = Array.from(pendingSessionWrites.values());
+        pendingSessionWrites.clear();
+        const db = await openCacheDb();
+        if (!db) break;
+
+        for (const item of batch) {
+          if (memoryOnlyDegraded) break;
+          let res = await writeSingleSessionEntry(db, item.entry);
+          if (!res.ok && res.quotaExceeded) {
+            // Evict recoverable older history once, then retry this entry once.
+            await pruneOldSessions(db, { aggressive: true, extraBytes: item.estimatedBytes });
+            res = await writeSingleSessionEntry(db, item.entry);
+            if (!res.ok && res.quotaExceeded) {
+              memoryOnlyDegraded = true;
+              lastSessionPersistStats.degraded = true;
+              break;
+            }
+          }
+          if (res.ok) {
+            lastSessionPersistStats.writes += 1;
+            writesSinceLastPrune += 1;
+            const latestGen = memSessionWriteSeq.get(item.key) ?? 0;
+            if (latestGen === item.generation && !pendingSessionWrites.has(item.key)) {
+              sessionDirtyKeys.delete(item.key);
+            }
+          }
+        }
+
+        if (!memoryOnlyDegraded && writesSinceLastPrune >= PRUNE_EVERY_N_WRITES) {
+          writesSinceLastPrune = 0;
+          await pruneOldSessions(db);
+        }
+      }
+    } finally {
+      lastSessionPersistStats.flushes += 1;
+      lastSessionPersistStats.lastWriteMs = Math.max(0, Date.now() - t0);
+      sessionWriterRunning = null;
+    }
+  })();
+  return sessionWriterRunning;
+}
+
+function scheduleSessionFlush(): void {
+  if (sessionFlushTimer !== null) {
+    clearTimeout(sessionFlushTimer);
+  }
+  sessionFlushTimer = setTimeout(() => {
+    clearSessionFlushTimers();
+    void drainPendingSessionWrites();
+  }, SESSION_PERSIST_DEBOUNCE_MS);
+  if (sessionFlushMaxTimer === null) {
+    sessionFlushMaxTimer = setTimeout(() => {
+      clearSessionFlushTimers();
+      void drainPendingSessionWrites();
+    }, SESSION_PERSIST_MAX_WAIT_MS);
+  }
+}
+
+export async function flushCachedSessions(): Promise<void> {
+  clearSessionFlushTimers();
+  await drainPendingSessionWrites();
 }
 
 export function getCachedSessionSync(
@@ -406,10 +605,12 @@ export function saveCachedSession(input: {
   updatedAt?: string;
   hasMoreHistory?: boolean;
   oldestLineIdx?: number;
+  immediate?: boolean;
 }): void {
   if (!input.deviceId || !input.sessionId) return;
   const key = sessionKey(input.deviceId, input.sessionId);
-  memSessionWriteSeq.set(key, ++cacheWriteSeq);
+  const generation = ++cacheWriteSeq;
+  memSessionWriteSeq.set(key, generation);
   const prev = memSessions.get(key);
   const entry: CachedSessionEntry = {
     key,
@@ -426,21 +627,23 @@ export function saveCachedSession(input: {
   };
   touchMemSession(entry);
 
-  void openCacheDb().then(async (db) => {
-    if (!db) return;
-    try {
-      const tx = db.transaction(STORE_SESSIONS, "readwrite");
-      tx.objectStore(STORE_SESSIONS).put(entry);
-      await new Promise<void>((resolve) => {
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      });
-      await pruneOldSessions(db);
-    } catch {
-      // Ignore quota / private-mode write errors
-    }
+  if (memoryOnlyDegraded) return;
+  const existing = pendingSessionWrites.get(key);
+  const estimatedBytes = estimateSessionEntryBytes(entry);
+  sessionDirtyKeys.add(key);
+  pendingSessionWrites.set(key, {
+    key,
+    entry,
+    generation,
+    firstQueuedAt: existing ? existing.firstQueuedAt : Date.now(),
+    estimatedBytes
   });
+
+  if (input.immediate) {
+    void flushCachedSessions();
+    return;
+  }
+  scheduleSessionFlush();
 }
 
 const LS_LAST_SESSION_PREFIX = "agy_link_last_session_v1:";

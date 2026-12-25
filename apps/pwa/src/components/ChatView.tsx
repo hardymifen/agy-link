@@ -278,6 +278,8 @@ interface ChatViewProps {
   syncingSession?: boolean;
   loadingSessions?: boolean;
   bootHydrating?: boolean;
+  loadPhaseText?: string;
+  serverConfirmedEmpty?: boolean;
   sessionLoadError?: string | null;
   onRetryLoadSession?: () => void;
   running: boolean;
@@ -569,6 +571,8 @@ export function ChatView({
   syncingSession = false,
   loadingSessions = false,
   bootHydrating = false,
+  loadPhaseText = "",
+  serverConfirmedEmpty = false,
   sessionLoadError = null,
   onRetryLoadSession,
   running,
@@ -2459,13 +2463,13 @@ export function ChatView({
               alt="AgyLink"
               className="w-14 h-14 rounded-[14px] shadow-[0_2px_10px_rgba(0,0,0,0.12)]"
             />
-            {!linkRevoked && (sessionLoadError || (activeSession && !draftProjectName && deviceOnline && !loadingSessions)) ? (
+            {!linkRevoked && (sessionLoadError || (!serverConfirmedEmpty && activeSession && !draftProjectName && deviceOnline && !loadingSessions)) ? (
               <>
                 <div className="mt-4 ios-headline text-[var(--label)]">
                   {activeSession?.title ? `「${activeSession.title}」` : "该会话记录暂未加载完成"}
                 </div>
                 <p className="ios-footnote text-[var(--label-2)] mt-1.5 leading-relaxed">
-                  {sessionLoadError || "网络通道较慢或连接刚刚恢复，点击下方按钮即可重新拉取最新对话记录"}
+                  {sessionLoadError || loadPhaseText || "网络通道较慢或连接刚刚恢复，点击下方按钮即可重新拉取最新对话记录"}
                 </p>
                 {onRetryLoadSession && (
                   <IOSButton
@@ -2510,11 +2514,19 @@ export function ChatView({
           {activeDevice &&
             messages.length > 0 &&
             !linkRevoked &&
-            (!relayConnected || syncingSession) && (
+            (!relayConnected || syncingSession || Boolean(sessionLoadError)) && (
               <div className="flex justify-center pt-0.5" aria-live="polite">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--fill-4)] text-[12px] text-[var(--label-2)]">
-                  <Loader2 className="w-3 h-3 text-[var(--ios-blue)] animate-spin shrink-0" />
-                  <span>{!relayConnected ? "正在恢复加密连接…" : "正在同步最新消息…"}</span>
+                  {!sessionLoadError && (
+                    <Loader2 className="w-3 h-3 text-[var(--ios-blue)] animate-spin shrink-0" />
+                  )}
+                  <span>
+                    {!relayConnected
+                      ? "当前为本地记录，恢复连接后将自动同步"
+                      : sessionLoadError
+                        ? "当前为本地记录，最新消息尚未同步"
+                        : loadPhaseText || "正在同步最新消息…"}
+                  </span>
                 </span>
               </div>
             )}
