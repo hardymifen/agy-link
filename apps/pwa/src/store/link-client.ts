@@ -118,7 +118,7 @@ const WS_CLOSE_SUPERSEDED = 4009;
  * How long the relay connection may stay completely silent before it is treated as dead.
  * The relay answers a ping every 20 s, so a healthy idle link is never silent for longer.
  */
-const LINK_SILENCE_LIMIT_MS = 25_000;
+const LINK_SILENCE_LIMIT_MS = 45_000;
 
 export class AgyLinkClient {
   private ws: WebSocket | null = null;
@@ -703,15 +703,18 @@ export class AgyLinkClient {
     if (this.pingTimeoutTimer) {
       window.clearTimeout(this.pingTimeoutTimer);
     }
+    // Allow longer head-of-line transfer window when an RPC response is actively streaming over slow DERP links
+    const timeoutMs = this.pendingRpc.size > 0 ? 45_000 : 18_000;
     this.pingTimeoutTimer = window.setTimeout(() => {
       this.pingTimeoutTimer = null;
-      if (this.lastInboundAt > 0 && Date.now() - this.lastInboundAt < 15_000) {
+      const maxSilentMs = this.pendingRpc.size > 0 ? 42_000 : 15_000;
+      if (this.lastInboundAt > 0 && Date.now() - this.lastInboundAt < maxSilentMs) {
         return;
       }
       if (this.ws === ws && !this.destroyed) {
         this.forceReconnect();
       }
-    }, 18_000);
+    }, timeoutMs);
   }
 
   private resolvePongWaiters(alive: boolean): void {

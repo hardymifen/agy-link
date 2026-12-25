@@ -503,31 +503,139 @@ export function mergeLiveTurnSnapshot(
 }
 
 const MAX_INITIAL_WIRE_TOOL_FIELD_CHARS = 12_000;
+const FAST_INITIAL_RECENT_IMAGE_BYTE_BUDGET = 220 * 1024;
+const KEEP_SLIM_TOOL_INPUT_KEYS = new Set([
+  "Path",
+  "path",
+  "file_path",
+  "CommandLine",
+  "command",
+  "cmd",
+  "query",
+  "url",
+  "toolSummary",
+  "focus",
+  "steps",
+  "questions",
+  "Role",
+  "TypeName",
+  "Description",
+  "Action"
+]);
 
-function compactInitialToolField(val: unknown): unknown {
+function compactInitialToolField(val: unknown, maxChars = MAX_INITIAL_WIRE_TOOL_FIELD_CHARS): unknown {
   if (typeof val === "string") {
-    return val.length > MAX_INITIAL_WIRE_TOOL_FIELD_CHARS
-      ? `${val.slice(0, MAX_INITIAL_WIRE_TOOL_FIELD_CHARS)}\n… [输出较长已折叠]`
+    return val.length > maxChars
+      ? `${val.slice(0, maxChars)}\n… [输出较长已折叠]`
       : val;
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const rec = val as Record<string, unknown>;
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (maxChars <= 600 && !KEEP_SLIM_TOOL_INPUT_KEYS.has(k)) {
+        changed = true;
+        continue;
+      }
+      if (typeof v === "string" && v.length > maxChars) {
+        out[k] = `${v.slice(0, maxChars)}…`;
+        changed = true;
+      } else {
+        out[k] = v;
+      }
+    }
+    return changed ? out : val;
   }
   return val;
 }
 
-function compactInitialTranscriptWireItems(items: TranscriptItem[]): TranscriptItem[] {
+function compactInitialTranscriptWireItems(
+  items: TranscriptItem[],
+  opts: { fastInitial?: boolean } = {}
+): TranscriptItem[] {
+  const fastInitial = Boolean(opts.fastInitial);
+  let lastAssistantIdx = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].role === "assistant") {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+
+  let usedImageBytes = 0;
+  let keptImageMessages = 0;
+  const keepImagesByIdx = new Map<number, { images?: PromptImage[]; droppedNames: string[] }>();
+  if (fastInitial) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const imgs = items[i].images;
+      if (!imgs || imgs.length === 0) continue;
+      const kept: PromptImage[] = [];
+      const dropped: string[] = [];
+      const allowMsg = keptImageMessages < 2;
+      for (const img of imgs) {
+        const approx = Math.ceil((img.dataBase64.length * 3) / 4);
+        if (
+          allowMsg &&
+          (usedImageBytes + approx <= FAST_INITIAL_RECENT_IMAGE_BYTE_BUDGET ||
+            (usedImageBytes === 0 && approx <= 360 * 1024))
+        ) {
+          usedImageBytes += approx;
+          kept.push(img);
+        } else {
+          dropped.push(img.name || "image");
+        }
+      }
+      if (kept.length > 0) keptImageMessages += 1;
+      if (dropped.length > 0) {
+        keepImagesByIdx.set(i, {
+          images: kept.length > 0 ? kept : undefined,
+          droppedNames: dropped
+        });
+      }
+    }
+  }
+
   let anyChanged = false;
-  const mapped = items.map((it) => {
-    if (!it.toolCalls || it.toolCalls.length === 0) return it;
+  const mapped = items.map((it, idx) => {
+    let nextIt = it;
+    const imgPatch = keepImagesByIdx.get(idx);
+    if (imgPatch) {
+      const notes = imgPatch.droppedNames.map((n) => `[历史附图: ${n}]`).join(" ");
+      nextIt = {
+        ...nextIt,
+        images: imgPatch.images,
+        content: nextIt.content ? `${nextIt.content}\n\n${notes}` : notes
+      };
+      anyChanged = true;
+    }
+
+    const isHistoricalAssistant =
+      fastInitial && nextIt.role === "assistant" && idx !== lastAssistantIdx;
+    if (isHistoricalAssistant && nextIt.thinking && nextIt.thinking.length > 500) {
+      nextIt = {
+        ...nextIt,
+        thinking: `${nextIt.thinking.slice(0, 500)}\n…`
+      };
+      anyChanged = true;
+    }
+
+    if (!nextIt.toolCalls || nextIt.toolCalls.length === 0) return nextIt;
+    const inLimit = isHistoricalAssistant ? 260 : fastInitial ? 4_000 : MAX_INITIAL_WIRE_TOOL_FIELD_CHARS;
+    const outLimit = isHistoricalAssistant ? 320 : fastInitial ? 4_000 : MAX_INITIAL_WIRE_TOOL_FIELD_CHARS;
     let tcChanged = false;
-    const nextCalls = it.toolCalls.map((tc) => {
-      const nextIn = compactInitialToolField(tc.input);
-      const nextOut = compactInitialToolField(tc.output);
+    const nextCalls = nextIt.toolCalls.map((tc) => {
+      const isStructuredUi =
+        tc.name === "update_steps" || tc.name === "update_focus" || tc.name === "ask_question";
+      const nextIn = isStructuredUi ? tc.input : compactInitialToolField(tc.input, inLimit);
+      const nextOut = compactInitialToolField(tc.output, outLimit);
       if (nextIn === tc.input && nextOut === tc.output) return tc;
       tcChanged = true;
       return { ...tc, input: nextIn, output: nextOut };
     });
-    if (!tcChanged) return it;
+    if (!tcChanged) return nextIt;
     anyChanged = true;
-    return { ...it, toolCalls: nextCalls };
+    return { ...nextIt, toolCalls: nextCalls };
   });
   return anyChanged ? mapped : items;
 }
@@ -3470,8 +3578,12 @@ export class DaemonRuntime {
           }
         }
 
+        const maxTurns =
+          typeof params.maxTurns === "number" && Number.isFinite(params.maxTurns)
+            ? Math.max(1, Math.min(50, Math.floor(params.maxTurns)))
+            : 15;
         const buildCursorTranscriptAndWatch = (effRunning: boolean) => {
-          const ownSnap = this.brainWatcher.readTranscript(sessionId, 15);
+          const ownSnap = this.brainWatcher.readTranscript(sessionId, maxTurns);
           const mergedOwn = mergeChronologicalTranscripts(
             ownSnap.items,
             this.codexTranscripts.readItems(sessionId)
@@ -3502,7 +3614,9 @@ export class DaemonRuntime {
           }
           const snapshotRev = ++this.brainEmitSeq;
           return {
-            transcript: compactInitialTranscriptWireItems(transcript),
+            transcript: compactInitialTranscriptWireItems(transcript, {
+              fastInitial: maxTurns <= 8
+            }),
             watching: autoWatch,
             watchToken,
             snapshotRev,
@@ -4688,20 +4802,28 @@ export class DaemonRuntime {
             // ignore transient desktop bridge state check failure
           }
         }
+        const maxTurns =
+          typeof params.maxTurns === "number" && Number.isFinite(params.maxTurns)
+            ? Math.max(1, Math.min(50, Math.floor(params.maxTurns)))
+            : undefined;
+        const includeArtifacts = params.includeArtifacts !== false;
         const watchRes = this.subscribeClientToBrainWatch(fromClientId, sessionId, {
           skipInitial,
           afterOffset,
-          afterLineIdx
+          afterLineIdx,
+          maxTurns
         });
         if (runningNow) {
           this.brainWatcher.setFastPoll(sessionId, true);
         }
+        const codexItemsAll = skipInitial ? [] : this.codexTranscripts.readItems(sessionId);
+        const codexItems =
+          maxTurns !== undefined && codexItemsAll.length > maxTurns * 2
+            ? codexItemsAll.slice(-maxTurns * 2)
+            : codexItemsAll;
         const mergedOwnDisk = skipInitial
           ? watchRes.initial
-          : mergeChronologicalTranscripts(
-              watchRes.initial,
-              this.codexTranscripts.readItems(sessionId)
-            );
+          : mergeChronologicalTranscripts(watchRes.initial, codexItems);
         const mergedDisk =
           skipInitial || watchRes.hasMoreHistory
             ? mergedOwnDisk
@@ -4713,12 +4835,18 @@ export class DaemonRuntime {
         const rawItems = skipInitial
           ? mergedDisk
           : this.mergeLiveTurnIntoTranscript(sessionId, mergedDisk, runningNow);
-        const items = skipInitial ? rawItems : compactInitialTranscriptWireItems(rawItems);
+        const items = skipInitial
+          ? rawItems
+          : compactInitialTranscriptWireItems(rawItems, {
+              fastInitial: maxTurns !== undefined && maxTurns <= 8
+            });
         const snapshotRev = ++this.brainEmitSeq;
-        const artifacts = this.brainWatcher.listArtifacts(
-          sessionId,
-          this.resolveBrainDirForSession(sessionId)
-        );
+        const artifacts = includeArtifacts
+          ? this.brainWatcher.listArtifacts(
+              sessionId,
+              this.resolveBrainDirForSession(sessionId)
+            )
+          : [];
         const config = this.buildDesktopSessionConfig(sessionId);
         return {
           items,
@@ -4864,6 +4992,14 @@ export class DaemonRuntime {
           if (runDiff !== 0) return runDiff;
           return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
         });
+        if (overview.backgroundTasks.length > 24) {
+          const activeTasks = overview.backgroundTasks.filter((t) => t.running);
+          const doneTasks = overview.backgroundTasks.filter((t) => !t.running);
+          overview.backgroundTasks = [
+            ...activeTasks,
+            ...doneTasks.slice(0, Math.max(0, 24 - activeTasks.length))
+          ];
+        }
         return { overview };
       }
 
@@ -5511,6 +5647,7 @@ export class DaemonRuntime {
       afterTurnAnchorOffset?: number;
       afterTurnAnchorLineIdx?: number;
       lastUserPrompt?: string;
+      maxTurns?: number;
     } = {}
   ) {
     if (clientId) {

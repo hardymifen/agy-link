@@ -278,6 +278,8 @@ interface ChatViewProps {
   syncingSession?: boolean;
   loadingSessions?: boolean;
   bootHydrating?: boolean;
+  sessionLoadError?: string | null;
+  onRetryLoadSession?: () => void;
   running: boolean;
   liveReveal?: { messageId: string; fromLen: number } | null;
   hasOtherRunning?: boolean;
@@ -567,6 +569,8 @@ export function ChatView({
   syncingSession = false,
   loadingSessions = false,
   bootHydrating = false,
+  sessionLoadError = null,
+  onRetryLoadSession,
   running,
   liveReveal = null,
   hasOtherRunning = false,
@@ -2455,27 +2459,50 @@ export function ChatView({
               alt="AgyLink"
               className="w-14 h-14 rounded-[14px] shadow-[0_2px_10px_rgba(0,0,0,0.12)]"
             />
-            <div className="mt-4 flex items-center justify-center gap-2 ios-headline text-[var(--label)]">
-              {!linkRevoked && (!relayConnected || !deviceOnline || loadingSessions) && (
-                <Loader2 className="w-4 h-4 text-[var(--ios-blue)] animate-spin shrink-0" />
-              )}
-              <span>
-                {linkRevoked
-                  ? `「${activeDevice.deviceName}」已取消这台手机的配对`
-                  : !relayConnected
-                  ? "正在连接加密中继服务器..."
-                  : !deviceOnline
-                    ? `等待「${activeDevice.deviceName}」上线...`
-                    : loadingSessions
-                      ? `正在同步「${activeDevice.deviceName}」的项目与会话...`
-                      : `已端到端加密连接「${activeDevice.deviceName}」`}
-              </span>
-            </div>
-            <p className="ios-footnote text-[var(--label-2)] mt-1.5 leading-relaxed">
-              {!activeSession && draftProjectName
-                ? `目标项目：${draftProjectName} · 发送首条消息后才会创建并显示在对话列表`
-                : "发送首条消息后才会创建并显示在对话列表，或点击左上角「对话」按项目浏览历史与实时对话"}
-            </p>
+            {!linkRevoked && (sessionLoadError || (activeSession && !draftProjectName && deviceOnline && !loadingSessions)) ? (
+              <>
+                <div className="mt-4 ios-headline text-[var(--label)]">
+                  {activeSession?.title ? `「${activeSession.title}」` : "该会话记录暂未加载完成"}
+                </div>
+                <p className="ios-footnote text-[var(--label-2)] mt-1.5 leading-relaxed">
+                  {sessionLoadError || "网络通道较慢或连接刚刚恢复，点击下方按钮即可重新拉取最新对话记录"}
+                </p>
+                {onRetryLoadSession && (
+                  <IOSButton
+                    variant="filled"
+                    size="md"
+                    className="mt-5"
+                    onClick={onRetryLoadSession}
+                  >
+                    重新加载对话记录
+                  </IOSButton>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="mt-4 flex items-center justify-center gap-2 ios-headline text-[var(--label)]">
+                  {!linkRevoked && (!relayConnected || !deviceOnline || loadingSessions) && (
+                    <Loader2 className="w-4 h-4 text-[var(--ios-blue)] animate-spin shrink-0" />
+                  )}
+                  <span>
+                    {linkRevoked
+                      ? `「${activeDevice.deviceName}」已取消这台手机的配对`
+                      : !relayConnected
+                        ? "正在连接加密中继服务器..."
+                        : !deviceOnline
+                          ? `等待「${activeDevice.deviceName}」上线...`
+                          : loadingSessions
+                            ? `正在同步「${activeDevice.deviceName}」的项目与会话...`
+                            : `已端到端加密连接「${activeDevice.deviceName}」`}
+                  </span>
+                </div>
+                <p className="ios-footnote text-[var(--label-2)] mt-1.5 leading-relaxed">
+                  {!activeSession && draftProjectName
+                    ? `目标项目：${draftProjectName} · 发送首条消息后才会创建并显示在对话列表`
+                    : "发送首条消息后才会创建并显示在对话列表，或点击左上角「对话」按项目浏览历史与实时对话"}
+                </p>
+              </>
+            )}
           </div>
         )}
 

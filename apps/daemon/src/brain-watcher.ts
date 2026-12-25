@@ -3099,6 +3099,7 @@ export class BrainWatcher {
       afterTurnAnchorOffset?: number;
       afterTurnAnchorLineIdx?: number;
       lastUserPrompt?: string;
+      maxTurns?: number;
     } = {}
   ): {
     initial: TranscriptItem[];
@@ -3111,6 +3112,11 @@ export class BrainWatcher {
     const listenerToken = Symbol(convId);
     const existing = this.activeWatches.get(convId);
 
+    const initialTurns =
+      typeof options.maxTurns === "number" && Number.isFinite(options.maxTurns) && options.maxTurns >= 1
+        ? Math.min(50, Math.floor(options.maxTurns))
+        : 15;
+
     if (existing) {
       existing.listeners.set(listenerToken, onItems);
       const initialData = options.skipInitial
@@ -3121,7 +3127,7 @@ export class BrainWatcher {
             oldestLineIdx: 0,
             hasMoreHistory: false
           }
-        : this.readTranscript(convId, 15);
+        : this.readTranscript(convId, initialTurns);
 
       if (
         options.skipInitial &&
@@ -3166,7 +3172,7 @@ export class BrainWatcher {
             oldestLineIdx: 0,
             hasMoreHistory: false
           }
-        : this.readTranscript(convId, 15);
+        : this.readTranscript(convId, initialTurns);
 
     let initialIno = 0;
     let initialHeadHash = "";

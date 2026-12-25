@@ -323,6 +323,7 @@ export function App() {
   const [initialDeviceSynced, setInitialDeviceSynced] = useState(false);
   const [loadingSession, setLoadingSession] = useState(false);
   const [syncingSession, setSyncingSession] = useState(false);
+  const [sessionLoadError, setSessionLoadError] = useState<string | null>(null);
   const clientCreatedAtRef = useRef(0);
   const initialUsageTimerRef = useRef<number | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -1205,6 +1206,7 @@ export function App() {
     runningRef.current = params.running;
     seenBrainIdsRef.current = new Set(params.messages.map((m) => m.id));
     setActiveSessionId(params.sessionId);
+    setSessionLoadError(null);
     if (!params.sessionId) {
       const cleared = { sessionId: null, hasMore: false, oldestLineIdx: 0, loading: false };
       historyStateRef.current = cleared;
@@ -1339,7 +1341,11 @@ export function App() {
           snapshotRev?: number;
           hasMoreHistory?: boolean;
           oldestLineIdx?: number;
-        }>(devId, "brain.watch", { sessionId });
+        }>(devId, "brain.watch", {
+          sessionId,
+          maxTurns: 6,
+          includeArtifacts: false
+        });
         if (!isStillTarget()) {
           if (res.watchToken) {
             void client
@@ -1372,7 +1378,8 @@ export function App() {
           oldestLineIdx?: number;
         }>(devId, "session.load", {
           sessionId,
-          cwd: summary.cwd
+          cwd: summary.cwd,
+          maxTurns: 6
         });
         if (!isStillTarget()) {
           if (res.watching && res.watchToken) {
@@ -1505,8 +1512,13 @@ export function App() {
           }
         }
       }
-    } catch {
-      // Keep cached transcript visible on transient background sync failure
+    } catch (err) {
+      // Keep cached transcript visible on transient background sync failure; surface retry if cold empty
+      if (isStillTarget() && messagesRef.current.length === 0) {
+        setSessionLoadError(
+          err instanceof Error ? err.message : "网络较慢或连接波动，未能拉取该会话记录"
+        );
+      }
     } finally {
       resyncInFlightByKeyRef.current.delete(resyncKey);
       const shouldRetry = pendingResyncByKeyRef.current.delete(resyncKey);
@@ -1713,13 +1725,13 @@ export function App() {
   useEffect(() => {
     const devId = activeDevice?.deviceId;
     const sid = activeSessionId;
-    if (!client || !devId || !activeOnline || !sid || draftTarget) return;
-    const delayMs = activeOverview?.sessionId === sid ? 180 : 0;
+    if (!client || !devId || !activeOnline || !sid || draftTarget || loadingSession) return;
+    const delayMs = activeOverview?.sessionId === sid ? 180 : 350;
     const timer = window.setTimeout(() => {
       refreshActiveOverview(devId, sid);
     }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [client, activeDevice?.deviceId, activeOnline, activeSessionId, Boolean(draftTarget), overviewDirtyPulse]);
+  }, [client, activeDevice?.deviceId, activeOnline, activeSessionId, Boolean(draftTarget), loadingSession, overviewDirtyPulse]);
 
   const hasActiveBackgroundItems = Boolean(
     activeSessionId &&
@@ -1736,7 +1748,15 @@ export function App() {
   useEffect(() => {
     const devId = activeDevice?.deviceId;
     const sid = activeSessionId;
-    if (!client || !devId || !activeOnline || !sid || draftTarget || !hasActiveBackgroundItems) {
+    if (
+      !client ||
+      !devId ||
+      !activeOnline ||
+      !sid ||
+      draftTarget ||
+      loadingSession ||
+      !hasActiveBackgroundItems
+    ) {
       return;
     }
     const overviewDrawerVisible =
@@ -2888,7 +2908,7 @@ export function App() {
         }>(
           devId,
           "brain.watch",
-          { sessionId: s.sessionId }
+          { sessionId: s.sessionId, maxTurns: 6, includeArtifacts: false }
         );
         if (!isStillSelected()) {
           if (res.watchToken) {
@@ -2948,7 +2968,8 @@ export function App() {
           oldestLineIdx?: number;
         }>(devId, "session.load", {
           sessionId: s.sessionId,
-          cwd: s.cwd
+          cwd: s.cwd,
+          maxTurns: 6
         });
         if (!isStillSelected()) {
           if (res.watching && res.watchToken) {
@@ -3014,9 +3035,10 @@ export function App() {
         }>(
           devId,
           "brain.watch",
-          { sessionId: s.sessionId }
+          { sessionId: s.sessionId, maxTurns: 6, includeArtifacts: false }
         );
         if (!isStillSelected()) return;
+        setSessionLoadError(null);
         if (res.config) {
           sessionConfigRef.current = res.config;
           setSessionConfig(res.config);
@@ -3036,10 +3058,20 @@ export function App() {
           hasMoreHistory: Boolean(res.hasMoreHistory),
           oldestLineIdx: res.oldestLineIdx ?? 0
         });
-      } catch {
-        // ignore fallback error
+      } catch (fallbackErr) {
+        if (isStillSelected() && messagesRef.current.length === 0) {
+          setSessionLoadError(
+            fallbackErr instanceof Error
+              ? fallbackErr.message
+              : err instanceof Error
+                ? err.message
+                : "加载会话失败"
+          );
+        }
       }
-      showToast(err instanceof Error ? err.message : "加载会话失败");
+      if (isStillSelected() && messagesRef.current.length === 0) {
+        showToast(err instanceof Error ? err.message : "加载会话失败");
+      }
     } finally {
       if (sessionLoadSeqRef.current === loadSeq) {
         setLoadingSession(false);
@@ -5365,6 +5397,21 @@ export function App() {
             syncingSession={syncingSession}
             loadingSessions={loadingSessions}
             bootHydrating={chatBootHydrating}
+            sessionLoadError={sessionLoadError}
+            onRetryLoadSession={() => {
+              setSessionLoadError(null);
+              if (activeSession) {
+                void handleSelectSession(activeSession);
+              } else if (activeDevice && activeSessionId) {
+                setLoadingSession(true);
+                void revalidateSessionInBackground(
+                  activeDevice.deviceId,
+                  activeSessionId,
+                  undefined,
+                  sessionLoadSeqRef.current
+                );
+              }
+            }}
             running={running || Boolean(activeSession?.running)}
             liveReveal={liveReveal}
             hasOtherRunning={sessions.some(
