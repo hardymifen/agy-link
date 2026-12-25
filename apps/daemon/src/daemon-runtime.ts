@@ -507,7 +507,11 @@ export function mergeLiveTurnSnapshot(
 }
 
 const MAX_INITIAL_WIRE_TOOL_FIELD_CHARS = 12_000;
-const FAST_INITIAL_RECENT_IMAGE_BYTE_BUDGET = 220 * 1024;
+const FAST_INITIAL_RECENT_IMAGE_BYTE_BUDGET = 180 * 1024;
+const FAST_INITIAL_HISTORICAL_TOOL_CALL_CAP = 12;
+const FAST_INITIAL_LATEST_TOOL_CALL_CAP = 24;
+const FAST_INITIAL_HISTORICAL_THINKING_CHARS = 400;
+const FAST_INITIAL_LATEST_THINKING_CHARS = 3_000;
 const KEEP_SLIM_TOOL_INPUT_KEYS = new Set([
   "Path",
   "path",
@@ -527,13 +531,28 @@ const KEEP_SLIM_TOOL_INPUT_KEYS = new Set([
   "Action"
 ]);
 
+function isPreservedUiToolCall(name: string): boolean {
+  return (
+    name === "update_steps" ||
+    name === "update_focus" ||
+    name === "ask_question" ||
+    name === "invoke_subagent"
+  );
+}
+
 function compactInitialToolField(val: unknown, maxChars = MAX_INITIAL_WIRE_TOOL_FIELD_CHARS): unknown {
   if (typeof val === "string") {
     return val.length > maxChars
       ? `${val.slice(0, maxChars)}\n… [输出较长已折叠]`
       : val;
   }
-  if (val && typeof val === "object" && !Array.isArray(val)) {
+  if (Array.isArray(val)) {
+    if (maxChars <= 1_500 && val.length > 8) {
+      return val.slice(0, 8).map((item) => compactInitialToolField(item, Math.min(maxChars, 240)));
+    }
+    return val;
+  }
+  if (val && typeof val === "object") {
     const rec = val as Record<string, unknown>;
     let changed = false;
     const out: Record<string, unknown> = {};
@@ -545,6 +564,18 @@ function compactInitialToolField(val: unknown, maxChars = MAX_INITIAL_WIRE_TOOL_
       if (typeof v === "string" && v.length > maxChars) {
         out[k] = `${v.slice(0, maxChars)}…`;
         changed = true;
+      } else if (maxChars <= 1_500 && Array.isArray(v)) {
+        const nextArr = compactInitialToolField(v, Math.min(maxChars, 240));
+        out[k] = nextArr;
+        if (nextArr !== v) changed = true;
+      } else if (maxChars <= 1_500 && v && typeof v === "object") {
+        const rawLen = JSON.stringify(v).length;
+        if (rawLen > maxChars) {
+          out[k] = `${JSON.stringify(v).slice(0, maxChars)}…`;
+          changed = true;
+        } else {
+          out[k] = v;
+        }
       } else {
         out[k] = v;
       }
@@ -554,7 +585,7 @@ function compactInitialToolField(val: unknown, maxChars = MAX_INITIAL_WIRE_TOOL_
   return val;
 }
 
-function compactInitialTranscriptWireItems(
+export function compactInitialTranscriptWireItems(
   items: TranscriptItem[],
   opts: { fastInitial?: boolean } = {}
 ): TranscriptItem[] {
@@ -611,21 +642,78 @@ function compactInitialTranscriptWireItems(
       anyChanged = true;
     }
 
-    const isHistoricalAssistant =
-      fastInitial && nextIt.role === "assistant" && idx !== lastAssistantIdx;
-    if (isHistoricalAssistant && nextIt.thinking && nextIt.thinking.length > 500) {
+    const isAssistant = nextIt.role === "assistant";
+    const isHistoricalAssistant = fastInitial && isAssistant && idx !== lastAssistantIdx;
+
+    // Drop duplicate `steps` on fast initial wire load; PWA TurnProcess & SubagentCalloutCards
+    // seamlessly fall back to `thinking` + `toolCalls`, saving 100-305 KB per conversation.
+    if (fastInitial && isAssistant && nextIt.steps && nextIt.steps.length > 0) {
+      const { steps: _dupSteps, ...withoutSteps } = nextIt;
+      nextIt = withoutSteps;
+      anyChanged = true;
+    }
+
+    // Strip bulky raw diff hunks on fast initial wire load while keeping file metadata and
+    // an empty `hunks` array so ReviewTabView renders safely without crashing.
+    if (
+      fastInitial &&
+      nextIt.fileChanges &&
+      nextIt.fileChanges.some((fc) => fc.hunks && fc.hunks.length > 0)
+    ) {
       nextIt = {
         ...nextIt,
-        thinking: `${nextIt.thinking.slice(0, 500)}\n…`
+        fileChanges: nextIt.fileChanges.map((fc) =>
+          fc.hunks && fc.hunks.length > 0 ? { ...fc, hunks: [] } : fc
+        )
+      };
+      anyChanged = true;
+    }
+
+    const thinkingCap = isHistoricalAssistant
+      ? FAST_INITIAL_HISTORICAL_THINKING_CHARS
+      : fastInitial && isAssistant
+        ? FAST_INITIAL_LATEST_THINKING_CHARS
+        : 0;
+    if (thinkingCap > 0 && nextIt.thinking && nextIt.thinking.length > thinkingCap) {
+      nextIt = {
+        ...nextIt,
+        thinking: `${nextIt.thinking.slice(0, thinkingCap)}\n…`
       };
       anyChanged = true;
     }
 
     if (!nextIt.toolCalls || nextIt.toolCalls.length === 0) return nextIt;
-    const inLimit = isHistoricalAssistant ? 260 : fastInitial ? 4_000 : MAX_INITIAL_WIRE_TOOL_FIELD_CHARS;
-    const outLimit = isHistoricalAssistant ? 320 : fastInitial ? 4_000 : MAX_INITIAL_WIRE_TOOL_FIELD_CHARS;
-    let tcChanged = false;
-    const nextCalls = nextIt.toolCalls.map((tc) => {
+
+    let selectedCalls = nextIt.toolCalls;
+    if (fastInitial) {
+      const cap = isHistoricalAssistant
+        ? FAST_INITIAL_HISTORICAL_TOOL_CALL_CAP
+        : FAST_INITIAL_LATEST_TOOL_CALL_CAP;
+      const nonUiIndices: number[] = [];
+      for (let i = 0; i < selectedCalls.length; i++) {
+        if (!isPreservedUiToolCall(selectedCalls[i].name)) {
+          nonUiIndices.push(i);
+        }
+      }
+      if (nonUiIndices.length > cap) {
+        const dropSet = new Set(nonUiIndices.slice(0, nonUiIndices.length - cap));
+        selectedCalls = selectedCalls.filter((_, i) => !dropSet.has(i));
+        anyChanged = true;
+      }
+    }
+
+    const inLimit = isHistoricalAssistant
+      ? 160
+      : fastInitial
+        ? 1_200
+        : MAX_INITIAL_WIRE_TOOL_FIELD_CHARS;
+    const outLimit = isHistoricalAssistant
+      ? 180
+      : fastInitial
+        ? 1_200
+        : MAX_INITIAL_WIRE_TOOL_FIELD_CHARS;
+    let tcChanged = selectedCalls !== nextIt.toolCalls;
+    const nextCalls = selectedCalls.map((tc) => {
       const isStructuredUi =
         tc.name === "update_steps" || tc.name === "update_focus" || tc.name === "ask_question";
       const nextIn = isStructuredUi ? tc.input : compactInitialToolField(tc.input, inLimit);

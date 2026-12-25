@@ -1858,9 +1858,37 @@ export class BrainWatcher {
     };
   }
 
+  private getConversationBrainDir(convId: string): string {
+    const baseId = path.basename(convId);
+    const primaryLogs = path.join(this.brainDir, baseId, ".system_generated", "logs");
+    if (
+      fs.existsSync(path.join(primaryLogs, "transcript_full.jsonl")) ||
+      fs.existsSync(path.join(primaryLogs, "transcript.jsonl"))
+    ) {
+      return this.brainDir;
+    }
+    if (!this.isIsolatedRoot || path.basename(this.antigravityRoot) === "antigravity") {
+      const cliBrainDir = path.join(
+        path.dirname(this.antigravityRoot),
+        "antigravity-cli",
+        "brain"
+      );
+      const cliLogs = path.join(cliBrainDir, baseId, ".system_generated", "logs");
+      if (
+        cliBrainDir !== this.brainDir &&
+        (fs.existsSync(path.join(cliLogs, "transcript_full.jsonl")) ||
+          fs.existsSync(path.join(cliLogs, "transcript.jsonl")))
+      ) {
+        return cliBrainDir;
+      }
+    }
+    return this.brainDir;
+  }
+
   getTranscriptPath(convId: string): string {
+    const baseBrainDir = this.getConversationBrainDir(convId);
     const logsDir = path.join(
-      this.brainDir,
+      baseBrainDir,
       path.basename(convId),
       ".system_generated",
       "logs"
@@ -1871,8 +1899,9 @@ export class BrainWatcher {
   }
 
   private getCompactTranscriptPath(convId: string): string {
+    const baseBrainDir = this.getConversationBrainDir(convId);
     const logsDir = path.join(
-      this.brainDir,
+      baseBrainDir,
       path.basename(convId),
       ".system_generated",
       "logs"
@@ -2786,7 +2815,7 @@ export class BrainWatcher {
         startIdx,
         {
           loadImages: options.loadImages !== false,
-          brainDir: this.brainDir,
+          brainDir: this.getConversationBrainDir(convId),
           convId,
           markPendingToolsRunning: true
         }
@@ -2844,7 +2873,7 @@ export class BrainWatcher {
         startIdx,
         {
           loadImages: true,
-          brainDir: this.brainDir,
+          brainDir: this.getConversationBrainDir(convId),
           convId,
           markPendingToolsRunning: false,
           recentFullTurns: 0
