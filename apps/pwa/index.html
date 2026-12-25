@@ -23,7 +23,18 @@
           if (d) document.documentElement.classList.add("dark");
           var isNative = Boolean(window.__AGY_NATIVE_IOS__);
           var hasPin = false;
-          try { hasPin = !isNative && Boolean(localStorage.getItem("agy_link_pin_hash_v1") || localStorage.getItem("agy_link_biometric_lock_v1")); } catch (e) {}
+          try {
+            var lockCfg = !isNative && Boolean(localStorage.getItem("agy_link_pin_hash_v1") || localStorage.getItem("agy_link_biometric_lock_v1"));
+            if (lockCfg) {
+              var rawMins = localStorage.getItem("agy_link_web_relock_minutes_v2");
+              var relockMins = rawMins === null ? 10080 : Math.max(0, Math.min(10080, Math.floor(Number(rawMins))));
+              if (!Number.isFinite(relockMins)) relockMins = 10080;
+              var lastAt = Number(localStorage.getItem("agy_link_last_unlocked_at_v1") || "0");
+              var nowTs = Date.now();
+              var validUnlock = relockMins > 0 && Number.isFinite(lastAt) && lastAt > 0 && lastAt <= nowTs + 60000 && (nowTs - lastAt) < relockMins * 60000;
+              hasPin = !validUnlock;
+            }
+          } catch (e) {}
           var hasPaired = false;
           try {
             var devs = JSON.parse(localStorage.getItem("agy_link_paired_devices_v1") || "[]");

@@ -87,6 +87,7 @@ import {
 } from "../utils/diff-utils";
 import { parseBtwPrompt } from "../utils/btw-utils";
 import {
+  computePaletteMaxHeight,
   computeTurnArtifactResolutionMap,
   extractActionableArtifacts,
   extractActiveComposerToken,
@@ -353,6 +354,7 @@ interface ChatViewProps {
   inspectorOpen?: boolean;
   inspectorTabCount?: number;
   drawerHalfOpen?: boolean;
+  keyboardOpen?: boolean;
   onComposerFocusChange?: (focused: boolean) => void;
   onToast: (msg: string) => void;
 }
@@ -502,17 +504,22 @@ type MenuAnchor = { x: number; y: number; bottom?: number };
 const DEFAULT_MODELS: ModelOption[] = [
   {
     id: "gemini-4-neon",
-    name: "Gemini 4 Neon",
+    name: "Gemini Neon",
     supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
   },
   {
     id: "gemini-4-carbon",
-    name: "Gemini 4 Carbon",
+    name: "Gemini Carbon",
     supportedThoughtLevels: ["low", "medium", "high"]
   },
   {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+  },
+  {
     id: "gemini-4-hydrogen",
-    name: "Gemini 4 Hydrogen",
+    name: "Gemini Hydrogen",
     supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
   },
   {
@@ -523,11 +530,6 @@ const DEFAULT_MODELS: ModelOption[] = [
   {
     id: "gemini-pro-orchestrator",
     name: "Orchestrator (Carbon)",
-    supportedThoughtLevels: []
-  },
-  {
-    id: "gemini-pro-orchestrator-argon",
-    name: "Orchestrator (Argon)",
     supportedThoughtLevels: []
   },
   {
@@ -611,6 +613,7 @@ export function ChatView({
   inspectorOpen,
   inspectorTabCount = 0,
   drawerHalfOpen = false,
+  keyboardOpen = false,
   onComposerFocusChange,
   onToast
 }: ChatViewProps) {
@@ -882,28 +885,51 @@ export function ChatView({
     const barEl = glassBarRef.current;
     if (!barEl) return;
     const barRect = barEl.getBoundingClientRect();
+    const rootRect = rootRef.current?.getBoundingClientRect();
     const headerEl = rootRef.current?.querySelector(":scope > header");
-    const navBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 44;
-    const avail = Math.floor(barRect.top - navBottom - 16);
-    setPaletteMaxH(Math.max(88, Math.min(340, avail)));
+    const safeCapEl = document.getElementById("agy-top-safe-cap");
+    setPaletteMaxH(
+      computePaletteMaxHeight({
+        barTop: barRect.top,
+        navBottom: headerEl ? headerEl.getBoundingClientRect().bottom : undefined,
+        rootTop: rootRect?.top,
+        safeTopHeight: safeCapEl ? safeCapEl.getBoundingClientRect().height : 0
+      })
+    );
   }, []);
 
   useLayoutEffect(() => {
     if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen && !sidePopoverOpen) return;
     updatePaletteMaxH();
-  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, modelMoreOpen, sidePopoverOpen, composerH, text, updatePaletteMaxH]);
+  }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, modelMoreOpen, sidePopoverOpen, composerH, keyboardOpen, text, updatePaletteMaxH]);
 
   useEffect(() => {
     if (!slashOpen && !mentionOpen && !attachOpen && !modelPopoverOpen && !sidePopoverOpen) return;
-    const onResize = () => updatePaletteMaxH();
-    window.addEventListener("resize", onResize);
+    let rafId = 0;
+    const scheduleUpdate = () => {
+      updatePaletteMaxH();
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => updatePaletteMaxH());
+    };
+    scheduleUpdate();
+    window.addEventListener("resize", scheduleUpdate);
     const vv = window.visualViewport;
-    vv?.addEventListener("resize", onResize);
-    vv?.addEventListener("scroll", onResize);
+    vv?.addEventListener("resize", scheduleUpdate);
+    vv?.addEventListener("scroll", scheduleUpdate);
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => scheduleUpdate())
+        : null;
+    if (ro) {
+      if (rootRef.current) ro.observe(rootRef.current);
+      if (glassBarRef.current) ro.observe(glassBarRef.current);
+    }
     return () => {
-      window.removeEventListener("resize", onResize);
-      vv?.removeEventListener("resize", onResize);
-      vv?.removeEventListener("scroll", onResize);
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", scheduleUpdate);
+      vv?.removeEventListener("resize", scheduleUpdate);
+      vv?.removeEventListener("scroll", scheduleUpdate);
+      ro?.disconnect();
     };
   }, [slashOpen, mentionOpen, attachOpen, modelPopoverOpen, sidePopoverOpen, updatePaletteMaxH]);
 
@@ -1672,7 +1698,7 @@ export function ChatView({
   const isCodexActive = activeModelId === "codex" || activeModelId.startsWith("codex:");
   const activeModelOpt = models.find((m) => m.id === activeModelId);
   const activeModelName = formatModelDisplayName(
-    activeModelOpt ?? { id: activeModelId, name: sessionConfig?.model ?? "Gemini 4 Neon" },
+    activeModelOpt ?? { id: activeModelId, name: sessionConfig?.model ?? "Gemini Neon" },
     codexFallbackSlug
   );
   const shortModel = activeModelName
@@ -3439,7 +3465,11 @@ export function ChatView({
           <div
             ref={glassBarRef}
             className="ios-glass ios-hairline-t pointer-events-auto"
-            style={{ paddingBottom: "max(env(safe-area-inset-bottom, 0px), 8px)" }}
+            style={{
+              paddingBottom: keyboardOpen
+                ? "8px"
+                : "max(env(safe-area-inset-bottom, 0px), 8px)"
+            }}
           >
             <div className="max-w-3xl mx-auto relative px-3 pt-1.5">
               {/* Slash command palette (keyboard-safe dynamic maxHeight above composer bar) */}
@@ -3644,8 +3674,12 @@ export function ChatView({
               {attachOpen && (
                 <div
                   data-no-edge-back="true"
-                  style={{ transformOrigin: "bottom left", boxShadow: "var(--pop-shadow)" }}
-                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[18px] ios-menu-glass p-3 ring-[0.5px] ring-inset ring-[var(--separator)]"
+                  style={{
+                    transformOrigin: "bottom left",
+                    boxShadow: "var(--pop-shadow)",
+                    maxHeight: `${paletteMaxH}px`
+                  }}
+                  className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[18px] ios-menu-glass p-3 overflow-y-auto overscroll-contain ring-[0.5px] ring-inset ring-[var(--separator)]"
                 >
                   <div className="grid grid-cols-5 gap-1.5">
                     {(
@@ -3737,7 +3771,7 @@ export function ChatView({
                   style={{
                     transformOrigin: "bottom left",
                     boxShadow: "var(--pop-shadow)",
-                    maxHeight: `${Math.max(paletteMaxH, 180)}px`
+                    maxHeight: `${paletteMaxH}px`
                   }}
                   className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 mb-1.5 z-40 w-[min(344px,calc(100%-24px))] rounded-[16px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
                 >
@@ -3872,7 +3906,10 @@ export function ChatView({
                     </div>
 
                     {modelMoreOpen && (
-                      <div className="px-3 pb-3 pt-2 space-y-2.5 ios-hairline-t bg-[var(--fill-4)]/45 ios-anim-fade">
+                      <div
+                        style={{ maxHeight: `${Math.max(76, Math.floor(paletteMaxH * 0.55))}px` }}
+                        className="px-3 pb-3 pt-2 space-y-2.5 ios-hairline-t bg-[var(--fill-4)]/45 overflow-y-auto overscroll-contain ios-anim-fade"
+                      >
                         <div>
                           <div className="text-[11.5px] font-medium text-[var(--label-2)] mb-1">
                             执行模式
@@ -3925,7 +3962,7 @@ export function ChatView({
                   style={{
                     transformOrigin: "bottom left",
                     boxShadow: "var(--pop-shadow)",
-                    maxHeight: `${Math.max(paletteMaxH, 170)}px`
+                    maxHeight: `${paletteMaxH}px`
                   }}
                   className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 sm:right-auto sm:w-[330px] mb-1.5 z-40 rounded-[16px] ios-menu-glass flex flex-col overflow-hidden ring-[0.5px] ring-inset ring-[var(--separator)]"
                 >

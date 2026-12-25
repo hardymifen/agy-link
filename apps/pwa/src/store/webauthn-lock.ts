@@ -1,4 +1,15 @@
 const BIOMETRIC_LOCK_KEY = "agy_link_biometric_lock_v1";
+const LAST_UNLOCKED_AT_KEY = "agy_link_last_unlocked_at_v1";
+
+function recordVerifiedUnlock(now = Date.now()): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const clean = Number.isFinite(now) && now > 0 ? Math.floor(now) : Date.now();
+    localStorage.setItem(LAST_UNLOCKED_AT_KEY, String(clean));
+  } catch {
+    // Ignore private-mode storage errors.
+  }
+}
 
 export interface BiometricLockRecord {
   credIdB64: string;
@@ -162,6 +173,7 @@ export async function enrollBiometricLock(): Promise<BiometricLockRecord> {
     createdAt: Date.now()
   };
   localStorage.setItem(BIOMETRIC_LOCK_KEY, JSON.stringify(record));
+  recordVerifiedUnlock(record.createdAt);
   return record;
 }
 
@@ -235,12 +247,16 @@ export async function verifyBiometricUnlock(): Promise<boolean> {
     ["verify"]
   );
   const p1363Sig = derSigToP1363(new Uint8Array(resp.signature));
-  return crypto.subtle.verify(
+  const verified = await crypto.subtle.verify(
     { name: "ECDSA", hash: "SHA-256" },
     pubKey,
     toArrayBuffer(p1363Sig),
     toArrayBuffer(signedMsg)
   );
+  if (verified) {
+    recordVerifiedUnlock();
+  }
+  return verified;
 }
 
 export function formatBiometricError(err: unknown): string {

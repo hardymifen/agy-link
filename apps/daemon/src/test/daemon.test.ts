@@ -769,7 +769,9 @@ test("parseAgyUsageJson and parseAgyUsageText parse official quota groups and bu
   assert.equal(fallback.groups[0].buckets[0].remainingFraction, 0.73);
   assert.equal(fallback.groups[0].buckets[1].window, "5h");
   assert.equal(normalizeUsageModel("gemini-4-hydrogen-tiered-xhigh").modelId, "gemini-4-hydrogen");
-  assert.equal(normalizeUsageModel("gemini-4-hydrogen-tiered-xhigh").modelName, "Gemini 4 Hydrogen");
+  assert.equal(normalizeUsageModel("gemini-4-hydrogen-tiered-xhigh").modelName, "Gemini Hydrogen");
+  assert.equal(normalizeUsageModel("gemini-helium-high").modelId, "gemini-helium");
+  assert.equal(normalizeUsageModel("gemini-helium-high").modelName, "Gemini Helium");
   assert.equal(normalizeUsageModel("gemini-flash-worker-agy").modelId, "gemini-flash-worker-agy");
   assert.equal(normalizeUsageModel(undefined).modelId, "antigravity-legacy");
 });

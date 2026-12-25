@@ -5,7 +5,9 @@ import LocalAuthentication
 @MainActor
 final class NativeLockManager: ObservableObject {
     private static let bioEnabledKey = "agy_native_bio_enabled_v1"
-    private static let relockMinutesKey = "agy_native_relock_minutes_v1"
+    private static let relockMinutesKey = "agy_native_relock_minutes_v2"
+    private static let lastUnlockedAtKey = "agy_native_last_unlocked_at_v1"
+    private static let defaultRelockMinutes = 10_080
 
     @Published private(set) var biometricSupported: Bool
     @Published private(set) var biometricEnabled: Bool
@@ -26,7 +28,7 @@ final class NativeLockManager: ObservableObject {
             let savedRelock = UserDefaults.standard.integer(forKey: Self.relockMinutesKey)
             effectiveRelock = max(0, min(savedRelock, 10_080))
         } else {
-            effectiveRelock = 5
+            effectiveRelock = Self.defaultRelockMinutes
         }
 
         let enabled: Bool
@@ -39,11 +41,32 @@ final class NativeLockManager: ObservableObject {
             enabled = UserDefaults.standard.bool(forKey: Self.bioEnabledKey) && (bioSupported || deviceOwnerSupported)
         }
 
+        let needsInitialLock = enabled && Self.isUnlockExpired(relockMinutes: effectiveRelock)
         self.biometricSupported = bioSupported || deviceOwnerSupported
         self.biometricEnabled = enabled
         self.relockMinutes = effectiveRelock
-        self.isLocked = enabled
-        self.shouldAutoPromptOnActive = enabled
+        self.isLocked = needsInitialLock
+        self.shouldAutoPromptOnActive = needsInitialLock
+    }
+
+    private static func isUnlockExpired(relockMinutes: Int, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        if relockMinutes <= 0 {
+            return true
+        }
+        guard let lastAt = UserDefaults.standard.object(forKey: Self.lastUnlockedAtKey) as? Double,
+              lastAt > 0,
+              lastAt <= now + 60 else {
+            return true
+        }
+        return max(0, now - lastAt) >= Double(relockMinutes * 60)
+    }
+
+    private static func recordUnlockedNow() {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastUnlockedAtKey)
+    }
+
+    private static func clearUnlockedTimestamp() {
+        UserDefaults.standard.removeObject(forKey: Self.lastUnlockedAtKey)
     }
 
     static func checkDeviceOwnerAuthSupport() -> Bool {
@@ -87,15 +110,12 @@ final class NativeLockManager: ObservableObject {
         showPrivacyBlurForSwitcher = false
         refreshSupportState()
 
-        if let bgAt = backgroundedAt {
+        if backgroundedAt != nil {
             backgroundedAt = nil
-            if biometricEnabled {
-                let elapsed = max(0, Date().timeIntervalSince(bgAt))
-                if relockMinutes == 0 || elapsed >= Double(relockMinutes * 60) {
-                    isLocked = true
-                    lastErrorMessage = nil
-                    shouldAutoPromptOnActive = true
-                }
+            if biometricEnabled && Self.isUnlockExpired(relockMinutes: relockMinutes) {
+                isLocked = true
+                lastErrorMessage = nil
+                shouldAutoPromptOnActive = true
             }
         }
 
@@ -115,6 +135,7 @@ final class NativeLockManager: ObservableObject {
 
     func lockNow(hasConfiguredServer: Bool) {
         guard biometricEnabled else { return }
+        Self.clearUnlockedTimestamp()
         lastErrorMessage = nil
         isLocked = true
         shouldAutoPromptOnActive = false
@@ -158,6 +179,7 @@ final class NativeLockManager: ObservableObject {
                 localizedReason: "通过灵动岛面容核验解锁 AgyLink"
             )
             if success {
+                Self.recordUnlockedNow()
                 isLocked = false
                 lastErrorMessage = nil
             } else {
@@ -208,7 +230,10 @@ final class NativeLockManager: ObservableObject {
             }
             biometricEnabled = nextEnabled
             UserDefaults.standard.set(nextEnabled, forKey: Self.bioEnabledKey)
-            if !nextEnabled {
+            if nextEnabled {
+                Self.recordUnlockedNow()
+            } else {
+                Self.clearUnlockedTimestamp()
                 isLocked = false
                 lastErrorMessage = nil
             }

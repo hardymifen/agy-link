@@ -26,17 +26,21 @@ import {
 
 test("model-utils enforces per-model supportedThoughtLevels, clamps unsupported xhigh, and resolves -tiered IDs", () => {
   const sampleCli = [
-    "gemini-4-neon-low                  Gemini 4 Neon (Low)",
-    "gemini-4-neon-medium               Gemini 4 Neon (Medium)",
-    "gemini-4-neon-high                 Gemini 4 Neon (High)",
-    "gemini-4-neon-xhigh                Gemini 4 Neon (Extra)",
-    "gemini-4-carbon-low                Gemini 4 Carbon (Low)",
-    "gemini-4-carbon-medium             Gemini 4 Carbon (Medium)",
-    "gemini-4-carbon-high               Gemini 4 Carbon (High)",
-    "gemini-4-hydrogen-tiered-low       Gemini 4 Hydrogen (Low)",
-    "gemini-4-hydrogen-tiered-medium    Gemini 4 Hydrogen (Medium)",
-    "gemini-4-hydrogen-tiered-high      Gemini 4 Hydrogen (High)",
-    "gemini-4-hydrogen-tiered-xhigh     Gemini 4 Hydrogen (Extra)",
+    "gemini-4-neon-low                  Gemini Neon (Low)",
+    "gemini-4-neon-medium               Gemini Neon (Medium)",
+    "gemini-4-neon-high                 Gemini Neon (High)",
+    "gemini-4-neon-xhigh                Gemini Neon (Extra)",
+    "gemini-4-carbon-low                Gemini Carbon (Low)",
+    "gemini-4-carbon-medium             Gemini Carbon (Medium)",
+    "gemini-4-carbon-high               Gemini Carbon (High)",
+    "gemini-helium-low                  Gemini Helium (Low)",
+    "gemini-helium-medium               Gemini Helium (Medium)",
+    "gemini-helium-high                 Gemini Helium (High)",
+    "gemini-helium-xhigh                Gemini Helium (Extra)",
+    "gemini-4-hydrogen-tiered-low       Gemini Hydrogen (Low)",
+    "gemini-4-hydrogen-tiered-medium    Gemini Hydrogen (Medium)",
+    "gemini-4-hydrogen-tiered-high      Gemini Hydrogen (High)",
+    "gemini-4-hydrogen-tiered-xhigh     Gemini Hydrogen (Extra)",
     "gemini-pro-orchestrator-neon       Orchestrator (Neon)",
     "gemini-pro-orchestrator            Orchestrator (Carbon)",
     "claude-opus-5-5-low                Claude Opus 5.5 (Low)",
@@ -53,6 +57,13 @@ test("model-utils enforces per-model supportedThoughtLevels, clamps unsupported 
     "high",
     "xhigh"
   ]);
+  assert.deepEqual(byId.get("gemini-helium")?.supportedThoughtLevels, [
+    "low",
+    "medium",
+    "high",
+    "xhigh"
+  ]);
+  assert.equal(byId.get("gemini-helium")?.name, "Gemini Helium");
   assert.deepEqual(byId.get("gemini-4-hydrogen")?.supportedThoughtLevels, [
     "low",
     "medium",
@@ -75,9 +86,14 @@ test("model-utils enforces per-model supportedThoughtLevels, clamps unsupported 
   assert.deepEqual(getSupportedThoughtLevels("codex"), ["low", "medium", "high", "xhigh"]);
   assert.equal(clampThoughtLevel("claude-opus-5-5", "xhigh", parsed.fullModelIds), "high");
   assert.equal(clampThoughtLevel("gemini-4-carbon", "xhigh", parsed.fullModelIds), "high");
+  assert.equal(clampThoughtLevel("gemini-helium", "xhigh", parsed.fullModelIds), "xhigh");
   assert.equal(clampThoughtLevel("gemini-4-hydrogen", "xhigh", parsed.fullModelIds), "xhigh");
 
   // Reverse mapping recovers -tiered runtime IDs instead of inventing non-tiered IDs
+  assert.equal(
+    resolveFullModelId("gemini-helium", "high", parsed.fullModelIds),
+    "gemini-helium-high"
+  );
   assert.equal(
     resolveFullModelId("gemini-4-hydrogen", "high", parsed.fullModelIds),
     "gemini-4-hydrogen-tiered-high"

@@ -71,6 +71,10 @@ test("formatModelDisplayName maps Codex options to actual GPT names and keeps ot
     formatModelDisplayName({ id: "gemini-4-neon", name: "Gemini 4 Neon" }),
     "Gemini 4 Neon"
   );
+  assert.equal(
+    formatModelDisplayName({ id: "gemini-helium", name: "Gemini Helium" }),
+    "Gemini Helium"
+  );
 });
 
 test("pickCodexModelSlugFromGroupModels extracts non-placeholder model slug", () => {
@@ -108,11 +112,27 @@ test("getModelTagProfile returns intuitive badges and traits for GPT-6, Gemini 4
     { badge: "全能主力", tone: "blue", traits: ["代码重构", "多步执行"] }
   );
   assert.deepEqual(
+    getModelTagProfile({ id: "gemini-4-neon", name: "Gemini Neon" }),
+    { badge: "全能主力", tone: "blue", traits: ["代码重构", "多步执行"] }
+  );
+  assert.deepEqual(
     getModelTagProfile({ id: "gemini-4-carbon", name: "Gemini 4 Carbon" }),
     { badge: "深度思考", tone: "indigo", traits: ["复杂架构", "疑难排错"] }
   );
   assert.deepEqual(
+    getModelTagProfile({ id: "gemini-4-carbon", name: "Gemini Carbon" }),
+    { badge: "深度思考", tone: "indigo", traits: ["复杂架构", "疑难排错"] }
+  );
+  assert.deepEqual(
+    getModelTagProfile({ id: "gemini-helium", name: "Gemini Helium" }),
+    { badge: "极速主力", tone: "green", traits: ["高速执行", "精炼省额"] }
+  );
+  assert.deepEqual(
     getModelTagProfile({ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }),
+    { badge: "极速响应", tone: "green", traits: ["日常快问", "省额度"] }
+  );
+  assert.deepEqual(
+    getModelTagProfile({ id: "gemini-4-hydrogen", name: "Gemini Hydrogen" }),
     { badge: "极速响应", tone: "green", traits: ["日常快问", "省额度"] }
   );
   assert.deepEqual(

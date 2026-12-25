@@ -242,6 +242,61 @@ export function extractActionableArtifacts(
   return Array.from(byPath.values()).filter((item) => item.requestFeedback);
 }
 
+export function detectKeyboardViewport(params: {
+  vvHeight: number;
+  vvOffsetTop: number;
+  innerHeight: number;
+  clientHeight?: number;
+  lastUnscrolledLayoutHeight?: number;
+}): {
+  isKeyboardOpen: boolean;
+  nextUnscrolledLayoutHeight: number;
+} {
+  const currentLayoutH = Math.max(params.innerHeight || 0, params.clientHeight || 0);
+  const vvH = params.vvHeight || currentLayoutH;
+  const vvTop = params.vvOffsetTop || 0;
+  let nextUnscrolled = params.lastUnscrolledLayoutHeight || currentLayoutH;
+  if (vvTop <= 2 && Math.abs(vvH - currentLayoutH) < 40) {
+    nextUnscrolled = currentLayoutH;
+  }
+  const refHeight = Math.max(currentLayoutH, nextUnscrolled);
+  const isKeyboardOpen = vvH < refHeight - 140 || vvTop > 20;
+  return {
+    isKeyboardOpen,
+    nextUnscrolledLayoutHeight: nextUnscrolled
+  };
+}
+
+export function computePaletteMaxHeight(params: {
+  barTop: number;
+  navBottom?: number | null;
+  rootTop?: number | null;
+  safeTopHeight?: number | null;
+  marginPx?: number;
+  minPx?: number;
+  maxPx?: number;
+}): number {
+  const rootTop =
+    typeof params.rootTop === "number" && Number.isFinite(params.rootTop)
+      ? params.rootTop
+      : 0;
+  const safeTop =
+    typeof params.safeTopHeight === "number" && Number.isFinite(params.safeTopHeight)
+      ? Math.max(0, params.safeTopHeight)
+      : 0;
+  const navBottom =
+    typeof params.navBottom === "number" && Number.isFinite(params.navBottom)
+      ? params.navBottom
+      : rootTop + 44;
+  const topBound = Math.max(navBottom, rootTop, safeTop);
+  const margin = params.marginPx ?? 12;
+  const minPx = params.minPx ?? 56;
+  const maxPx = params.maxPx ?? 340;
+  const avail = Math.floor(params.barTop - topBound - margin);
+  if (!Number.isFinite(avail) || avail <= 0) return minPx;
+  return Math.min(maxPx, Math.max(minPx, avail));
+}
+
 export function resolveSupportedThoughtLevelsForModel(
   modelId: string,
   modelOpt?: ModelOption,
@@ -257,7 +312,12 @@ export function resolveSupportedThoughtLevelsForModel(
   if (low.startsWith("claude-") || low.startsWith("gemini-4-carbon")) {
     return ["low", "medium", "high"];
   }
-  if (low === "codex" || low.startsWith("codex:") || low.startsWith("gemini-4-")) {
+  if (
+    low === "codex" ||
+    low.startsWith("codex:") ||
+    low.startsWith("gemini-4-") ||
+    low.startsWith("gemini-helium")
+  ) {
     return ["low", "medium", "high", "xhigh"];
   }
   if (cfg?.model === modelId && cfg.availableThoughtLevels) {

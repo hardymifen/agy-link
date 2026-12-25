@@ -146,13 +146,16 @@ export function getModelTagProfile(
   if (idLower === "gemini-pro-orchestrator" || /orchestrator/.test(nameLower)) {
     return { badge: "深度编排", tone: "indigo", traits: ["顶配规划", "大型难题"] };
   }
-  if (idLower === "gemini-4-neon" || /gemini\s*4\s*neon/.test(nameLower)) {
+  if (idLower === "gemini-4-neon" || /gemini\s*(?:4\s*)?neon/.test(nameLower)) {
     return { badge: "全能主力", tone: "blue", traits: ["代码重构", "多步执行"] };
   }
-  if (idLower === "gemini-4-carbon" || /gemini\s*4\s*carbon/.test(nameLower)) {
+  if (idLower === "gemini-4-carbon" || /gemini\s*(?:4\s*)?carbon/.test(nameLower)) {
     return { badge: "深度思考", tone: "indigo", traits: ["复杂架构", "疑难排错"] };
   }
-  if (idLower === "gemini-4-hydrogen" || /gemini\s*4\s*hydrogen/.test(nameLower)) {
+  if (idLower === "gemini-helium" || /gemini\s*(?:4\s*)?helium/.test(nameLower)) {
+    return { badge: "极速主力", tone: "green", traits: ["高速执行", "精炼省额"] };
+  }
+  if (idLower === "gemini-4-hydrogen" || /gemini\s*(?:4\s*)?hydrogen/.test(nameLower)) {
     return { badge: "极速响应", tone: "green", traits: ["日常快问", "省额度"] };
   }
   if (idLower.startsWith("claude-opus") || /claude\s*opus/.test(nameLower)) {

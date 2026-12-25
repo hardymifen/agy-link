@@ -542,6 +542,8 @@ export class DaemonRuntime {
   private desktopSyncTick = 0;
   private availableBaseModels: ModelOption[] = [...FALLBACK_BASE_MODELS];
   private availableFullModelIds: string[] = [];
+  private lastModelsProbeAt = 0;
+  private modelsProbeInFlight: Promise<void> | null = null;
 
   private ws: WebSocket | null = null;
   private adminServer: http.Server | null = null;
@@ -690,21 +692,33 @@ export class DaemonRuntime {
     }
   }
 
-  private async probeAgyModels(): Promise<void> {
-    try {
-      const { stdout } = await execFileAsync(this.config.agyBin, ["models"], {
-        timeout: 15_000
-      });
-      const parsed = parseAgyModelsOutput(stdout);
-      if (parsed.baseModels.length > 0) {
-        this.availableBaseModels = parsed.baseModels;
-      }
-      if (parsed.fullModelIds.length > 0) {
-        this.availableFullModelIds = parsed.fullModelIds;
-      }
-    } catch {
-      // Keep fallback model options
+  private probeAgyModels(force = false): Promise<void> {
+    if (this.disableAcp) return Promise.resolve();
+    const stale = Date.now() - this.lastModelsProbeAt > 15 * 60_000;
+    if (!force && !stale && this.lastModelsProbeAt > 0) {
+      return Promise.resolve();
     }
+    if (this.modelsProbeInFlight) return this.modelsProbeInFlight;
+    this.modelsProbeInFlight = (async () => {
+      try {
+        const { stdout } = await execFileAsync(this.config.agyBin, ["models"], {
+          timeout: 15_000
+        });
+        const parsed = parseAgyModelsOutput(stdout);
+        if (parsed.baseModels.length > 0) {
+          this.availableBaseModels = parsed.baseModels;
+        }
+        if (parsed.fullModelIds.length > 0) {
+          this.availableFullModelIds = parsed.fullModelIds;
+        }
+        this.lastModelsProbeAt = Date.now();
+      } catch {
+        // Keep fallback model options
+      } finally {
+        this.modelsProbeInFlight = null;
+      }
+    })();
+    return this.modelsProbeInFlight;
   }
 
   /** The https address the phone app is served from, when one is known. */
@@ -2498,6 +2512,7 @@ export class DaemonRuntime {
         return { pong: true, ts: Date.now() };
 
       case "device.info": {
+        void this.probeAgyModels(false);
         const desktopBridgeConnected = await this.desktopBridge.isAvailable();
         this.lastDesktopBridgeAvailable = desktopBridgeConnected;
         this.codexBridge.detectStatus(true);
@@ -4952,6 +4967,7 @@ export class DaemonRuntime {
 
       case "usage.get": {
         const force = Boolean(params.force);
+        void this.probeAgyModels(force);
         return await this.usageCollector.getUsage(force);
       }
 

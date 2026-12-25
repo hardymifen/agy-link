@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   computeLatestArtifactResolutionMap,
+  computePaletteMaxHeight,
   computeTurnArtifactResolutionMap,
+  detectKeyboardViewport,
   extractActionableArtifacts,
   extractActiveComposerToken,
   formatArtifactApprovalMessage,
@@ -44,6 +46,70 @@ test("resolveSupportedThoughtLevelsForModel matches Antigravity per-model effort
   assert.deepEqual(
     resolveSupportedThoughtLevelsForModel("gemini-4-neon"),
     ["low", "medium", "high", "xhigh"]
+  );
+  assert.deepEqual(
+    resolveSupportedThoughtLevelsForModel("gemini-helium"),
+    ["low", "medium", "high", "xhigh"]
+  );
+  // Keyboard-open viewport clamping never exceeds the visible gap above the composer bar
+  // and keeps model picker spacious even when iOS scrolls the visual viewport
+  assert.equal(
+    computePaletteMaxHeight({
+      barTop: 260,
+      navBottom: 103,
+      rootTop: 0,
+      safeTopHeight: 59
+    }),
+    145
+  );
+  assert.equal(
+    computePaletteMaxHeight({
+      barTop: 312,
+      navBottom: -40,
+      rootTop: -140,
+      safeTopHeight: 59
+    }),
+    241
+  );
+  assert.equal(
+    computePaletteMaxHeight({
+      barTop: 720,
+      navBottom: 103,
+      rootTop: 0,
+      safeTopHeight: 59
+    }),
+    340
+  );
+  assert.equal(
+    computePaletteMaxHeight({
+      barTop: 150,
+      navBottom: 103,
+      rootTop: 0,
+      safeTopHeight: 59
+    }),
+    56
+  );
+
+  // iOS keyboard detection handles innerHeight shrinking alongside visualViewport.height
+  assert.equal(
+    detectKeyboardViewport({
+      vvHeight: 407,
+      vvOffsetTop: 445,
+      innerHeight: 407,
+      clientHeight: 852,
+      lastUnscrolledLayoutHeight: 852
+    }).isKeyboardOpen,
+    true
+  );
+  assert.equal(
+    detectKeyboardViewport({
+      vvHeight: 852,
+      vvOffsetTop: 0,
+      innerHeight: 852,
+      clientHeight: 852,
+      lastUnscrolledLayoutHeight: 852
+    }).isKeyboardOpen,
+    false
   );
   assert.deepEqual(
     resolveSupportedThoughtLevelsForModel("codex"),

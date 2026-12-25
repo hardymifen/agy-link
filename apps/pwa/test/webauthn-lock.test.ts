@@ -156,9 +156,12 @@ test("enrollBiometricLock prefers non-discoverable residentKey 'discouraged' and
     const enrolled = await enrollBiometricLock();
     assert.equal(enrolled.rpId, "example.local");
     assert.deepEqual(createCalls, ["discouraged"]);
+    assert.equal(store.get("agy_link_last_unlocked_at_v1"), String(enrolled.createdAt));
 
+    store.delete("agy_link_last_unlocked_at_v1");
     const verified = await verifyBiometricUnlock();
     assert.equal(verified, true);
+    assert.ok(Number(store.get("agy_link_last_unlocked_at_v1")) > 0);
     assert.ok(capturedGetOptions);
     assert.deepEqual(
       (capturedGetOptions as PublicKeyCredentialRequestOptions).allowCredentials?.[0]?.transports,

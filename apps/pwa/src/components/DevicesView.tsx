@@ -43,6 +43,11 @@ import {
 import { uiStore, useStore } from "../store/ui-store";
 import { loadWebRelockMinutes, saveWebRelockMinutes } from "../store/session-cache";
 import {
+  clearVerifiedUnlock,
+  loadLastVerifiedUnlockAt,
+  recordVerifiedUnlock
+} from "../store/pin-lockout";
+import {
   formatCompactTokens,
   formatQuotaPercent,
   getPrimaryRemainingFraction,
@@ -89,6 +94,7 @@ interface DevicesViewProps {
   onOpenPair: () => void;
   onClose?: () => void;
   onToast: (msg: string) => void;
+  onLockNow?: () => void;
   pwaUpdate?: PwaUpdateState;
   onApplyPwaUpdate?: () => void;
   onCheckPwaUpdate?: () => void;
@@ -185,6 +191,7 @@ export function DevicesView({
   onOpenPair,
   onClose,
   onToast,
+  onLockNow,
   pwaUpdate,
   onApplyPwaUpdate,
   onCheckPwaUpdate
@@ -405,27 +412,30 @@ export function DevicesView({
       setNativeBioState(getNativeIOSState());
       onToast(
         mins <= 0
-          ? "已设为每次切后台立即锁定"
-          : mins >= 1440
-            ? "已设为后台离开 24 小时后重新刷脸"
-            : mins >= 60
-              ? "已设为后台离开 1 小时后重新刷脸"
-              : "已设为后台离开 5 分钟后重新刷脸"
+          ? "已设为每次打开或切回均需刷脸"
+          : mins >= 10080
+            ? "已设为每 7 天刷脸一次"
+            : mins >= 1440
+              ? "已设为每 24 小时刷脸一次"
+              : "已设为每 1 小时刷脸一次"
       );
     }
   }
 
   function updateWebRelock(mins: number) {
     const saved = saveWebRelockMinutes(mins);
+    if (saved > 0 && !loadLastVerifiedUnlockAt()) {
+      recordVerifiedUnlock();
+    }
     setWebRelockMinutes(saved);
     onToast(
       saved <= 0
-        ? "已设为每次切后台立即锁定"
-        : saved >= 1440
-          ? "已设为后台离开 24 小时后重新解锁"
-          : saved >= 60
-            ? "已设为后台离开 1 小时后重新解锁"
-            : "已设为后台离开 5 分钟后重新解锁"
+        ? "已设为每次打开或切回均需解锁"
+        : saved >= 10080
+          ? "已设为每 7 天验证一次"
+          : saved >= 1440
+            ? "已设为每 24 小时验证一次"
+            : "已设为每 1 小时验证一次"
     );
   }
 
@@ -438,14 +448,18 @@ export function DevicesView({
     const h = await hashPin(cleanPin);
     savePinHash(h);
     savePinLength(cleanPin.length);
+    recordVerifiedUnlock();
     setPinEnabled(true);
     setPinSetupOpen(false);
     setPinInput("");
-    onToast(biometricEnabled ? "备用 PIN 已设置" : "本地 PIN 锁已开启");
+    onToast(biometricEnabled ? "备用 PIN 已设置" : "本地 PIN 锁已开启（默认每 7 天验证一次）");
   }
 
   function clearPin() {
     savePinHash(null);
+    if (!getSavedBiometricLock()) {
+      clearVerifiedUnlock();
+    }
     setPinEnabled(false);
     onToast("已关闭本地 PIN 锁");
   }
@@ -480,6 +494,9 @@ export function DevicesView({
 
   function disableBiometric() {
     clearBiometricLock();
+    if (!getSavedPinHash()) {
+      clearVerifiedUnlock();
+    }
     setBiometricEnabled(false);
     onToast(getSavedPinHash() ? "已关闭面容 ID 锁屏，仍需 PIN 解锁" : "已关闭面容 ID 锁屏");
   }
@@ -1007,24 +1024,24 @@ export function DevicesView({
             />
             {biometricEnabled && (
               <div className="ios-list-row px-4 py-3 flex items-center gap-3">
-                <span className="text-[14.5px] text-[var(--label)] shrink-0">后台重锁间隔</span>
-                <SegmentedControl<"0" | "5" | "60" | "1440">
+                <span className="text-[14.5px] text-[var(--label)] shrink-0">解锁有效期</span>
+                <SegmentedControl<"0" | "60" | "1440" | "10080">
                   className="flex-1"
                   value={
-                    (nativeBioState?.relockMinutes ?? 5) <= 0
+                    (nativeBioState?.relockMinutes ?? 10080) <= 0
                       ? "0"
-                      : (nativeBioState?.relockMinutes ?? 5) >= 1440
-                        ? "1440"
-                        : (nativeBioState?.relockMinutes ?? 5) >= 60
-                          ? "60"
-                          : "5"
+                      : (nativeBioState?.relockMinutes ?? 10080) >= 10080
+                        ? "10080"
+                        : (nativeBioState?.relockMinutes ?? 10080) >= 1440
+                          ? "1440"
+                          : "60"
                   }
                   onChange={(v) => void updateNativeRelock(Number(v))}
                   options={[
-                    { value: "0", label: "立即" },
-                    { value: "5", label: "5 分钟" },
+                    { value: "0", label: "每次" },
                     { value: "60", label: "1 小时" },
-                    { value: "1440", label: "24 小时" }
+                    { value: "1440", label: "1 天" },
+                    { value: "10080", label: "7 天" }
                   ]}
                 />
               </div>
@@ -1041,9 +1058,9 @@ export function DevicesView({
           footer={
             biometricEnabled
               ? pinEnabled
-                ? "每次打开应用需通过面容 ID 解锁，面容 ID 不可用时可改用备用 PIN。要清除 PIN，请先关闭面容 ID 锁屏。凭证仅保存在本机。"
+                ? "默认每 7 天验证一次面容 ID，有效期内重新打开或切回应用直接进入、无需重复刷脸；面容 ID 不可用时可改用备用 PIN。要清除 PIN，请先关闭面容 ID 锁屏。凭证仅保存在本机。"
                 : "尚未设置备用 PIN：如果面容 ID 的通行密钥被删除或无法使用，将无法解锁，只能清除网站数据后重新配对。建议现在设置。"
-              : "开启后每次打开应用需要解锁，防止手机借用时误触。开启面容 ID 前需要先设置备用 PIN。凭证仅保存在本机。"
+              : "开启后默认每 7 天验证一次，有效期内免重复刷脸，同时防止手机外借时误触。开启面容 ID 前需要先设置备用 PIN。凭证仅保存在本机。"
           }
         >
           {biometricEnabled ? (
@@ -1131,27 +1148,31 @@ export function DevicesView({
 
           {(biometricEnabled || pinEnabled) && (
             <div className="ios-list-row px-4 py-3 flex items-center gap-3">
-              <span className="text-[14.5px] text-[var(--label)] shrink-0">后台重锁间隔</span>
-              <SegmentedControl<"0" | "5" | "60" | "1440">
+              <span className="text-[14.5px] text-[var(--label)] shrink-0">解锁有效期</span>
+              <SegmentedControl<"0" | "60" | "1440" | "10080">
                 className="flex-1"
                 value={
                   webRelockMinutes <= 0
                     ? "0"
-                    : webRelockMinutes >= 1440
-                      ? "1440"
-                      : webRelockMinutes >= 60
-                        ? "60"
-                        : "5"
+                    : webRelockMinutes >= 10080
+                      ? "10080"
+                      : webRelockMinutes >= 1440
+                        ? "1440"
+                        : "60"
                 }
                 onChange={(v) => updateWebRelock(Number(v))}
                 options={[
-                  { value: "0", label: "立即" },
-                  { value: "5", label: "5 分钟" },
+                  { value: "0", label: "每次" },
                   { value: "60", label: "1 小时" },
-                  { value: "1440", label: "24 小时" }
+                  { value: "1440", label: "1 天" },
+                  { value: "10080", label: "7 天" }
                 ]}
               />
             </div>
+          )}
+
+          {(biometricEnabled || pinEnabled) && onLockNow && (
+            <ActionRow onClick={onLockNow}>立即锁定</ActionRow>
           )}
 
           {biometricEnabled && (

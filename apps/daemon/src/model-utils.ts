@@ -54,17 +54,22 @@ export function toThoughtLevelOptions(
 export const FALLBACK_BASE_MODELS: ModelOption[] = [
   {
     id: "gemini-4-neon",
-    name: "Gemini 4 Neon",
+    name: "Gemini Neon",
     supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
   },
   {
     id: "gemini-4-carbon",
-    name: "Gemini 4 Carbon",
+    name: "Gemini Carbon",
     supportedThoughtLevels: ["low", "medium", "high"]
   },
   {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
+  },
+  {
     id: "gemini-4-hydrogen",
-    name: "Gemini 4 Hydrogen",
+    name: "Gemini Hydrogen",
     supportedThoughtLevels: ["low", "medium", "high", "xhigh"]
   },
   {
@@ -75,11 +80,6 @@ export const FALLBACK_BASE_MODELS: ModelOption[] = [
   {
     id: "gemini-pro-orchestrator",
     name: "Orchestrator (Carbon)",
-    supportedThoughtLevels: []
-  },
-  {
-    id: "gemini-pro-orchestrator-argon",
-    name: "Orchestrator (Argon)",
     supportedThoughtLevels: []
   },
   {
@@ -98,9 +98,10 @@ const SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
 
 const LABEL_TO_BASE_MODEL: Array<{ match: RegExp; id: string; name: string }> = [
   { match: /\bcodex\b/i, id: CODEX_MODEL_ID, name: "Codex" },
-  { match: /gemini\s*4\s*neon/i, id: "gemini-4-neon", name: "Gemini 4 Neon" },
-  { match: /gemini\s*4\s*carbon/i, id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
-  { match: /gemini\s*4\s*hydrogen/i, id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+  { match: /gemini\s*(?:4\s*)?neon/i, id: "gemini-4-neon", name: "Gemini Neon" },
+  { match: /gemini\s*(?:4\s*)?carbon/i, id: "gemini-4-carbon", name: "Gemini Carbon" },
+  { match: /gemini\s*(?:4\s*)?helium/i, id: "gemini-helium", name: "Gemini Helium" },
+  { match: /gemini\s*(?:4\s*)?hydrogen/i, id: "gemini-4-hydrogen", name: "Gemini Hydrogen" },
   { match: /orchestrator.*neon/i, id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
   { match: /orchestrator.*argon/i, id: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
   { match: /orchestrator/i, id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },

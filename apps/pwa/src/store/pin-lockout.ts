@@ -88,4 +88,70 @@ export function shouldRelock(
   return now - hiddenAt >= relockAfterMs;
 }
 
-export const RELOCK_AFTER_MS = 5 * 60_000;
+export const DEFAULT_RELOCK_MINUTES = 7 * 24 * 60;
+export const RELOCK_AFTER_MS = DEFAULT_RELOCK_MINUTES * 60_000;
+
+const LAST_UNLOCKED_AT_KEY = "agy_link_last_unlocked_at_v1";
+const CLOCK_SKEW_TOLERANCE_MS = 60_000;
+
+export function loadLastVerifiedUnlockAt(): number | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(LAST_UNLOCKED_AT_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) return null;
+    return Math.floor(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function recordVerifiedUnlock(now = Date.now()): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const clean = Number.isFinite(now) && now > 0 ? Math.floor(now) : Date.now();
+    localStorage.setItem(LAST_UNLOCKED_AT_KEY, String(clean));
+  } catch {
+    // Ignore private-mode storage errors.
+  }
+}
+
+export function clearVerifiedUnlock(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(LAST_UNLOCKED_AT_KEY);
+  } catch {
+    // Ignore private-mode storage errors.
+  }
+}
+
+/**
+ * Determines whether Face ID / PIN verification is required right now (on cold boot or foreground wake).
+ *
+ * - When no lock is configured (`!lockConfigured`), never lock (`false`).
+ * - When `relockAfterMs <= 0` ("每次"): require verification on every cold open (`wasHidden === undefined`)
+ *   and on every return from background (`wasHidden === true`).
+ * - When `relockAfterMs > 0` (default 7 days): a verified unlock stays valid across app closes,
+ *   page reloads, and background switches until `relockAfterMs` has elapsed since `lastUnlockedAt`.
+ */
+export function shouldRequireLockVerification(opts: {
+  lockConfigured: boolean;
+  relockAfterMs: number;
+  lastUnlockedAt: number | null;
+  now: number;
+  wasHidden?: boolean;
+}): boolean {
+  const { lockConfigured, relockAfterMs, lastUnlockedAt, now, wasHidden } = opts;
+  if (!lockConfigured) return false;
+  if (relockAfterMs <= 0) {
+    return wasHidden === undefined ? true : Boolean(wasHidden);
+  }
+  if (lastUnlockedAt === null || !Number.isFinite(lastUnlockedAt) || lastUnlockedAt <= 0) {
+    return true;
+  }
+  if (lastUnlockedAt > now + CLOCK_SKEW_TOLERANCE_MS) {
+    return true;
+  }
+  return Math.max(0, now - lastUnlockedAt) >= relockAfterMs;
+}

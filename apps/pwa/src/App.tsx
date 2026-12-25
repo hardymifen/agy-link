@@ -27,6 +27,7 @@ import type {
   TurnFileChange
 } from "@agy-link/protocol";
 import { Lock, ScanFace } from "lucide-react";
+import { detectKeyboardViewport } from "./utils/artifact-utils";
 import { IOSButton } from "./components/ios";
 import {
   formatBiometricError,
@@ -77,12 +78,15 @@ import { pushMayBeActive, syncPush } from "./store/push-client";
 import {
   PIN_FULL_TRY_UNITS,
   RELOCK_AFTER_MS,
+  clearVerifiedUnlock,
   formatLockoutRemaining,
+  loadLastVerifiedUnlockAt,
   loadPinLockout,
   pinLockoutRemainingMs,
+  recordVerifiedUnlock,
   registerPinFailure,
   savePinLockout,
-  shouldRelock
+  shouldRequireLockVerification
 } from "./store/pin-lockout";
 import {
   applyOptimisticSessionMetaPatch,
@@ -381,9 +385,16 @@ export function App() {
     mimeType: string;
   } | null>(null);
 
-  const [locked, setLocked] = useState(
-    () => !isNativeIOSApp() && Boolean(getSavedBiometricLock() || getSavedPinHash())
-  );
+  const [locked, setLocked] = useState(() => {
+    if (isNativeIOSApp()) return false;
+    const lockConfigured = Boolean(getSavedBiometricLock() || getSavedPinHash());
+    return shouldRequireLockVerification({
+      lockConfigured,
+      relockAfterMs: getWebRelockAfterMs(RELOCK_AFTER_MS),
+      lastUnlockedAt: loadLastVerifiedUnlockAt(),
+      now: Date.now()
+    });
+  });
   const [unlockingBiometric, setUnlockingBiometric] = useState(false);
   const [biometricError, setBiometricError] = useState<string | null>(null);
   const [showPinFallback, setShowPinFallback] = useState(() => !getSavedBiometricLock());
@@ -397,23 +408,28 @@ export function App() {
   const [, setLockClock] = useState(0);
   const hiddenAtRef = useRef<number | null>(null);
 
-  // Lock again after the app has been out of sight for a while, like the cold-start lock.
+  // Re-verify Face ID / PIN only when the configured unlock cycle (default 7 days) has expired.
   // When running inside the iOS Native Shell, NativeLockManager handles Dynamic Island Face ID directly.
   useEffect(() => {
     if (isNativeIOSApp()) return;
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        hiddenAtRef.current = Date.now();
+        if (!biometricInFlightRef.current) {
+          hiddenAtRef.current = Date.now();
+        }
         return;
       }
+      const wasHidden = hiddenAtRef.current !== null;
+      hiddenAtRef.current = null;
       const lockConfigured = Boolean(getSavedBiometricLock() || getSavedPinHash());
       if (
-        shouldRelock(
-          hiddenAtRef.current,
-          Date.now(),
+        shouldRequireLockVerification({
           lockConfigured,
-          getWebRelockAfterMs(RELOCK_AFTER_MS)
-        )
+          relockAfterMs: getWebRelockAfterMs(RELOCK_AFTER_MS),
+          lastUnlockedAt: loadLastVerifiedUnlockAt(),
+          now: Date.now(),
+          wasHidden
+        })
       ) {
         autoBioTriggeredRef.current = false;
         setLockWakeEpoch((n) => n + 1);
@@ -424,7 +440,6 @@ export function App() {
         setPinLockout(loadPinLockout());
         setLocked(true);
       }
-      hiddenAtRef.current = null;
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
@@ -539,14 +554,28 @@ export function App() {
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
+    let lastUnscrolledLayoutHeight = Math.max(
+      window.innerHeight,
+      document.documentElement?.clientHeight || 0
+    );
     const onResize = () => {
-      const isKb = vv.height < window.innerHeight - 140;
-      setKeyboardOpen(isKb);
-      setViewportBox(isKb ? { top: vv.offsetTop, height: vv.height } : null);
+      const res = detectKeyboardViewport({
+        vvHeight: vv.height,
+        vvOffsetTop: vv.offsetTop,
+        innerHeight: window.innerHeight,
+        clientHeight: document.documentElement?.clientHeight || 0,
+        lastUnscrolledLayoutHeight
+      });
+      lastUnscrolledLayoutHeight = res.nextUnscrolledLayoutHeight;
+      setKeyboardOpen(res.isKeyboardOpen);
+      setViewportBox(res.isKeyboardOpen ? { top: vv.offsetTop, height: vv.height } : null);
     };
+    onResize();
+    window.addEventListener("resize", onResize);
     vv.addEventListener("resize", onResize);
     vv.addEventListener("scroll", onResize);
     return () => {
+      window.removeEventListener("resize", onResize);
       vv.removeEventListener("resize", onResize);
       vv.removeEventListener("scroll", onResize);
     };
@@ -4626,6 +4655,8 @@ export function App() {
     void (async () => {
       if (await verifyPin(next)) {
         savePinLength(next.length);
+        recordVerifiedUnlock();
+        hiddenAtRef.current = null;
         clearPinLockout();
         setLocked(false);
         setPinAttempt("");
@@ -4662,6 +4693,8 @@ export function App() {
     try {
       const ok = await verifyBiometricUnlock();
       if (ok) {
+        recordVerifiedUnlock();
+        hiddenAtRef.current = null;
         const cleared = { units: 0, lockedUntil: 0 };
         savePinLockout(cleared);
         setPinLockout(cleared);
@@ -4684,6 +4717,21 @@ export function App() {
       biometricInFlightRef.current = false;
       setUnlockingBiometric(false);
     }
+  }, []);
+
+  const handleLockWebNow = useCallback(() => {
+    if (!getSavedBiometricLock() && !getSavedPinHash()) return;
+    clearVerifiedUnlock();
+    hiddenAtRef.current = null;
+    autoBioTriggeredRef.current = false;
+    setLockWakeEpoch((n) => n + 1);
+    setPinAttempt("");
+    setPinError(null);
+    setBiometricError(null);
+    setShowPinFallback(!getSavedBiometricLock());
+    setPinLockout(loadPinLockout());
+    setDevicesOpen(false);
+    setLocked(true);
   }, []);
 
   // Automatically invoke Face ID immediately upon opening or waking onto the lock screen
@@ -4924,7 +4972,7 @@ export function App() {
       <div
         id="agy-top-safe-cap"
         aria-hidden="true"
-        className="fixed inset-x-0 top-0 z-[5] pointer-events-none"
+        className="absolute inset-x-0 top-0 z-[5] pointer-events-none"
         style={{
           height: "env(safe-area-inset-top, 0px)",
           backgroundColor: "var(--agy-base-top-bg, var(--bg-system))"
@@ -5222,6 +5270,7 @@ export function App() {
             inspectorOpen={inspectorSnap !== "closed"}
             inspectorTabCount={resolvedInspectorTabs.length}
             drawerHalfOpen={inspectorSnap === "half" && !keyboardOpen}
+            keyboardOpen={keyboardOpen}
             onToast={showToast}
           />
         </main>
@@ -5335,6 +5384,7 @@ export function App() {
                 hotReloadActiveSession(undefined, { alsoRefreshList: false });
               }}
               onToast={showToast}
+              onLockNow={handleLockWebNow}
               pwaUpdate={pwaUpdate}
               onApplyPwaUpdate={() => void handleApplyPwaUpdate()}
               onCheckPwaUpdate={() => void handleManualCheckPwaUpdate()}

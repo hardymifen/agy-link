@@ -505,6 +505,14 @@ test("parseAnnotationText, computeUnreadState, and model-utils accurately sync u
     model: "gemini-4-neon",
     thoughtLevel: "high"
   });
+  assert.deepEqual(parseModelAndThought("Gemini Neon (High)"), {
+    model: "gemini-4-neon",
+    thoughtLevel: "high"
+  });
+  assert.deepEqual(parseModelAndThought("Gemini Helium (Medium)"), {
+    model: "gemini-helium",
+    thoughtLevel: "medium"
+  });
   assert.deepEqual(parseModelAndThought("claude-opus-5-5-medium"), {
     model: "claude-opus-5-5",
     thoughtLevel: "medium"

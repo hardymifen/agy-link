@@ -42,7 +42,7 @@ export function getNativeIOSState(): NativeIOSBridgeState | null {
       Number.isFinite(raw.relockMinutes) &&
       raw.relockMinutes >= 0
         ? Math.min(10_080, Math.floor(raw.relockMinutes))
-        : 5
+        : 10_080
   };
 }
 
@@ -154,7 +154,7 @@ export async function setNativeRelockMinutes(
 ): Promise<{ ok: boolean; relockMinutes: number }> {
   const clamped = Math.max(
     0,
-    Math.min(10_080, Number.isFinite(relockMinutes) ? Math.floor(relockMinutes) : 5)
+    Math.min(10_080, Number.isFinite(relockMinutes) ? Math.floor(relockMinutes) : 10_080)
   );
   const res = await callNativeBridge<{ ok?: boolean; relockMinutes?: number }>(
     "setRelockMinutes",

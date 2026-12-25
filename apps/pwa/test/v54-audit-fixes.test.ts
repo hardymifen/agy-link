@@ -517,7 +517,8 @@ test("Defects 7 & 8: 0-minute immediate relock works cleanly and sw.js cache ver
       }
     };
 
-    assert.equal(loadWebRelockMinutes(), 5);
+    assert.equal(loadWebRelockMinutes(), 10_080);
+    assert.equal(getWebRelockAfterMs(), 7 * 24 * 60 * 60_000);
     assert.equal(saveWebRelockMinutes(0), 0);
     assert.equal(loadWebRelockMinutes(), 0);
     assert.equal(getWebRelockAfterMs(), 0);

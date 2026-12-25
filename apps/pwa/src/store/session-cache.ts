@@ -1486,12 +1486,13 @@ export function rollbackOptimisticSessionMetaPatch(
 }
 
 // ---------------------------------------------------------------------------
-// Web Lock Screen Relock Interval (0 = Immediate, 5 = 5 min, 60 = 1h, 1440 = 24h)
+// Web Lock Screen Relock Cycle (0 = Every open/switch, 60 = 1h, 1440 = 24h, 10080 = 7 days default)
 // ---------------------------------------------------------------------------
 
-const LS_WEB_RELOCK_MINUTES_KEY = "agy_link_web_relock_minutes_v1";
+export const DEFAULT_WEB_RELOCK_MINUTES = 7 * 24 * 60;
+const LS_WEB_RELOCK_MINUTES_KEY = "agy_link_web_relock_minutes_v2";
 
-export function loadWebRelockMinutes(defaultMinutes = 5): number {
+export function loadWebRelockMinutes(defaultMinutes = DEFAULT_WEB_RELOCK_MINUTES): number {
   if (typeof localStorage === "undefined") return defaultMinutes;
   try {
     const raw = localStorage.getItem(LS_WEB_RELOCK_MINUTES_KEY);
@@ -1507,7 +1508,10 @@ export function loadWebRelockMinutes(defaultMinutes = 5): number {
 export function saveWebRelockMinutes(minutes: number): number {
   const clamped = Math.max(
     0,
-    Math.min(10_080, Number.isFinite(minutes) ? Math.floor(minutes) : 5)
+    Math.min(
+      10_080,
+      Number.isFinite(minutes) ? Math.floor(minutes) : DEFAULT_WEB_RELOCK_MINUTES
+    )
   );
   if (typeof localStorage !== "undefined") {
     try {
@@ -1519,7 +1523,7 @@ export function saveWebRelockMinutes(minutes: number): number {
   return clamped;
 }
 
-export function getWebRelockAfterMs(defaultMs = 5 * 60_000): number {
+export function getWebRelockAfterMs(defaultMs = DEFAULT_WEB_RELOCK_MINUTES * 60_000): number {
   const defaultMinutes = Math.max(0, Math.round(defaultMs / 60_000));
   return loadWebRelockMinutes(defaultMinutes) * 60_000;
 }
