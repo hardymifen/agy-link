@@ -172,11 +172,13 @@ export interface FormattedSystemNotice {
   hidden: boolean;
   displayText: string;
   isRecoverableFailure: boolean;
+  isRetrying?: boolean;
 }
 
 export function formatSystemNoticeForDisplay(
   raw: string,
-  prevRole?: string
+  prevRole?: string,
+  options?: { isRunning?: boolean; isLast?: boolean }
 ): FormattedSystemNotice {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) {
@@ -225,6 +227,91 @@ export function formatSystemNoticeForDisplay(
     return {
       hidden: false,
       displayText: body.startsWith("模型") ? body : `模型回复中断：${body}`,
+      isRecoverableFailure: true
+    };
+  }
+
+  const brainInterruptMatch = trimmed.match(/^模型回复中断[：:]\s*([\s\S]*)$/);
+  if (brainInterruptMatch) {
+    const body = (brainInterruptMatch[1] ?? "").trim();
+    const attemptMatch =
+      body.match(/\battempt\s+(\d+)\b/i) ?? body.match(/已自动重试\s*(\d+)\s*次/);
+    const attempts = attemptMatch ? Number.parseInt(attemptMatch[1], 10) : 0;
+
+    if (options?.isRunning && options?.isLast) {
+      return {
+        hidden: false,
+        displayText:
+          attempts > 0
+            ? `模型服务连接暂时遇阻，正在自动重试（第 ${attempts} 次）…`
+            : "模型服务连接暂时遇阻，正在自动重试…",
+        isRecoverableFailure: false,
+        isRetrying: true
+      };
+    }
+
+    const retryNote = attempts > 0 ? `（已自动重试 ${attempts} 次仍未成功）` : "";
+    if (/oauth2|loadCodeAssist/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: `模型服务授权连接超时${retryNote}，请检查电脑端网络后点击继续执行或切换模型`,
+        isRecoverableFailure: true
+      };
+    }
+    if (/stream idle timeout/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: `模型响应等待超时（流式输出中断）${retryNote}，可点击继续执行或切换模型`,
+        isRecoverableFailure: true
+      };
+    }
+    if (
+      /dial tcp|read tcp|write tcp|i\/o timeout|connection reset|no route to host|net\/http|\bEOF\b|context deadline exceeded/i.test(
+        body
+      )
+    ) {
+      return {
+        hidden: false,
+        displayText: `模型服务网络连接中断${retryNote}，请检查电脑端网络后点击继续执行或切换模型`,
+        isRecoverableFailure: true
+      };
+    }
+    if (/no capacity|unavailable|\b503\b|overloaded/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: `上游模型算力暂时繁忙${retryNote}，可点击继续执行或切换模型`,
+        isRecoverableFailure: true
+      };
+    }
+    if (/\b429\b|too many requests|rate limit/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: `模型服务请求密集触发限流${retryNote}，可稍后点击继续执行或切换模型`,
+        isRecoverableFailure: true
+      };
+    }
+    if (/\b401\b|\b403\b|unauthorized|forbidden/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: "模型通道授权状态异常，请在电脑端检查登录状态或切换模型",
+        isRecoverableFailure: true
+      };
+    }
+    if (/model output error|malformed function call|stream was interrupted/i.test(body)) {
+      return {
+        hidden: false,
+        displayText: `模型输出意外中断${retryNote}，可点击继续执行或切换模型`,
+        isRecoverableFailure: true
+      };
+    }
+    const looksTechnical =
+      /https?:\/\/|\bAPI error\b|\btcp\b|\bHTTP\s+\d{3}\b|post\s+"|get\s+"/i.test(body);
+    return {
+      hidden: false,
+      displayText:
+        !looksTechnical && body
+          ? `模型回复中断：${body}`
+          : `模型回复中断${retryNote}，可点击继续执行或切换模型`,
       isRecoverableFailure: true
     };
   }

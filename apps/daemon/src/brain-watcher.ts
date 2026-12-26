@@ -600,6 +600,22 @@ export function parseTranscriptLine(
     };
   }
 
+  if (type === "ERROR_MESSAGE") {
+    const errRaw =
+      typeof obj.error === "string" && obj.error.trim()
+        ? obj.error.trim()
+        : extractTextContent(obj.content) ||
+          (typeof obj.message === "string" ? obj.message.trim() : "");
+    if (!errRaw) return null;
+    const clipped = errRaw.length > 600 ? errRaw.slice(0, 600) + "..." : errRaw;
+    return {
+      id: `${idPrefix}brain-err-${stepIndex}-${fallbackIdx}`,
+      role: "system",
+      content: `模型回复中断：${clipped}`,
+      createdAt
+    };
+  }
+
   if (type === "SYSTEM_MESSAGE") {
     return null;
   }
@@ -975,8 +991,30 @@ export function aggregateTranscriptLines(
 ): TranscriptItem[] {
   const result: TranscriptItem[] = [];
   let activeAssistant: TranscriptItem | null = null;
+  let pendingError: {
+    id: string;
+    count: number;
+    latestContent: string;
+    createdAt?: string;
+  } | null = null;
   let nextToolOutputIdx = 0;
   let lastUserPrompt = "";
+
+  const flushPendingError = () => {
+    if (!pendingError) return;
+    const rawBody = pendingError.latestContent.replace(/^模型回复中断[：:]\s*/, "").trim();
+    const retryPrefix =
+      pendingError.count > 1 && !/\battempt\s+\d+\b/i.test(rawBody)
+        ? `（已自动重试 ${pendingError.count} 次）`
+        : "";
+    result.push({
+      id: pendingError.id,
+      role: "system",
+      content: `模型回复中断：${retryPrefix}${rawBody}`,
+      createdAt: pendingError.createdAt
+    });
+    pendingError = null;
+  };
 
   const compactVal = (v: unknown, maxLen = 2000) => {
     if (typeof v === "string" && v.length > maxLen) {
@@ -1112,6 +1150,7 @@ export function aggregateTranscriptLines(
 
     if (parsed.role === "user") {
       flushAssistant();
+      flushPendingError();
       const firstLine = parsed.content
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -1126,6 +1165,7 @@ export function aggregateTranscriptLines(
     }
 
     if (parsed.role === "assistant") {
+      pendingError = null;
       const stepAdditions: TranscriptStep[] = [];
       if (parsed.thinking) {
         stepAdditions.push({ kind: "thought", text: parsed.thinking });
@@ -1195,6 +1235,24 @@ export function aggregateTranscriptLines(
       continue;
     }
 
+    // role === "system": collapse consecutive Antigravity ERROR_MESSAGE retries
+    // into one deterministic notice, cleared automatically if a PLANNER_RESPONSE recovers.
+    if (parsed.id.includes("brain-err-")) {
+      if (!pendingError) {
+        pendingError = {
+          id: parsed.id,
+          count: 1,
+          latestContent: parsed.content,
+          createdAt: parsed.createdAt
+        };
+      } else {
+        pendingError.count += 1;
+        pendingError.latestContent = parsed.content;
+        if (parsed.createdAt) pendingError.createdAt = parsed.createdAt;
+      }
+      continue;
+    }
+
     // role === "system" (GENERIC tool result)
     if (activeAssistant?.toolCalls && nextToolOutputIdx < activeAssistant.toolCalls.length) {
       const target = activeAssistant.toolCalls[nextToolOutputIdx];
@@ -1224,6 +1282,7 @@ export function aggregateTranscriptLines(
   }
 
   flushAssistant();
+  flushPendingError();
   const recentFullTurns = options.recentFullTurns ?? 1;
   if (recentFullTurns >= 0) {
     const assistantIndices: number[] = [];
@@ -1305,7 +1364,7 @@ export function splitCompleteTranscriptBatch(
         }
         break;
       }
-      if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE") {
+      if (type === "USER_INPUT" || type === "SYSTEM_MESSAGE" || type === "ERROR_MESSAGE") {
         break;
       }
       trailingGenericCount++;
@@ -2547,7 +2606,8 @@ export class BrainWatcher {
         // ignore
       }
     }
-    const convRoot = path.join(this.brainDir, path.basename(id));
+    const convBrainDir = this.getConversationBrainDir(id);
+    const convRoot = path.join(convBrainDir, path.basename(id));
     let dirMtime = 0;
     try {
       if (fs.existsSync(convRoot)) {
@@ -2621,7 +2681,7 @@ export class BrainWatcher {
           if (needTitle && ln.includes('"USER_INPUT"') && fallbackTitle === id.slice(0, 8)) {
             const p = parseTranscriptLine(ln, i, {
               loadImages: false,
-              brainDir: this.brainDir
+              brainDir: convBrainDir
             });
             if (p?.role === "user") {
               fallbackTitle = p.content
@@ -3099,7 +3159,7 @@ export class BrainWatcher {
         startIdx,
         {
           loadImages: true,
-          brainDir: this.brainDir,
+          brainDir: this.getConversationBrainDir(convId),
           convId,
           markPendingToolsRunning: true
         }
@@ -3294,15 +3354,16 @@ export class BrainWatcher {
     };
 
     const findBestExistingWatchDir = (): string => {
+      const baseBrainDir = this.getConversationBrainDir(convId);
       const logsDir = path.join(
-        this.brainDir,
+        baseBrainDir,
         path.basename(convId),
         ".system_generated",
         "logs"
       );
       const sysDir = path.dirname(logsDir);
-      const convRoot = path.join(this.brainDir, path.basename(convId));
-      for (const cand of [logsDir, sysDir, convRoot, this.brainDir]) {
+      const convRoot = path.join(baseBrainDir, path.basename(convId));
+      for (const cand of [logsDir, sysDir, convRoot, baseBrainDir]) {
         if (fs.existsSync(cand)) return cand;
       }
       return "";
@@ -3355,7 +3416,11 @@ export class BrainWatcher {
           // poll fallback handles it
         }
       }
-      const sysRoot = path.join(this.brainDir, path.basename(convId), ".system_generated");
+      const sysRoot = path.join(
+        this.getConversationBrainDir(convId),
+        path.basename(convId),
+        ".system_generated"
+      );
       const sysRes = attachSubdirWatcher(
         sysRoot,
         state.sysWatcher,
@@ -3480,7 +3545,7 @@ export class BrainWatcher {
               win.startIdx,
               {
                 loadImages: true,
-                brainDir: this.brainDir,
+                brainDir: this.getConversationBrainDir(convId),
                 convId,
                 markPendingToolsRunning: true,
                 recentFullTurns: 1
@@ -3538,7 +3603,7 @@ export class BrainWatcher {
             readFromLineIdx,
             {
               loadImages: true,
-              brainDir: this.brainDir,
+              brainDir: this.getConversationBrainDir(convId),
               convId,
               markPendingToolsRunning: true,
               recentFullTurns: 1
@@ -3683,7 +3748,10 @@ export class BrainWatcher {
   }
 
   listArtifacts(convId: string, overrideBrainDir?: string): ArtifactItem[] {
-    const convRoot = path.join(overrideBrainDir || this.brainDir, path.basename(convId));
+    const convRoot = path.join(
+      overrideBrainDir || this.getConversationBrainDir(convId),
+      path.basename(convId)
+    );
     if (!fs.existsSync(convRoot)) return [];
     const results: ArtifactItem[] = [];
 
@@ -3739,7 +3807,9 @@ export class BrainWatcher {
     content: string;
     isBase64: boolean;
   } {
-    const convRoot = fs.realpathSync(path.join(this.brainDir, path.basename(convId)));
+    const convRoot = fs.realpathSync(
+      path.join(this.getConversationBrainDir(convId), path.basename(convId))
+    );
     const target = fs.realpathSync(path.resolve(convRoot, relativePath));
     if (target !== convRoot && !target.startsWith(convRoot + path.sep)) {
       throw new Error("Access denied: artifact path escapes conversation directory");
@@ -3913,7 +3983,7 @@ export class BrainWatcher {
 
   private computeOverviewDirSig(convId: string): string {
     const cleanId = path.basename(convId);
-    const sysRoot = path.join(this.brainDir, cleanId, ".system_generated");
+    const sysRoot = path.join(this.getConversationBrainDir(cleanId), cleanId, ".system_generated");
     const sigPart = (dirPath: string): string => {
       if (!fs.existsSync(dirPath)) return "missing";
       try {
@@ -3947,7 +4017,13 @@ export class BrainWatcher {
         for (const ent of fs.readdirSync(subDir, { withFileTypes: true })) {
           if (!ent.isFile() || !ent.name.endsWith(".json")) continue;
           const sid = ent.name.slice(0, -5);
-          const logPath = path.join(this.brainDir, path.basename(sid), ".system_generated", "logs", "transcript.jsonl");
+          const logPath = path.join(
+            this.getConversationBrainDir(sid),
+            path.basename(sid),
+            ".system_generated",
+            "logs",
+            "transcript.jsonl"
+          );
           if (fs.existsSync(logPath)) {
             logCount++;
             try {
@@ -4215,7 +4291,12 @@ export class BrainWatcher {
 
   getActiveTaskCount(convId: string, parentRunningHint?: boolean): number {
     const cleanId = path.basename(convId);
-    const tasksDir = path.join(this.brainDir, cleanId, ".system_generated", "tasks");
+    const tasksDir = path.join(
+      this.getConversationBrainDir(cleanId),
+      cleanId,
+      ".system_generated",
+      "tasks"
+    );
     if (!fs.existsSync(tasksDir)) return 0;
     let ents: fs.Dirent[];
     try {
@@ -4501,7 +4582,12 @@ export class BrainWatcher {
 
   getActiveSubagentCount(convId: string, parentRunningHint?: boolean): number {
     const cleanId = path.basename(convId);
-    const subDir = path.join(this.brainDir, cleanId, ".system_generated", "subagents");
+    const subDir = path.join(
+      this.getConversationBrainDir(cleanId),
+      cleanId,
+      ".system_generated",
+      "subagents"
+    );
     let ents: fs.Dirent[] = [];
     if (fs.existsSync(subDir)) {
       try {
@@ -4578,7 +4664,7 @@ export class BrainWatcher {
     parentRunningHint?: boolean
   ): ConversationOverview {
     const cleanId = path.basename(convId);
-    const convRoot = path.join(this.brainDir, cleanId);
+    const convRoot = path.join(this.getConversationBrainDir(cleanId), cleanId);
     const nowMs = Date.now();
     const txSubMeta = this.readSubagentTranscriptMeta(cleanId);
 

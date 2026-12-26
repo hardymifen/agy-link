@@ -146,3 +146,62 @@ test("upsertBrainTranscriptItems and mergeResyncedMessages preserve loaded older
   );
   assert.equal(afterAssistantChunk[5]?.content, "秒回正文");
 });
+
+test("upsertBrainTranscriptItems replaces empty opt-turn with brain-err notice, updates retries in place, and clears once assistant recovers", () => {
+  const withOpt = [
+    { id: "b-92fb32bc-brain-2405-2405", role: "user" as const, content: "请发布上线" },
+    { id: "opt-turn-1", role: "assistant" as const, content: "" }
+  ];
+
+  // Attempt 1 replaces empty optimistic placeholder
+  const afterAttempt1 = upsertBrainTranscriptItems(withOpt, [
+    {
+      id: "b-92fb32bc-brain-err-2406-2406",
+      role: "system",
+      content: "模型回复中断：API error (attempt 1): context deadline exceeded"
+    }
+  ]);
+  assert.deepEqual(
+    afterAttempt1.map((m) => m.id),
+    ["b-92fb32bc-brain-2405-2405", "b-92fb32bc-brain-err-2406-2406"]
+  );
+
+  // Attempt 2 updates the exact same error notice in place
+  const afterAttempt2 = upsertBrainTranscriptItems(afterAttempt1, [
+    {
+      id: "b-92fb32bc-brain-err-2406-2406",
+      role: "system",
+      content: "模型回复中断：API error (attempt 2): context deadline exceeded"
+    }
+  ]);
+  assert.equal(afterAttempt2.length, 2);
+  assert.match(afterAttempt2[1].content, /attempt 2/);
+
+  // When attempt 3 succeeds with a real assistant reply, the superseded brain-err notice is cleared
+  const afterRecovery = upsertBrainTranscriptItems(afterAttempt2, [
+    {
+      id: "b-92fb32bc-brain-2408-2408",
+      role: "assistant",
+      content: "已恢复并继续发布"
+    }
+  ]);
+  assert.deepEqual(
+    afterRecovery.map((m) => m.id),
+    ["b-92fb32bc-brain-2405-2405", "b-92fb32bc-brain-2408-2408"]
+  );
+
+  // Mid-turn recovery: existing assistant turn followed by brain-err clears brain-err when assistant updates
+  const midTurnErr = [
+    { id: "b-1", role: "user" as const, content: "执行" },
+    { id: "b-2", role: "assistant" as const, content: "第一步" },
+    { id: "b-s1-brain-err-3-3", role: "system" as const, content: "模型回复中断：API error (attempt 1)" }
+  ];
+  const midTurnRecovered = upsertBrainTranscriptItems(midTurnErr, [
+    { id: "b-2", role: "assistant", content: "第一步\n\n第二步完成" }
+  ]);
+  assert.deepEqual(
+    midTurnRecovered.map((m) => m.id),
+    ["b-1", "b-2"]
+  );
+  assert.match(midTurnRecovered[1].content, /第二步完成/);
+});

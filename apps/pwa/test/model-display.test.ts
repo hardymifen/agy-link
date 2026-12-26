@@ -175,3 +175,36 @@ test("formatSystemNoticeForDisplay hides false Reconnecting notices after succes
   assert.equal(rateLimited.isRecoverableFailure, true);
   assert.ok(rateLimited.displayText.includes("触发限流"));
 });
+
+test("formatSystemNoticeForDisplay translates Antigravity ERROR_MESSAGE retries cleanly for running and idle states", () => {
+  const oauthErr =
+    '模型回复中断：API error (attempt 8): failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": Post "https://oauth2.googleapis.com/token": context deadline exceeded';
+
+  const whileRunning = formatSystemNoticeForDisplay(oauthErr, "user", {
+    isRunning: true,
+    isLast: true
+  });
+  assert.equal(whileRunning.hidden, false);
+  assert.equal(whileRunning.isRetrying, true);
+  assert.equal(whileRunning.isRecoverableFailure, false);
+  assert.ok(whileRunning.displayText.includes("第 8 次"));
+  assert.ok(!whileRunning.displayText.includes("https://"));
+
+  const afterStopped = formatSystemNoticeForDisplay(oauthErr, "user", {
+    isRunning: false,
+    isLast: true
+  });
+  assert.equal(afterStopped.hidden, false);
+  assert.equal(afterStopped.isRecoverableFailure, true);
+  assert.ok(afterStopped.displayText.includes("授权连接超时"));
+  assert.ok(afterStopped.displayText.includes("8 次"));
+  assert.ok(!afterStopped.displayText.includes("oauth2"));
+
+  const idleTimeout = formatSystemNoticeForDisplay(
+    "模型回复中断：API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded",
+    "assistant",
+    { isRunning: false, isLast: true }
+  );
+  assert.equal(idleTimeout.isRecoverableFailure, true);
+  assert.ok(idleTimeout.displayText.includes("等待超时"));
+});

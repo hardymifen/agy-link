@@ -27,6 +27,21 @@ function isLiveStreamingId(id: string): boolean {
   );
 }
 
+function isBrainErrorNotice(item: TranscriptItem | undefined): boolean {
+  return Boolean(item && item.role === "system" && item.id.includes("brain-err-"));
+}
+
+function isEmptyOptTurn(item: TranscriptItem | undefined): boolean {
+  return Boolean(
+    item &&
+      item.role === "assistant" &&
+      item.id.startsWith("opt-turn-") &&
+      !item.content &&
+      !item.thinking &&
+      (!item.toolCalls || item.toolCalls.length === 0)
+  );
+}
+
 /**
  * Preserves user-loaded older history turns above the server's sliding recent window
  * across full resyncs or transcript resets, using message ID anchors so unrelated
@@ -88,6 +103,10 @@ export function upsertBrainTranscriptItems(
             : prevEntry.images,
         createdAt: prevEntry.createdAt || item.createdAt
       };
+      // If an assistant turn resumed after a mid-turn retry notice, clear the superseded error card.
+      if (item.role === "assistant" && isBrainErrorNotice(next[existingIdx + 1])) {
+        next.splice(existingIdx + 1, 1);
+      }
       continue;
     }
 
@@ -147,11 +166,15 @@ export function upsertBrainTranscriptItems(
     }
 
     const last = next[next.length - 1];
+    if (isBrainErrorNotice(item) && isEmptyOptTurn(last)) {
+      next[next.length - 1] = item;
+      continue;
+    }
     if (
       item.role === "assistant" &&
       last &&
-      last.role === "assistant" &&
-      isLiveStreamingId(last.id)
+      ((last.role === "assistant" && isLiveStreamingId(last.id)) ||
+        isBrainErrorNotice(last))
     ) {
       next[next.length - 1] = {
         ...item,

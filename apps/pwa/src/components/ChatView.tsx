@@ -2731,7 +2731,14 @@ export function ChatView({
 
             if (m.role === "system") {
               const prevMsg = idx > 0 ? messages[idx - 1] : undefined;
-              const notice = formatSystemNoticeForDisplay(cleanContent, prevMsg?.role);
+              const nextMsg = idx < messages.length - 1 ? messages[idx + 1] : undefined;
+              if (m.id.includes("brain-err-") && nextMsg?.role === "assistant") {
+                return null;
+              }
+              const notice = formatSystemNoticeForDisplay(cleanContent, prevMsg?.role, {
+                isRunning: running,
+                isLast: idx === messages.length - 1
+              });
               if (notice.hidden) {
                 return null;
               }
@@ -2740,7 +2747,14 @@ export function ChatView({
               return (
                 <div key={m.id} className="flex flex-col items-center gap-2 my-1">
                   <div className="max-w-[90%] px-3.5 py-2 rounded-[16px] bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[13px] leading-[19px] text-[var(--label-2)] text-center whitespace-pre-wrap break-words">
-                    {notice.displayText}
+                    {notice.isRetrying ? (
+                      <div className="inline-flex items-center justify-center gap-2">
+                        <ThinkingDots className="text-[var(--ios-orange)] shrink-0" size={5} />
+                        <span>{notice.displayText}</span>
+                      </div>
+                    ) : (
+                      notice.displayText
+                    )}
                     {showRecoveryActions && (
                       <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                         <button

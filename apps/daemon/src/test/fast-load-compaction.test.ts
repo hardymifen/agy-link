@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { TranscriptItem } from "@agy-link/protocol";
-import { BrainWatcher } from "../brain-watcher.js";
+import {
+  BrainWatcher,
+  aggregateTranscriptLines,
+  parseTranscriptLine
+} from "../brain-watcher.js";
 import {
   buildCodexAwareTranscriptWindow,
   compactInitialTranscriptWireItems,
@@ -288,4 +292,126 @@ test("buildCodexAwareTranscriptWindow and mergeCodexItemsIntoHistoryPage preserv
   assert.equal(spanCodexIds.length, 20);
   assert.equal(spanCodexIds[0], "codex-10");
   assert.equal(spanCodexIds[spanCodexIds.length - 1], "codex-29");
+});
+
+test("parseTranscriptLine and aggregateTranscriptLines surface unrecovered ERROR_MESSAGEs, collapse retries, and suppress recovered ones", () => {
+  const errLine1 = JSON.stringify({
+    step_index: 2406,
+    source: "SYSTEM",
+    type: "ERROR_MESSAGE",
+    status: "DONE",
+    error: 'API error (attempt 1): failed to get load code assist response: Post "https://oauth2.googleapis.com/token": context deadline exceeded',
+    created_at: "2026-12-26T03:57:58Z"
+  });
+  const errLine8 = JSON.stringify({
+    step_index: 2413,
+    source: "SYSTEM",
+    type: "ERROR_MESSAGE",
+    status: "DONE",
+    error: 'API error (attempt 8): failed to get load code assist response: Post "https://oauth2.googleapis.com/token": context deadline exceeded',
+    created_at: "2026-12-26T04:06:18Z"
+  });
+
+  // 1) Direct parse reads `obj.error` even when `obj.content` is absent
+  const parsedErr = parseTranscriptLine(errLine1, 1, { convId: "92fb32bc-dae7-449a-b742-b31f9c6bdccb" });
+  assert.ok(parsedErr);
+  assert.equal(parsedErr.role, "system");
+  assert.equal(parsedErr.id, "b-92fb32bc-brain-err-2406-1");
+  assert.match(parsedErr.content, /^模型回复中断：API error \(attempt 1\)/);
+
+  // 2) Unrecovered consecutive retries collapse into ONE deterministic item anchored at the first error ID
+  const unrecovered = aggregateTranscriptLines(
+    [
+      JSON.stringify({ step_index: 2405, type: "USER_INPUT", content: "请发布上线", created_at: "2026-12-26T03:57:48Z" }),
+      errLine1,
+      errLine8
+    ],
+    2405,
+    { convId: "92fb32bc-dae7-449a-b742-b31f9c6bdccb" }
+  );
+  assert.equal(unrecovered.length, 2);
+  assert.equal(unrecovered[0].role, "user");
+  assert.equal(unrecovered[1].role, "system");
+  assert.equal(unrecovered[1].id, "b-92fb32bc-brain-err-2406-2406");
+  assert.match(unrecovered[1].content, /attempt 8/);
+  assert.equal(unrecovered[1].createdAt, "2026-12-26T04:06:18Z");
+
+  // 3) Recovered retries followed by a PLANNER_RESPONSE emit ZERO stale error bubbles
+  const recovered = aggregateTranscriptLines(
+    [
+      JSON.stringify({ step_index: 10, type: "USER_INPUT", content: "检查" }),
+      errLine1,
+      errLine8,
+      JSON.stringify({ step_index: 13, type: "PLANNER_RESPONSE", content: "检查已完成" })
+    ],
+    10
+  );
+  assert.equal(recovered.length, 2);
+  assert.equal(recovered[0].role, "user");
+  assert.equal(recovered[1].role, "assistant");
+  assert.equal(recovered[1].content, "检查已完成");
+
+  // 4) Mid-turn unrecovered error does NOT get consumed as a tool output and appears after partial assistant work
+  const midTurn = aggregateTranscriptLines(
+    [
+      JSON.stringify({ step_index: 20, type: "USER_INPUT", content: "执行发布" }),
+      JSON.stringify({
+        step_index: 21,
+        type: "PLANNER_RESPONSE",
+        content: "正在检查状态",
+        tool_calls: [{ id: "tc-1", name: "run_command", args: { CommandLine: "echo ok" } }]
+      }),
+      errLine8
+    ],
+    20
+  );
+  assert.equal(midTurn.length, 3);
+  assert.equal(midTurn[1].role, "assistant");
+  assert.equal(midTurn[1].toolCalls?.[0]?.output, undefined);
+  assert.equal(midTurn[2].role, "system");
+  assert.ok(midTurn[2].id.includes("brain-err-"));
+
+  // 5) Failed turn followed later by user typing "继续" keeps the failure notice between the two user turns
+  const continued = aggregateTranscriptLines(
+    [
+      JSON.stringify({ step_index: 2405, type: "USER_INPUT", content: "请发布上线" }),
+      errLine1,
+      errLine8,
+      JSON.stringify({ step_index: 2415, type: "USER_INPUT", content: "继续" }),
+      JSON.stringify({ step_index: 2417, type: "PLANNER_RESPONSE", content: "已继续发布" })
+    ],
+    2405
+  );
+  assert.deepEqual(
+    continued.map((m) => m.role),
+    ["user", "system", "user", "assistant"]
+  );
+});
+
+test("BrainWatcher resolves sibling antigravity-cli brain dir for artifacts and overview", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cli-art-"));
+  try {
+    const mainBrain = path.join(tmp, "antigravity", "brain");
+    const cliBrain = path.join(tmp, "antigravity-cli", "brain");
+    const convId = "33333333-4444-5555-8666-777777777777";
+    const convRoot = path.join(cliBrain, convId);
+    const logsDir = path.join(convRoot, ".system_generated", "logs");
+    fs.mkdirSync(mainBrain, { recursive: true });
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, "transcript.jsonl"),
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "hi cli" }) + "\n",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(convRoot, "plan.md"), "# CLI Plan\n", "utf8");
+
+    const bw = new BrainWatcher(mainBrain);
+    const arts = bw.listArtifacts(convId);
+    assert.equal(arts.length, 1);
+    assert.equal(arts[0].name, "plan.md");
+    const content = bw.readArtifact(convId, "plan.md");
+    assert.match(content.content, /CLI Plan/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
