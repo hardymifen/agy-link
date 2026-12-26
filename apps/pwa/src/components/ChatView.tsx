@@ -1,3 +1,4 @@
+import { LinkRoute } from "./LinkRoute";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AudioTranscribeResult,
@@ -2106,16 +2107,17 @@ export function ChatView({
                       : "bg-[var(--ios-gray)]"
                 }`}
               />
-              <span className="truncate">
+              <span className="truncate max-w-[24vw]">
                 {activeDevice.deviceName}{" "}
                 {linkRevoked
                   ? "已取消配对"
                   : !relayConnected
                     ? "连接中"
                     : deviceOnline
-                      ? "在线"
+                      ? ""
                       : "离线"}
               </span>
+              {!linkRevoked && relayConnected && deviceOnline && <LinkRoute client={client} />}
             </>
           ) : (
             <span>未绑定电脑</span>

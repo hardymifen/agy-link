@@ -1,3 +1,4 @@
+import { RouteMeter, routeProtocols } from "./route-meter";
 import {
   SecureSession,
   computeHelloProof,
@@ -127,6 +128,8 @@ const WS_CLOSE_SUPERSEDED = 4009;
 const LINK_SILENCE_LIMIT_MS = 45_000;
 
 export class AgyLinkClient {
+  readonly routeMeter = new RouteMeter();
+  private retryPlain = false;
   private ws: WebSocket | null = null;
   private connected = false;
   private uiConnected = false;
@@ -452,7 +455,12 @@ export class AgyLinkClient {
       return;
     }
 
-    const ws = new WebSocket(getRelayWsUrl());
+    const url = getRelayWsUrl();
+    // Leave installations without this gateway alone. A failed negotiation
+    // retries without hints, so route display can never block a connection.
+    const tag = !this.retryPlain && url.endsWith(".ts.net:10000/agy/ws");
+    const ws = tag ? new WebSocket(url, routeProtocols) : new WebSocket(url);
+    this.retryPlain = tag;
     this.ws = ws;
 
     ws.onopen = () => {
@@ -465,6 +473,8 @@ export class AgyLinkClient {
         return;
       }
       this.connected = true;
+      this.retryPlain = false;
+      this.routeMeter.open(ws.protocol);
       this.clearOfflineGraceTimer();
       if (!this.uiConnected) {
         this.uiConnected = true;
@@ -481,7 +491,7 @@ export class AgyLinkClient {
       this.pingTimer = window.setInterval(() => {
         if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
         try {
-          ws.send(JSON.stringify({ kind: "control", type: "ping", ts: Date.now() }));
+          this.sendPing(ws);
           this.schedulePingTimeout(ws);
         } catch {
           this.forceReconnect();
@@ -497,6 +507,7 @@ export class AgyLinkClient {
     };
 
     ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
       if (ev?.code === WS_CLOSE_SUPERSEDED) {
         // Another tab/window using the same browser client identity took the slot.
         // Pause automatic 250ms reconnect loop until this tab becomes active again.
@@ -529,6 +540,7 @@ export class AgyLinkClient {
     this.rejectAllPendingRpc("客户端已关闭");
     const cur = this.ws;
     this.ws = null;
+    this.routeMeter.close();
     this.connected = false;
     this.uiConnected = false;
     try {
@@ -597,7 +609,7 @@ export class AgyLinkClient {
     }
 
     try {
-      ws.send(JSON.stringify({ kind: "control", type: "ping", ts: Date.now() }));
+      this.sendPing(ws);
     } catch {
       this.forceReconnect();
       return this.waitForOpen(openWaitMs);
@@ -705,6 +717,11 @@ export class AgyLinkClient {
       window.clearTimeout(this.stallWatchdogTimer);
       this.stallWatchdogTimer = null;
     }
+  }
+
+  private sendPing(ws: WebSocket): void {
+    this.routeMeter.ping(performance.now());
+    ws.send(JSON.stringify({ kind: "control", type: "ping", ts: Date.now() }));
   }
 
   private schedulePingTimeout(ws: WebSocket): void {
@@ -963,6 +980,7 @@ export class AgyLinkClient {
   private handleSocketDown(ws: WebSocket, shouldScheduleReconnect: boolean): void {
     if (this.ws !== ws) return;
     this.ws = null;
+    this.routeMeter.close();
     this.connected = false;
     this.helloSentOn = null;
     this.challenge = null;
@@ -1025,6 +1043,7 @@ export class AgyLinkClient {
     );
     if (this.helloSentOn === ws) return;
     this.helloSentOn = ws;
+    try { this.sendPing(ws); } catch { this.forceReconnect(); return; }
     if (this.helloFallbackTimer) {
       window.clearTimeout(this.helloFallbackTimer);
       this.helloFallbackTimer = null;
@@ -1312,6 +1331,7 @@ export class AgyLinkClient {
 
     if (msg.kind === "control") {
       if (msg.type === "pong") {
+        this.routeMeter.pong(performance.now());
         return;
       }
       if (msg.type === "hello.challenge") {

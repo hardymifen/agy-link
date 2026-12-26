@@ -1,3 +1,4 @@
+import { LinkRoute } from "./LinkRoute";
 import { useEffect, useState, type ReactNode } from "react";
 import type { DeviceInfo, ModelUsageReport, NotifierConfig } from "@agy-link/protocol";
 import {
@@ -521,7 +522,8 @@ export function DevicesView({
         </div>
       )}
       <div>
-        中继服务：{relayConnected ? "已连接，仅转发端到端密文" : "重连中…"}
+        连接线路：{relayConnected ? <LinkRoute client={client} detail /> : "重连中…"}
+        <div>中继仅转发端到端密文</div>
       </div>
     </div>
   );
