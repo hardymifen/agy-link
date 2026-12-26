@@ -298,10 +298,43 @@ function touchMemSession(entry: CachedSessionEntry): void {
   }
 }
 
+let idbOpenTimeoutMs = 2500;
+let idbReadTimeoutMs = 2500;
+
+export function __setCacheIdbTimeoutsForTests(openMs: number, readMs: number): void {
+  idbOpenTimeoutMs = openMs;
+  idbReadTimeoutMs = readMs;
+}
+
 function openCacheDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+  const pending: Promise<IDBDatabase | null> = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const clearIfCurrent = () => {
+      if (dbPromise === pending) {
+        dbPromise = null;
+      }
+    };
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) {
+        if (db) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (!db) clearIfCurrent();
+      resolve(db);
+    };
+    const timer = setTimeout(() => {
+      finish(null);
+    }, idbOpenTimeoutMs);
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -321,30 +354,56 @@ function openCacheDb(): Promise<IDBDatabase | null> {
       };
       req.onsuccess = () => {
         const db = req.result;
+        if (settled) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         db.onclose = () => {
-          dbPromise = null;
+          clearIfCurrent();
         };
-        resolve(db);
+        finish(db);
       };
       req.onerror = () => {
-        dbPromise = null;
-        resolve(null);
+        finish(null);
       };
       req.onblocked = () => {
-        resolve(null);
+        finish(null);
       };
     } catch {
-      dbPromise = null;
-      resolve(null);
+      finish(null);
     }
   });
-  return dbPromise;
+  dbPromise = pending;
+  return pending;
 }
 
-function idbReq<T>(req: IDBRequest<T>): Promise<T> {
+function idbReq<T>(req: IDBRequest<T>, timeoutMs?: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    let settled = false;
+    const timer =
+      timeoutMs && timeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error("IndexedDB request timed out"));
+          }, timeoutMs)
+        : null;
+    req.onsuccess = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      reject(req.error);
+    };
   });
 }
 
@@ -376,6 +435,9 @@ export function getSessionCacheStats() {
 
 export function __resetSessionCacheForTests(): void {
   clearSessionFlushTimers();
+  dbPromise = null;
+  idbOpenTimeoutMs = 2500;
+  idbReadTimeoutMs = 2500;
   memSessions.clear();
   memDevices.clear();
   memSessionWriteSeq.clear();
@@ -578,7 +640,8 @@ export async function getCachedSession(
   try {
     const tx = db.transaction(STORE_SESSIONS, "readonly");
     const entry = await idbReq<CachedSessionEntry | undefined>(
-      tx.objectStore(STORE_SESSIONS).get(key)
+      tx.objectStore(STORE_SESSIONS).get(key),
+      idbReadTimeoutMs
     );
     const existingL1 = memSessions.get(key);
     if ((memSessionWriteSeq.get(key) ?? 0) !== seqBefore) {
@@ -685,7 +748,8 @@ export async function getCachedDevice(
   try {
     const tx = db.transaction(STORE_DEVICES, "readonly");
     const snap = await idbReq<CachedDeviceSnapshot | undefined>(
-      tx.objectStore(STORE_DEVICES).get(deviceId)
+      tx.objectStore(STORE_DEVICES).get(deviceId),
+      idbReadTimeoutMs
     );
     if (snap?.lastSessionId && !loadLastSessionIdSync(deviceId)) {
       saveLastSessionIdSync(deviceId, snap.lastSessionId);

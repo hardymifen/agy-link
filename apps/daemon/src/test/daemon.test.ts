@@ -2665,3 +2665,72 @@ test("the daemon announces gzip and compresses only for phones that announced it
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("stale peer.offline arriving during an RPC still delivers direct rpc.res while suppressing broadcasts", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-peer-offline-race-"));
+  const clientKp = await generateIdentityKeyPair();
+  const clientId = "phone-race";
+  const runtime = new DaemonRuntime(path.join(tmp, "home"));
+  try {
+    const info = await runtime.start({ disableAcp: true });
+    const priv = runtime as unknown as {
+      identity: { pairedClients: unknown[] };
+      ws: { readyState: number } | null;
+      handleWsMessage: (text: string) => Promise<void>;
+      dispatchRpc: (method: string) => Promise<unknown>;
+      broadcastEvent: (event: string, data: unknown) => Promise<void>;
+      sendRoutedEnvelope: (cid: string, env: EncryptedEnvelope) => boolean;
+    };
+    priv.identity.pairedClients.push({
+      clientId,
+      clientName: "iPhone",
+      publicJwk: clientKp.publicJwk,
+      pairedAt: new Date().toISOString()
+    });
+    const peer = await openTestSession(runtime, info.deviceId, clientId, clientKp);
+    priv.ws = { readyState: 1 };
+
+    const outbox: EncryptedEnvelope[] = [];
+    priv.sendRoutedEnvelope = (_cid, env) => {
+      outbox.push(env);
+      return true;
+    };
+
+    // Simulate a delayed peer.offline notice arriving while the daemon is still executing the RPC
+    priv.dispatchRpc = async (method) => {
+      assert.equal(method, "brain.watch");
+      await priv.handleWsMessage(
+        JSON.stringify({ kind: "control", type: "peer.offline", clientId, ts: Date.now() })
+      );
+      return { items: [{ id: "m1", role: "assistant", content: "ok" }] };
+    };
+
+    const reqFrame = await peer.frame({
+      kind: "rpc.req",
+      reqId: "req-race-1",
+      method: "brain.watch",
+      params: { sessionId: "s1" }
+    });
+    await priv.handleWsMessage(reqFrame);
+
+    // Direct rpc.res reply MUST still be delivered despite the racing peer.offline
+    assert.equal(outbox.length, 1);
+    const decrypted = await peer.session.open<{
+      kind: string;
+      reqId: string;
+      ok: boolean;
+      result: { items: Array<{ content: string }> };
+    }>(outbox[0]);
+    assert.equal(decrypted.kind, "rpc.res");
+    assert.equal(decrypted.reqId, "req-race-1");
+    assert.equal(decrypted.ok, true);
+    assert.equal(decrypted.result.items[0]?.content, "ok");
+
+    // Unsolicited broadcasts (without viaSid) remain suppressed while client is marked offline
+    await priv.broadcastEvent("sessions.changed", { ts: Date.now() });
+    assert.equal(outbox.length, 1);
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   FAST_WATCH_MAX_TURNS,
+  computeChatBootHydrating,
   fastSessionLoadParams,
   fastWatchParams,
   isCachedSessionFresh
@@ -22,7 +23,10 @@ import {
 } from "../src/store/load-metrics.ts";
 import {
   __resetSessionCacheForTests,
+  __setCacheIdbTimeoutsForTests,
   flushCachedSessions,
+  getCachedDevice,
+  getCachedSession,
   getCachedSessionSync,
   getSessionCacheStats,
   saveCachedSession
@@ -325,4 +329,131 @@ test("isCachedSessionFresh blocks serving stale caches ending in an unanswered u
   assert.equal(isCachedSessionFresh({ ...base, hasConfig: false }), false);
   assert.equal(isCachedSessionFresh({ ...base, cachedUpdatedAt: "2026-12-25T11:59:00.000Z" }), false);
   assert.equal(isCachedSessionFresh({ ...base, messages: [] }), false);
+});
+
+test("computeChatBootHydrating exits skeleton once active session settles or errors even if device list sync is slow", () => {
+  const base = {
+    hasActiveDevice: true,
+    activeSessionId: "s-1",
+    hydratingCache: false,
+    initialDeviceSynced: false,
+    activeRevoked: false,
+    hasDraftTarget: false,
+    loadingSession: true,
+    sessionLoadError: null as string | null,
+    serverConfirmedForActive: false
+  };
+  assert.equal(computeChatBootHydrating(base), true);
+  // Error surfaced for active session -> exit skeleton immediately so user sees retry card
+  assert.equal(
+    computeChatBootHydrating({
+      ...base,
+      loadingSession: false,
+      hydratingCache: true,
+      sessionLoadError: "连接已中断，结果待确认，请刷新核对后再重试"
+    }),
+    false
+  );
+  // Confirmed empty by server -> exit skeleton immediately even before session.list finishes
+  assert.equal(
+    computeChatBootHydrating({
+      ...base,
+      loadingSession: false,
+      hydratingCache: true,
+      serverConfirmedForActive: true
+    }),
+    false
+  );
+  // Draft target or revoked device never trapped on boot skeleton
+  assert.equal(computeChatBootHydrating({ ...base, hasDraftTarget: true }), false);
+  assert.equal(computeChatBootHydrating({ ...base, activeRevoked: true }), false);
+});
+
+test("session-cache times out stalled or blocked IndexedDB open/read and recovers on next attempt", async () => {
+  __resetSessionCacheForTests();
+  __setCacheIdbTimeoutsForTests(25, 25);
+  const g = globalThis as Record<string, unknown>;
+  const prevIdb = g.indexedDB;
+  let openCalls = 0;
+  let closedLate = false;
+  try {
+    // 1. Hanging indexedDB.open must time out promptly and NOT poison subsequent opens
+    g.indexedDB = {
+      open: () => {
+        openCalls++;
+        const req: Record<string, unknown> = {};
+        if (openCalls === 1) {
+          // Simulate late onsuccess firing after timeout; must close leaked handle cleanly
+          setTimeout(() => {
+            req.result = { close: () => { closedLate = true; } };
+            if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+          }, 50);
+          return req;
+        }
+        if (openCalls === 2) {
+          // Simulate onblocked; must also clear dbPromise so attempt #3 can succeed
+          queueMicrotask(() => {
+            if (typeof req.onblocked === "function") (req.onblocked as () => void)();
+          });
+          return req;
+        }
+        // Attempt #3 opens cleanly and returns a cached session record
+        queueMicrotask(() => {
+          req.result = {
+            close: () => undefined,
+            onclose: null,
+            transaction: () => ({
+              objectStore: () => ({
+                get: (key: string) => {
+                  const getReq: Record<string, unknown> = {};
+                  if (key === "dev-hang::sess-hang") {
+                    // Never resolves -> must trigger idbReadTimeoutMs
+                    return getReq;
+                  }
+                  queueMicrotask(() => {
+                    getReq.result = {
+                      key,
+                      deviceId: "dev-ok",
+                      sessionId: "sess-ok",
+                      messages: [{ id: "m1", role: "assistant", content: "recovered" }],
+                      config: null,
+                      updatedAt: "2026-12-26T00:00:00.000Z",
+                      savedAt: Date.now()
+                    };
+                    if (typeof getReq.onsuccess === "function") (getReq.onsuccess as () => void)();
+                  });
+                  return getReq;
+                }
+              })
+            })
+          };
+          if (typeof req.onsuccess === "function") (req.onsuccess as () => void)();
+        });
+        return req;
+      }
+    };
+
+    const t0 = Date.now();
+    const first = await getCachedSession("dev-1", "sess-1");
+    assert.equal(first, null);
+    assert.ok(Date.now() - t0 < 500, "hanging IDB open should resolve quickly via timeout");
+
+    const blocked = await getCachedDevice("dev-1");
+    assert.equal(blocked, null);
+
+    // Attempt #3 opens cleanly: hanging store.get times out without hanging caller
+    const hungRead = await getCachedSession("dev-hang", "sess-hang");
+    assert.equal(hungRead, null);
+
+    // And a healthy read on the recovered DB succeeds
+    const recovered = await getCachedSession("dev-ok", "sess-ok");
+    assert.equal(recovered?.messages[0]?.content, "recovered");
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(closedLate, true);
+  } finally {
+    __resetSessionCacheForTests();
+    if (prevIdb === undefined) delete g.indexedDB;
+    else g.indexedDB = prevIdb;
+  }
 });

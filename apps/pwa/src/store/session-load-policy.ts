@@ -65,3 +65,36 @@ export function isCachedSessionFresh(input: CacheFreshnessInput): boolean {
   if (lastMsg?.role === "user") return false;
   return true;
 }
+
+export interface ChatBootHydratingInput {
+  hasActiveDevice: boolean;
+  activeSessionId: string | null;
+  hydratingCache: boolean;
+  initialDeviceSynced: boolean;
+  activeRevoked: boolean;
+  hasDraftTarget: boolean;
+  loadingSession: boolean;
+  sessionLoadError: string | null;
+  serverConfirmedForActive: boolean;
+}
+
+/**
+ * Returns true while ChatView should hold the cold-boot skeleton before showing
+ * an empty/retry card. Once the active session itself has already settled (either
+ * confirmed empty by the server or surfaced an explicit load error), never trap
+ * ChatView behind an unrelated slow/unfinished device list sync or cache read.
+ */
+export function computeChatBootHydrating(input: ChatBootHydratingInput): boolean {
+  const activeSessionSettled =
+    Boolean(input.activeSessionId) &&
+    !input.loadingSession &&
+    (Boolean(input.sessionLoadError) || input.serverConfirmedForActive);
+  if (activeSessionSettled) return false;
+  return (
+    input.hydratingCache ||
+    (input.hasActiveDevice &&
+      !input.initialDeviceSynced &&
+      !input.activeRevoked &&
+      !input.hasDraftTarget)
+  );
+}

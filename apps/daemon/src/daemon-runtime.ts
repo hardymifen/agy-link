@@ -2280,7 +2280,8 @@ export class DaemonRuntime {
       return Promise.resolve();
     }
     const entry = this.clientSessions.get(clientId);
-    if (!entry || !entry.online) return Promise.resolve();
+    const isDirectReply = Boolean(viaSid);
+    if (!entry || (!isDirectReply && !entry.online)) return Promise.resolve();
     const prevQueue = this.sendQueues.get(clientId) ?? Promise.resolve();
     const nextTask = prevQueue
       .catch(() => undefined)
@@ -2288,7 +2289,7 @@ export class DaemonRuntime {
         if ((this.clientAuthGen.get(clientId) ?? 0) !== enqueuedGen) return;
         if (!this.identity.pairedClients.some((c) => c.clientId === clientId)) return;
         const live = this.clientSessions.get(clientId);
-        if (!live || !live.online) return;
+        if (!live || (!isDirectReply && !live.online)) return;
         const session = (viaSid ? live.bySid.get(viaSid) : undefined) ?? live.current;
         if (!session) return;
         const envelope = await session.seal(payload);

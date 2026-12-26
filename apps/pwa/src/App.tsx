@@ -118,6 +118,7 @@ import {
   syncSessionsRunningForAutoDrain
 } from "./store/session-cache";
 import {
+  computeChatBootHydrating,
   fastSessionLoadParams,
   fastWatchParams,
   isCachedSessionFresh
@@ -539,6 +540,7 @@ export function App() {
   } | null>(null);
   const resyncInFlightByKeyRef = useRef<Set<string>>(new Set());
   const pendingResyncByKeyRef = useRef<Set<string>>(new Set());
+  const coldLoadInFlightByKeyRef = useRef<Set<string>>(new Set());
   const latestChunkRevByKeyRef = useRef<Map<string, number>>(new Map());
   const pendingDeepLinkRef = useRef<{ deviceId?: string; sessionId?: string } | null>(
     null
@@ -559,6 +561,10 @@ export function App() {
   sessionConfigRef.current = sessionConfig;
   const configUpdateSeqRef = useRef(0);
   const pwaUpdate = usePwaUpdate();
+  const clientRef = useRef<AgyLinkClient | null>(null);
+  clientRef.current = client;
+  const initialDeviceSyncedRef = useRef(false);
+  initialDeviceSyncedRef.current = initialDeviceSynced;
   const loadingSessionRef = useRef(false);
   loadingSessionRef.current = loadingSession;
   const draftTargetRef = useRef(draftTarget);
@@ -572,6 +578,29 @@ export function App() {
   const eventHandlerRef = useRef<
     (devId: string, event: string, data: unknown) => void
   >(() => undefined);
+  const reconnectHandlerRef = useRef<() => void>(() => undefined);
+  const revalidateSessionRef = useRef<
+    (
+      devId: string,
+      sessionId: string,
+      summary: SessionSummary | undefined,
+      loadSeq: number
+    ) => Promise<void>
+  >(async () => undefined);
+  const resumeHandlerRef = useRef<(fromFocus?: boolean) => Promise<void>>(
+    async () => undefined
+  );
+  const flushActiveSessionRef = useRef<() => void>(() => undefined);
+
+  function updateLoadingSession(next: boolean) {
+    loadingSessionRef.current = next;
+    setLoadingSession(next);
+  }
+
+  function updateInitialDeviceSynced(next: boolean) {
+    initialDeviceSyncedRef.current = next;
+    setInitialDeviceSynced(next);
+  }
 
   const hasUnparsedImagePath = (msgs: TranscriptItem[] | null | undefined) =>
     Boolean(
@@ -703,14 +732,7 @@ export function App() {
           eventHandlerRef.current(devId, event, data);
         });
         cli.onReconnect(() => {
-          const devId = activeDeviceIdRef.current;
-          if (devId) syncPendingApprovals(cli, devId);
-          if (devId && activeOnlineRef.current) {
-            needsActiveSessionResyncRef.current = false;
-            hotReloadActiveSession(devId, { force: true, alsoRefreshList: true });
-          } else {
-            needsActiveSessionResyncRef.current = true;
-          }
+          reconnectHandlerRef.current();
         });
 
         cli.connect();
@@ -1040,7 +1062,7 @@ export function App() {
           online: activeOnlineRef.current
         });
         markLoadStage("cache-rendered", { cacheHit: true }, m.loadId);
-        setLoadingSession(false);
+        updateLoadingSession(false);
         pendingOnlineSyncRef.current = {
           deviceId: devId,
           sessionId: syncLastSid,
@@ -1062,7 +1084,7 @@ export function App() {
           hasReadableMessages: false,
           online: activeOnlineRef.current
         });
-        setLoadingSession(true);
+        updateLoadingSession(true);
         pendingOnlineSyncRef.current = {
           deviceId: devId,
           sessionId: syncLastSid,
@@ -1122,15 +1144,30 @@ export function App() {
           return;
         }
         if (cached && cached.messages.length > 0) {
-          const loadSeq = activateSessionContext({
-            deviceId: devId,
-            sessionId: targetSid,
-            messages: cached.messages,
-            config: cached.config,
-            running: false,
-            hasMoreHistory: cached.hasMoreHistory,
-            oldestLineIdx: cached.oldestLineIdx
-          });
+          // Hydrate cached messages in place if this session is already active on screen,
+          // avoiding bumping sessionLoadSeqRef and aborting an already-in-flight brain.watch.
+          const loadSeq =
+            activeSessionRef.current === targetSid
+              ? (() => {
+                  commitActiveMessages(devId, targetSid, () => cached.messages);
+                  sessionConfigRef.current = cached.config;
+                  setSessionConfig(cached.config);
+                  updateSessionHistoryState(targetSid, {
+                    hasMore: Boolean(cached.hasMoreHistory),
+                    oldestLineIdx: cached.oldestLineIdx ?? 0,
+                    loading: false
+                  });
+                  return sessionLoadSeqRef.current;
+                })()
+              : activateSessionContext({
+                  deviceId: devId,
+                  sessionId: targetSid,
+                  messages: cached.messages,
+                  config: cached.config,
+                  running: false,
+                  hasMoreHistory: cached.hasMoreHistory,
+                  oldestLineIdx: cached.oldestLineIdx
+                });
           dispatchSessionLoad({
             type: "cache-hit",
             deviceId: devId,
@@ -1142,11 +1179,13 @@ export function App() {
             mobileViewRef.current = "chat";
             setMobileView("chat");
           }
-          setLoadingSession(false);
+          updateLoadingSession(false);
           setSyncingSession(false);
-          if (activeOnlineRef.current) {
-            const sum = sessionsRef.current.find((s) => s.sessionId === targetSid);
-            void revalidateSessionInBackground(devId, targetSid, sum, loadSeq);
+          if (clientRef.current && activeOnlineRef.current) {
+            if (!resyncInFlightByKeyRef.current.has(`${devId}::${targetSid}`)) {
+              const sum = sessionsRef.current.find((s) => s.sessionId === targetSid);
+              void revalidateSessionRef.current(devId, targetSid, sum, loadSeq);
+            }
           } else {
             pendingOnlineSyncRef.current = {
               deviceId: devId,
@@ -1167,11 +1206,11 @@ export function App() {
                 });
           mobileViewRef.current = "chat";
           setMobileView("chat");
-          setLoadingSession(true);
-          if (activeOnlineRef.current) {
+          updateLoadingSession(true);
+          if (clientRef.current && activeOnlineRef.current) {
             if (!resyncInFlightByKeyRef.current.has(`${devId}::${targetSid}`)) {
               const sum = sessionsRef.current.find((s) => s.sessionId === targetSid);
-              void revalidateSessionInBackground(devId, targetSid, sum, loadSeq);
+              void revalidateSessionRef.current(devId, targetSid, sum, loadSeq);
             }
           } else {
             pendingOnlineSyncRef.current = {
@@ -1375,6 +1414,7 @@ export function App() {
       immediate: true
     });
   }
+  flushActiveSessionRef.current = flushActiveSessionToCache;
 
   async function revalidateSessionInBackground(
     devId: string,
@@ -1382,7 +1422,8 @@ export function App() {
     summary: SessionSummary | undefined,
     loadSeq: number
   ) {
-    if (!client) return;
+    const cli = clientRef.current;
+    if (!cli) return;
     const resyncKey = `${devId}::${sessionId}`;
     if (resyncInFlightByKeyRef.current.has(resyncKey)) {
       pendingResyncByKeyRef.current.add(resyncKey);
@@ -1414,7 +1455,7 @@ export function App() {
 
       if (!summary || summary.source === "brain") {
         watchedSessionRef.current = sessionId;
-        const res = await client.call<{
+        const res = await cli.call<{
           items: TranscriptItem[];
           config?: SessionConfigState;
           running?: boolean;
@@ -1425,7 +1466,7 @@ export function App() {
         }>(devId, "brain.watch", fastWatchParams(sessionId));
         if (!isStillTarget()) {
           if (res.watchToken) {
-            void client
+            void cli
               .call(devId, "brain.unwatch", { sessionId, watchToken: res.watchToken })
               .catch(() => undefined);
           }
@@ -1449,7 +1490,7 @@ export function App() {
           metricId
         );
       } else {
-        const res = await client.call<{
+        const res = await cli.call<{
           config: SessionConfigState;
           transcript: TranscriptItem[];
           running?: boolean;
@@ -1461,7 +1502,7 @@ export function App() {
         }>(devId, "session.load", fastSessionLoadParams(sessionId, summary.cwd));
         if (!isStillTarget()) {
           if (res.watching && res.watchToken) {
-            void client
+            void cli
               .call(devId, "brain.unwatch", { sessionId, watchToken: res.watchToken })
               .catch(() => undefined);
           }
@@ -1646,18 +1687,19 @@ export function App() {
           );
         } else if (isStillTarget()) {
           setSyncingSession(false);
-          setLoadingSession(false);
+          updateLoadingSession(false);
         } else {
           // Another call bumped loadSeq for the same session without starting its own flight
           // (or its flight already settled); never leave loading/syncing spinners wedged.
           setSyncingSession(false);
           if (messagesRef.current.length > 0 || !activeOnlineRef.current) {
-            setLoadingSession(false);
+            updateLoadingSession(false);
           }
         }
       }
     }
   }
+  revalidateSessionRef.current = revalidateSessionInBackground;
 
   async function fetchModelUsage(
     devId: string,
@@ -1729,16 +1771,27 @@ export function App() {
     overrideDevId?: string,
     opts: { force?: boolean; alsoRefreshList?: boolean } = {}
   ) {
-    if (!client) return;
+    const cli = clientRef.current;
+    if (!cli) return;
     const devId = overrideDevId ?? activeDeviceIdRef.current;
     const sid = activeSessionRef.current;
-    if (!devId || !sid || draftTargetRef.current || loadingSessionRef.current) return;
+    if (!devId || !sid || draftTargetRef.current) return;
     if (!activeOnlineRef.current) return;
+
+    const inFlightKey = `${devId}::${sid}`;
+    const hasActiveFetch =
+      coldLoadInFlightByKeyRef.current.has(inFlightKey) ||
+      resyncInFlightByKeyRef.current.has(inFlightKey);
+    if (hasActiveFetch || (!opts.force && loadingSessionRef.current)) return;
 
     const now = Date.now();
     if (!opts.force && now - lastHotReloadAtRef.current < 800) return;
     lastHotReloadAtRef.current = now;
 
+    if (messagesRef.current.length === 0) {
+      setSessionLoadError(null);
+      updateLoadingSession(true);
+    }
     const summary = sessionsRef.current.find((s) => s.sessionId === sid);
     void revalidateSessionInBackground(
       devId,
@@ -1789,55 +1842,57 @@ export function App() {
     activeSession?.running
   ]);
 
+  resumeHandlerRef.current = async (fromFocus = false) => {
+    const cli = clientRef.current;
+    if (!cli) return;
+    const now = Date.now();
+    // Skip redundant ping probes right after initial cold-boot socket creation so slow tunnels aren't torn down
+    if (now - clientCreatedAtRef.current < 4000 && !needsActiveSessionResyncRef.current) {
+      return;
+    }
+    if (now - lastResumeAtRef.current < (fromFocus ? 1500 : 600)) return;
+    lastResumeAtRef.current = now;
+
+    const alive = await cli.ensureAliveAndResume(4500);
+    if (!alive) {
+      needsActiveSessionResyncRef.current = true;
+      return;
+    }
+
+    const devId = activeDeviceIdRef.current;
+    if (alive && activeOnlineRef.current && devId) {
+      needsActiveSessionResyncRef.current = false;
+      hotReloadActiveSession(devId, { force: true, alsoRefreshList: false });
+      void refreshDeviceData(devId, { resyncActiveSession: false });
+      setOverviewDirtyPulse((v) => v + 1);
+    }
+  };
+
   // Foreground resume & network recovery handler: verifies WebSocket liveness (killing zombie sockets)
   // and immediately hot-reloads the active conversation in parallel with device state refresh.
   useEffect(() => {
     if (!client) return;
 
-    const triggerResume = async (fromFocus = false) => {
-      const now = Date.now();
-      // Skip redundant ping probes right after initial cold-boot socket creation so slow tunnels aren't torn down
-      if (now - clientCreatedAtRef.current < 4000 && !needsActiveSessionResyncRef.current) {
-        return;
-      }
-      if (now - lastResumeAtRef.current < (fromFocus ? 1500 : 600)) return;
-      lastResumeAtRef.current = now;
-
-      const alive = await client.ensureAliveAndResume(4500);
-      if (!alive) {
-        needsActiveSessionResyncRef.current = true;
-        return;
-      }
-
-      const devId = activeDeviceIdRef.current;
-      if (alive && activeOnlineRef.current && devId) {
-        needsActiveSessionResyncRef.current = false;
-        hotReloadActiveSession(devId, { force: true, alsoRefreshList: false });
-        void refreshDeviceData(devId, { resyncActiveSession: false });
-        setOverviewDirtyPulse((v) => v + 1);
-      }
-    };
-
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         needsActiveSessionResyncRef.current = true;
-        flushActiveSessionToCache();
+        flushActiveSessionRef.current();
       } else if (document.visibilityState === "visible") {
-        void triggerResume(false);
+        void resumeHandlerRef.current(false);
       }
     };
 
     const onPageShow = () => {
-      void triggerResume(false);
+      void resumeHandlerRef.current(false);
     };
 
     const onOnline = () => {
       needsActiveSessionResyncRef.current = true;
-      void triggerResume(false);
+      void resumeHandlerRef.current(false);
     };
 
     const onFocus = () => {
-      void triggerResume(!needsActiveSessionResyncRef.current);
+      void resumeHandlerRef.current(!needsActiveSessionResyncRef.current);
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -1912,13 +1967,16 @@ export function App() {
     devId: string,
     opts: { forceUsage?: boolean; resyncActiveSession?: boolean } = {}
   ) {
-    if (!client) return;
+    const cli = clientRef.current;
+    if (!cli) return;
     const reqSeq = ++deviceRefreshSeqRef.current;
     const infoSeq = ++deviceInfoReqSeqRef.current;
     const skSeq = ++skillsReqSeqRef.current;
     const slSeq = ++sessionListReqSeqRef.current;
+    const slFlight = { dirty: false };
+    sessionListInFlightRef.current.set(devId, slFlight);
     setLoadingSessions(true);
-    syncPendingApprovals(client, devId);
+    syncPendingApprovals(cli, devId);
 
     // 1. Fire active or restorable conversation sync immediately (never blocked by device.info/skills/session.list)
     const savedLastSid = loadLastSessionIdSync(devId);
@@ -1965,7 +2023,7 @@ export function App() {
       needsActiveSessionResyncRef.current = false;
       triggeredEarlyResync = true;
       const cachedSummary = sessionsRef.current.find((s) => s.sessionId === earlySid);
-      setLoadingSession(true);
+      updateLoadingSession(true);
       void revalidateSessionInBackground(
         devId,
         earlySid,
@@ -1975,7 +2033,7 @@ export function App() {
     }
 
     // 2. Fire device.info independently with its own request sequence (never blocks chat or session.list)
-    void client
+    void cli
       .call<DeviceInfo>(devId, "device.info")
       .then((info) => {
         if (deviceInfoReqSeqRef.current !== infoSeq || activeDeviceIdRef.current !== devId) {
@@ -2002,7 +2060,7 @@ export function App() {
 
     // 3. Fire skills.list independently with its own request sequence (never blocks chat or session.list)
     const skillCwd = activeProjectDirRef.current;
-    void client
+    void cli
       .call<{ skills: SlashCommandItem[] }>(
         devId,
         "skills.list",
@@ -2019,7 +2077,7 @@ export function App() {
 
     // 4. Only await session.list to reconcile list & discover restorable session when none is active
     try {
-      const slValue = await client.call<{ sessions: SessionSummary[] }>(devId, "session.list");
+      const slValue = await cli.call<{ sessions: SessionSummary[] }>(devId, "session.list");
       if (
         deviceRefreshSeqRef.current !== reqSeq ||
         activeDeviceIdRef.current !== devId
@@ -2115,7 +2173,7 @@ export function App() {
             hasConfig: sessionConfigRef.current !== null
           });
         if (isFresh) {
-          setLoadingSession(false);
+          updateLoadingSession(false);
           dispatchSessionLoad({
             type: "sync-succeeded",
             deviceId: devId,
@@ -2126,7 +2184,7 @@ export function App() {
           void startBackgroundWatch(devId, pending.sessionId, sessionLoadSeqRef.current);
         } else {
           if (messagesRef.current.length === 0) {
-            setLoadingSession(true);
+            updateLoadingSession(true);
           }
           void revalidateSessionInBackground(
             devId,
@@ -2139,7 +2197,7 @@ export function App() {
         needsActiveSessionResyncRef.current = false;
         const freshSummary = fetchedList.find((s) => s.sessionId === curSid);
         if (messagesRef.current.length === 0) {
-          setLoadingSession(true);
+          updateLoadingSession(true);
         }
         void revalidateSessionInBackground(
           devId,
@@ -2159,18 +2217,25 @@ export function App() {
       }
       showToast(err instanceof Error ? err.message : "同步会话列表失败");
     } finally {
+      if (sessionListInFlightRef.current.get(devId) === slFlight) {
+        sessionListInFlightRef.current.delete(devId);
+      }
       if (
         sessionListReqSeqRef.current === slSeq &&
         activeDeviceIdRef.current === devId
       ) {
         setLoadingSessions(false);
-        setInitialDeviceSynced(true);
+        updateInitialDeviceSynced(true);
+      }
+      if (slFlight.dirty && activeDeviceIdRef.current === devId && activeOnlineRef.current) {
+        window.setTimeout(() => refreshSessionsOnly(devId), 0);
       }
     }
   }
 
   function refreshSessionsOnly(devId: string) {
-    if (!client) return;
+    const cli = clientRef.current;
+    if (!cli) return;
     // One list request per computer at a time. Change notifications that arrive while one is
     // in flight are folded into a single follow-up request instead of piling up.
     const inFlight = sessionListInFlightRef.current.get(devId);
@@ -2181,7 +2246,7 @@ export function App() {
     const flight = { dirty: false };
     sessionListInFlightRef.current.set(devId, flight);
     const slSeq = ++sessionListReqSeqRef.current;
-    void client
+    void cli
       .call<{ sessions: SessionSummary[] }>(devId, "session.list")
       .finally(() => {
         if (sessionListInFlightRef.current.get(devId) === flight) {
@@ -2243,7 +2308,7 @@ export function App() {
               // from a cached list). If the computer took our snapshot after this entry's
               // `updatedAt`, the change is already on screen: remember the new stamp and do
               // not load the whole conversation a second time.
-              const snapAt = client.getSnapshotServerTime(devId, curSid);
+              const snapAt = cli.getSnapshotServerTime(devId, curSid);
               const freshMs = freshSummary.updatedAt ? Date.parse(freshSummary.updatedAt) : NaN;
               const coveredBySnapshot =
                 snapAt !== undefined && Number.isFinite(freshMs) && freshMs <= snapAt - 1500;
@@ -2282,8 +2347,35 @@ export function App() {
           }
         }
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (
+          activeDeviceIdRef.current === devId &&
+          sessionListReqSeqRef.current === slSeq
+        ) {
+          setLoadingSessions(false);
+          updateInitialDeviceSynced(true);
+        }
+      });
   }
+
+  reconnectHandlerRef.current = () => {
+    const cli = clientRef.current;
+    const devId = activeDeviceIdRef.current;
+    if (cli && devId) syncPendingApprovals(cli, devId);
+    if (devId && activeOnlineRef.current) {
+      needsActiveSessionResyncRef.current = false;
+      if (activeSessionRef.current && !draftTargetRef.current) {
+        hotReloadActiveSession(devId, { force: true, alsoRefreshList: true });
+      } else if (!initialDeviceSyncedRef.current) {
+        void refreshDeviceData(devId);
+      } else {
+        refreshSessionsOnly(devId);
+      }
+    } else {
+      needsActiveSessionResyncRef.current = true;
+    }
+  };
 
   function refreshActiveOverview(devId: string, sid: string) {
     if (!client || !devId || !sid) return;
@@ -2774,7 +2866,6 @@ export function App() {
       sessionLoadSeqRef.current++;
       contextEpochRef.current++;
     }
-    deviceRefreshSeqRef.current++;
     gitDiffReqSeq.current++;
     fileReqSeqMap.current = {};
     if (!preserveSeq) {
@@ -2830,11 +2921,12 @@ export function App() {
         .catch(() => undefined);
       watchedSessionRef.current = null;
     }
+    deviceRefreshSeqRef.current++;
     setActiveDevId(id);
     setActiveDeviceId(id);
-    setInitialDeviceSynced(false);
+    updateInitialDeviceSynced(false);
     setHydratingCache(true);
-    setLoadingSession(false);
+    updateLoadingSession(false);
     setSyncingSession(false);
     setDraftTarget(null);
     setParentSessionReturn(null);
@@ -2876,15 +2968,16 @@ export function App() {
     sessionId: string,
     loadSeq?: number
   ) {
-    if (!client) return;
+    const cli = clientRef.current;
+    if (!cli) return;
     if (watchedSessionRef.current && watchedSessionRef.current !== sessionId) {
-      void client
+      void cli
         .call(devId, "brain.unwatch", { sessionId: watchedSessionRef.current })
         .catch(() => undefined);
     }
     watchedSessionRef.current = sessionId;
     try {
-      const res = await client.call<{
+      const res = await cli.call<{
         items: TranscriptItem[];
         config?: SessionConfigState;
       }>(devId, "brain.watch", { sessionId, skipInitial: true });
@@ -2923,8 +3016,9 @@ export function App() {
   }, [client, activeDevice?.deviceId, activeOnline, activeProjectDir]);
 
   async function handleSelectSession(s: SessionSummary) {
-    if (!client || !activeDevice) return;
-    const devId = activeDevice.deviceId;
+    const cli = clientRef.current;
+    const devId = activeDeviceIdRef.current ?? activeDevice?.deviceId;
+    if (!cli || !devId) return;
     openChatView();
 
     // If re-tapping the currently open session, keep UI instant and silently hot-reload latest
@@ -2942,7 +3036,7 @@ export function App() {
     pendingOnlineSyncRef.current = null;
 
     if (watchedSessionRef.current && watchedSessionRef.current !== s.sessionId) {
-      void client
+      void cli
         .call(devId, "brain.unwatch", { sessionId: watchedSessionRef.current })
         .catch(() => undefined);
       watchedSessionRef.current = null;
@@ -2954,7 +3048,7 @@ export function App() {
     setParentSessionReturn(null);
     setSideQuestionTitle(null);
     draftConfigDirtyRef.current = false;
-    setLoadingSession(false);
+    updateLoadingSession(false);
     setSyncingSession(false);
 
     const loadSeq = activateSessionContext({
@@ -2976,7 +3070,7 @@ export function App() {
       sessionId: s.sessionId,
       generation: loadSeq,
       hasReadableMessages: hasSyncCache,
-      online: activeOnline
+      online: activeOnlineRef.current
     });
     if (hasSyncCache) {
       markLoadStage("cache-rendered", { cacheHit: true }, m.loadId);
@@ -3020,17 +3114,18 @@ export function App() {
     }
 
     const hasCachedMessages = Boolean(cached && cached.messages.length > 0);
+    const isOnlineNow = activeOnlineRef.current;
     if (hasCachedMessages && cached) {
-      setLoadingSession(false);
+      updateLoadingSession(false);
       dispatchSessionLoad({
         type: "cache-hit",
         deviceId: devId,
         sessionId: s.sessionId,
         generation: loadSeq,
-        online: activeOnline
+        online: isOnlineNow
       });
 
-      if (!activeOnline) {
+      if (!isOnlineNow) {
         pendingOnlineSyncRef.current = {
           deviceId: devId,
           sessionId: s.sessionId,
@@ -3083,16 +3178,21 @@ export function App() {
       deviceId: devId,
       sessionId: s.sessionId,
       generation: loadSeq,
-      online: activeOnline
+      online: isOnlineNow
     });
-    if (!activeOnline) {
-      setLoadingSession(false);
+    if (!isOnlineNow) {
+      pendingOnlineSyncRef.current = {
+        deviceId: devId,
+        sessionId: s.sessionId,
+        cachedUpdatedAt: ""
+      };
+      updateLoadingSession(false);
       setSyncingSession(false);
       showToast("设备连接中，暂未缓存该会话");
       return;
     }
 
-    setLoadingSession(true);
+    updateLoadingSession(true);
     setSyncingSession(false);
     markLoadStage("sync-sent", { isSnapshot: true }, m.loadId);
 
@@ -3102,11 +3202,12 @@ export function App() {
       activeSessionRef.current === s.sessionId;
     const revKey = `${devId}::${s.sessionId}`;
     const revBeforeCold = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
+    coldLoadInFlightByKeyRef.current.add(revKey);
 
     try {
       if (s.source === "brain") {
         watchedSessionRef.current = s.sessionId;
-        const res = await client.call<{
+        const res = await cli.call<{
           items: TranscriptItem[];
           config?: SessionConfigState;
           running?: boolean;
@@ -3121,7 +3222,7 @@ export function App() {
         );
         if (!isStillSelected()) {
           if (res.watchToken) {
-            void client
+            void cli
               .call(devId, "brain.unwatch", {
                 sessionId: s.sessionId,
                 watchToken: res.watchToken
@@ -3180,7 +3281,7 @@ export function App() {
           at: Date.now()
         };
       } else {
-        const res = await client.call<{
+        const res = await cli.call<{
           config: SessionConfigState;
           transcript: TranscriptItem[];
           running?: boolean;
@@ -3192,7 +3293,7 @@ export function App() {
         }>(devId, "session.load", fastSessionLoadParams(s.sessionId, s.cwd));
         if (!isStillSelected()) {
           if (res.watching && res.watchToken) {
-            void client
+            void cli
               .call(devId, "brain.unwatch", {
                 sessionId: s.sessionId,
                 watchToken: res.watchToken
@@ -3260,7 +3361,7 @@ export function App() {
       if (!isStillSelected()) return;
       try {
         watchedSessionRef.current = s.sessionId;
-        const res = await client.call<{
+        const res = await cli.call<{
           items: TranscriptItem[];
           config?: SessionConfigState;
           hasMoreHistory?: boolean;
@@ -3333,8 +3434,9 @@ export function App() {
         showToast(err instanceof Error ? err.message : "加载会话失败");
       }
     } finally {
+      coldLoadInFlightByKeyRef.current.delete(revKey);
       if (sessionLoadSeqRef.current === loadSeq) {
-        setLoadingSession(false);
+        updateLoadingSession(false);
       }
     }
   }
@@ -3366,7 +3468,7 @@ export function App() {
         ? sessionConfigRef.current.availableCommands
         : skillsRef.current
     );
-    setLoadingSession(false);
+    updateLoadingSession(false);
     setSyncingSession(false);
     setDraftTarget({ cwd, projectId, projectName });
     setParentSessionReturn(null);
@@ -4135,7 +4237,7 @@ export function App() {
         persistLastMobileView("list");
         setMobileView("list");
         pendingOnlineSyncRef.current = null;
-        setLoadingSession(false);
+        updateLoadingSession(false);
         setSyncingSession(false);
         setParentSessionReturn(null);
         setSideQuestionTitle(null);
@@ -4446,6 +4548,7 @@ export function App() {
       return next;
     });
     if (activeDeviceId === deviceId) {
+      deviceRefreshSeqRef.current++;
       resetWorkspaceAndInspector();
       setActiveDevId(null);
       setActiveDeviceId(null);
@@ -4703,7 +4806,7 @@ export function App() {
       setParentSessionReturn(prevParent);
     }
     setSideQuestionTitle({ sessionId, title });
-    setLoadingSession(false);
+    updateLoadingSession(false);
     setSyncingSession(hasSyncCache);
 
     const loadSeq = activateSessionContext({
@@ -4740,15 +4843,16 @@ export function App() {
 
     const hasCached = Boolean(cached && cached.messages.length > 0);
     if (hasCached) {
-      setLoadingSession(false);
+      updateLoadingSession(false);
       setSyncingSession(true);
     } else {
-      setLoadingSession(true);
+      updateLoadingSession(true);
       setSyncingSession(false);
     }
 
+    const revKey = `${devId}::${sessionId}`;
+    coldLoadInFlightByKeyRef.current.add(revKey);
     try {
-      const revKey = `${devId}::${sessionId}`;
       const revBeforeSide = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
       watchedSessionRef.current = sessionId;
       const res = await client.call<{
@@ -4831,8 +4935,9 @@ export function App() {
         showToast(err instanceof Error ? err.message : "打开分支对话失败");
       }
     } finally {
+      coldLoadInFlightByKeyRef.current.delete(revKey);
       if (sessionLoadSeqRef.current === loadSeq) {
-        setLoadingSession(false);
+        updateLoadingSession(false);
         setSyncingSession(false);
       }
     }
@@ -5441,9 +5546,18 @@ export function App() {
     loadingSessions ||
     hydratingCache ||
     (Boolean(activeDevice) && !initialDeviceSynced && !activeRevoked);
-  const chatBootHydrating =
-    hydratingCache ||
-    (Boolean(activeDevice) && !initialDeviceSynced && !activeRevoked && !draftTarget);
+  const chatBootHydrating = computeChatBootHydrating({
+    hasActiveDevice: Boolean(activeDevice),
+    activeSessionId,
+    hydratingCache,
+    initialDeviceSynced,
+    activeRevoked,
+    hasDraftTarget: Boolean(draftTarget),
+    loadingSession,
+    sessionLoadError,
+    serverConfirmedForActive:
+      sessionLoadState.sessionId === activeSessionId && sessionLoadState.serverConfirmed
+  });
 
   return (
     <>
@@ -5710,7 +5824,7 @@ export function App() {
               if (activeSession) {
                 void handleSelectSession(activeSession);
               } else if (activeDevice && activeSessionId) {
-                setLoadingSession(true);
+                updateLoadingSession(true);
                 void revalidateSessionInBackground(
                   activeDevice.deviceId,
                   activeSessionId,
