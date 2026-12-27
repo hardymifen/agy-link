@@ -1866,6 +1866,9 @@ export function App() {
       void refreshDeviceData(devId, { resyncActiveSession: false });
       setOverviewDirtyPulse((v) => v + 1);
     }
+    if (alive) {
+      cli.notifyNetworkResume(1500);
+    }
   };
 
   // Foreground resume & network recovery handler: verifies WebSocket liveness (killing zombie sockets)
@@ -1888,6 +1891,7 @@ export function App() {
 
     const onOnline = () => {
       needsActiveSessionResyncRef.current = true;
+      client.notifyNetworkResume(1500);
       void resumeHandlerRef.current(false);
     };
 

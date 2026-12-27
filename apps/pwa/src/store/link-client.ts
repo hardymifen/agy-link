@@ -126,10 +126,17 @@ const WS_CLOSE_SUPERSEDED = 4009;
  * The relay answers a ping every 20 s, so a healthy idle link is never silent for longer.
  */
 const LINK_SILENCE_LIMIT_MS = 45_000;
+const LAN_PROBE_TIMEOUT_MS = 2000;
+const LAN_CHECK_INTERVAL_MS = 45_000;
+const LAN_RESUME_PROBE_DELAYS_MS = [1500, 6000, 15_000];
 
 export class AgyLinkClient {
   readonly routeMeter = new RouteMeter();
   private retryPlain = false;
+  private lanUpgradeTimers = new Set<number>();
+  private lanCheckInterval: number | null = null;
+  private lanProbeInFlight = false;
+  private connChangeCleanup: (() => void) | null = null;
   private ws: WebSocket | null = null;
   private connected = false;
   private uiConnected = false;
@@ -451,6 +458,7 @@ export class AgyLinkClient {
   connect(): void {
     if (this.destroyed) return;
     this.supersededByAnotherTab = false;
+    this.bindConnectionChangeListener();
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -476,6 +484,15 @@ export class AgyLinkClient {
       this.retryPlain = false;
       this.routeMeter.open(ws.protocol);
       this.clearOfflineGraceTimer();
+      if (ws.protocol === routeProtocols[1]) {
+        this.clearLanUpgradeTimers();
+        this.clearLanMonitorInterval();
+      } else if (this.supportsLanGatewayUrl()) {
+        this.ensureLanMonitorInterval();
+        if (this.routeMeter.read()?.route === "unknown") {
+          this.scheduleLanUpgradeChecks(1500);
+        }
+      }
       if (!this.uiConnected) {
         this.uiConnected = true;
         this.emitStatus(true);
@@ -528,6 +545,10 @@ export class AgyLinkClient {
 
   destroy(): void {
     this.destroyed = true;
+    this.clearLanUpgradeTimers();
+    this.clearLanMonitorInterval();
+    this.connChangeCleanup?.();
+    this.connChangeCleanup = null;
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -662,6 +683,118 @@ export class AgyLinkClient {
       if (this.lastInboundAt !== lastSeen) return; // something arrived: the link works
       this.forceReconnect();
     }, Math.max(0, delayMs));
+  }
+
+  /**
+   * Re-probes whether the paired Mac mini LAN gateway is now reachable whenever the client
+   * resumes to foreground or the device switches networks while still riding a public socket.
+   */
+  notifyNetworkResume(initialDelayMs = 1500): void {
+    if (this.destroyed || !this.supportsLanGatewayUrl()) return;
+    if (this.routeMeter.read()?.route === "lan") return;
+    this.scheduleLanUpgradeChecks(initialDelayMs);
+  }
+
+  private supportsLanGatewayUrl(): boolean {
+    return typeof window !== "undefined" && getRelayWsUrl().endsWith(".ts.net:10000/agy/ws");
+  }
+
+  private canAttemptLanUpgrade(): boolean {
+    if (this.destroyed || !this.supportsLanGatewayUrl()) return false;
+    if (typeof fetch !== "function") return false;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+    if (!this.connected || !this.isReady()) return false;
+    const curRoute = this.routeMeter.read()?.route;
+    if (curRoute !== "public" && curRoute !== "unknown") return false;
+    if (this.pendingRpc.size > 0 || this.pendingPairClaim !== null) return false;
+    return true;
+  }
+
+  private async tryUpgradeToLanOnce(): Promise<boolean> {
+    if (this.lanProbeInFlight || !this.canAttemptLanUpgrade()) return false;
+    this.lanProbeInFlight = true;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer =
+      ctrl && typeof window !== "undefined"
+        ? window.setTimeout(() => ctrl.abort(), LAN_PROBE_TIMEOUT_MS)
+        : null;
+    try {
+      const probeUrl = `${getApiUrl("/api/health")}?_lan_probe=${Date.now()}`;
+      const res = await fetch(probeUrl, {
+        cache: "no-store",
+        ...(ctrl ? { signal: ctrl.signal } : {})
+      });
+      if (!res.ok) return false;
+      const routeHeader = res.headers?.get?.("X-Agy-Route") ?? "";
+      if (routeHeader.toLowerCase() !== "lan") return false;
+      if (!this.canAttemptLanUpgrade()) return false;
+      this.clearLanUpgradeTimers();
+      this.forceReconnect();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+      this.lanProbeInFlight = false;
+    }
+  }
+
+  private clearLanUpgradeTimers(): void {
+    if (this.lanUpgradeTimers.size === 0) return;
+    for (const id of this.lanUpgradeTimers) {
+      window.clearTimeout(id);
+    }
+    this.lanUpgradeTimers.clear();
+  }
+
+  private clearLanMonitorInterval(): void {
+    if (this.lanCheckInterval !== null) {
+      window.clearInterval(this.lanCheckInterval);
+      this.lanCheckInterval = null;
+    }
+  }
+
+  private ensureLanMonitorInterval(): void {
+    if (this.lanCheckInterval !== null || this.destroyed || typeof window === "undefined") return;
+    this.lanCheckInterval = window.setInterval(() => {
+      void this.tryUpgradeToLanOnce();
+    }, LAN_CHECK_INTERVAL_MS);
+  }
+
+  private scheduleLanUpgradeChecks(initialDelayMs = 1500): void {
+    if (this.destroyed || typeof window === "undefined") return;
+    this.clearLanUpgradeTimers();
+    const delays = Array.from(
+      new Set([Math.max(0, initialDelayMs), ...LAN_RESUME_PROBE_DELAYS_MS])
+    );
+    for (const delay of delays) {
+      const id = window.setTimeout(() => {
+        this.lanUpgradeTimers.delete(id);
+        void this.tryUpgradeToLanOnce();
+      }, delay);
+      this.lanUpgradeTimers.add(id);
+    }
+  }
+
+  private bindConnectionChangeListener(): void {
+    if (this.connChangeCleanup || typeof navigator === "undefined") return;
+    const navConn = (
+      navigator as unknown as {
+        connection?: {
+          addEventListener?: (t: string, fn: () => void) => void;
+          removeEventListener?: (t: string, fn: () => void) => void;
+        };
+      }
+    ).connection;
+    if (!navConn?.addEventListener) return;
+    const onChange = () => {
+      this.notifyNetworkResume(1500);
+    };
+    navConn.addEventListener("change", onChange);
+    this.connChangeCleanup = () => {
+      navConn.removeEventListener?.("change", onChange);
+    };
   }
 
   private clearOfflineGraceTimer(): void {
