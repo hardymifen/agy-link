@@ -3817,44 +3817,54 @@ export function App() {
       }
 
       const prevSummary = sessionsRef.current.find((s) => s.sessionId === sid);
-      const nextSummary: SessionSummary = prevSummary
-        ? {
-            ...prevSummary,
-            sessionId: nextSid,
-            running: true,
-            unread: false,
-            updatedAt: new Date().toISOString()
-          }
-        : {
-            sessionId: nextSid,
-            cwd: sendTargetCwd,
-            title: currentSummary?.title || text.trim().slice(0, 40) || "对话",
-            updatedAt: new Date().toISOString(),
-            source: "brain",
-            running: true,
-            unread: false,
-            appDataDir: "antigravity",
-            projectId: currentSummary?.projectId,
-            projectName: currentSummary?.projectName,
-            projectPath: currentSummary?.projectPath ?? sendTargetCwd,
-            meta: { ...(currentSummary?.meta ?? { sessionId: nextSid }), sessionId: nextSid }
-          };
+      const isRelayedSide = Boolean(
+        (sideQuestionTitle && sideQuestionTitle.sessionId === sid) ||
+          prevSummary?.meta.isSideQuestion ||
+          currentSummary?.meta.isSideQuestion
+      );
+      if (sideQuestionTitle && sideQuestionTitle.sessionId === sid) {
+        setSideQuestionTitle({ sessionId: nextSid, title: sideQuestionTitle.title });
+      }
+      if (!isRelayedSide) {
+        const nextSummary: SessionSummary = prevSummary
+          ? {
+              ...prevSummary,
+              sessionId: nextSid,
+              running: true,
+              unread: false,
+              updatedAt: new Date().toISOString()
+            }
+          : {
+              sessionId: nextSid,
+              cwd: sendTargetCwd,
+              title: currentSummary?.title || text.trim().slice(0, 40) || "对话",
+              updatedAt: new Date().toISOString(),
+              source: "brain",
+              running: true,
+              unread: false,
+              appDataDir: "antigravity",
+              projectId: currentSummary?.projectId,
+              projectName: currentSummary?.projectName,
+              projectPath: currentSummary?.projectPath ?? sendTargetCwd,
+              meta: { ...(currentSummary?.meta ?? { sessionId: nextSid }), sessionId: nextSid }
+            };
 
-      const nextSessionsList = [
-        nextSummary,
-        ...sessionsRef.current.filter((s) => s.sessionId !== sid && s.sessionId !== nextSid)
-      ];
-      setSessions(nextSessionsList);
-      saveCachedDevice(devId, {
-        lastSessionId: nextSid,
-        sessions: nextSessionsList
-      });
+        const nextSessionsList = [
+          nextSummary,
+          ...sessionsRef.current.filter((s) => s.sessionId !== sid && s.sessionId !== nextSid)
+        ];
+        setSessions(nextSessionsList);
+        saveCachedDevice(devId, {
+          lastSessionId: nextSid,
+          sessions: nextSessionsList
+        });
+      }
       saveCachedSession({
         deviceId: devId,
         sessionId: nextSid,
         messages: relayedMsgs,
         config: promptRes.config ?? sessionConfigRef.current,
-        updatedAt: nextSummary.updatedAt
+        updatedAt: new Date().toISOString()
       });
       void deleteCachedSession(devId, sid);
 

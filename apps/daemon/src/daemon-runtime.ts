@@ -4196,6 +4196,29 @@ export class DaemonRuntime {
             }
           }
 
+          if (
+            !alreadyStartedLocally &&
+            (text.trim().length > 0 || images.length > 0 || attachments.length > 0) &&
+            !isCodexModel(sel.model) &&
+            this.isCodexOnlyUnbackedSession(sessionId)
+          ) {
+            const handoff = await this.handoffCodexOnlySessionToAntigravity(
+              sessionId,
+              {
+                text,
+                displayText,
+                images,
+                cwd,
+                model: sel.model,
+                thoughtLevel: sel.thoughtLevel,
+                explicitFullModel: sel.explicitFullModel
+              }
+            );
+            if (handoff) {
+              return handoff;
+            }
+          }
+
           const prePromptMeta = this.metaStore.get(sessionId);
           const hasPriorHistory = this.hasPriorConversationHistory(sessionId);
           const establishedTitle = this.getEstablishedNonPlaceholderTitle(sessionId);
@@ -4776,6 +4799,41 @@ export class DaemonRuntime {
           } catch {
             // Fall through to ACP config
           }
+        }
+
+        // Pure Codex sessions (including Codex /btw side questions) have no Antigravity Desktop
+        // or ACP session ID yet; persist the non-Codex selection cleanly and bridge on next prompt.
+        if (!bridge.hasSessionLoaded(sessionId) && this.isCodexOnlyUnbackedSession(sessionId)) {
+          const fullId = resolveFullModelId(
+            nextBaseModel,
+            nextThought,
+            this.availableFullModelIds
+          );
+          if (model || thoughtLevel) {
+            this.desktopSessionModels.set(sessionId, fullId);
+            this.metaStore.update(sessionId, {
+              lastModel: nextBaseModel,
+              lastThoughtLevel: nextThought,
+              lastModelUpdatedAt: nowMs
+            });
+          }
+          if (requestedPolicy) {
+            const storedPolicy: ExecPolicy = existingMeta.isSideQuestion
+              ? "plan"
+              : requestedPolicy === "ask" && !forceAcpForPlan
+                ? "auto"
+                : requestedPolicy;
+            this.metaStore.update(sessionId, { execPolicy: storedPolicy });
+          }
+          const bridgedChannel =
+            forceAcpForPlan || !this.lastDesktopBridgeAvailable ? "acp" : "desktop";
+          const updatedCfg = this.buildDesktopSessionConfig(sessionId, bridgedChannel);
+          void this.broadcastEvent("session.event", {
+            sessionId,
+            kind: "config_update",
+            config: updatedCfg
+          });
+          return { config: updatedCfg };
         }
 
         if (!bridge.hasSessionLoaded(sessionId)) {
@@ -5655,6 +5713,251 @@ export class DaemonRuntime {
   private readMergedTranscript(sessionId: string, limit = 250): TranscriptItem[] {
     const own = this.readOwnMergedTranscript(sessionId, limit);
     return this.prependContinuedAncestors(sessionId, own, limit);
+  }
+
+  private isCodexOnlyUnbackedSession(sessionId: string): boolean {
+    const meta = this.metaStore.get(sessionId);
+    if (
+      !meta.codexUpdatedAt &&
+      !meta.codexThreadId &&
+      this.codexTranscripts.readItems(sessionId).length === 0
+    ) {
+      return false;
+    }
+    const appDir = this.resolveSessionAppDataDir(sessionId);
+    if (this.getAcpBridge(appDir).hasSessionLoaded(sessionId)) {
+      return false;
+    }
+    if (this.brainWatcher.readTranscript(sessionId, 1).items.length > 0) {
+      return false;
+    }
+    return true;
+  }
+
+  private async handoffCodexOnlySessionToAntigravity(
+    sessionId: string,
+    input: {
+      text: string;
+      displayText: string;
+      images: PromptImage[];
+      cwd: string;
+      model: string;
+      thoughtLevel: ThoughtLevel;
+      explicitFullModel?: string;
+    }
+  ): Promise<{
+    started: true;
+    sessionId: string;
+    relayedFromSessionId: string;
+    config: SessionConfigState;
+  } | null> {
+    const origMeta = this.metaStore.get(sessionId);
+    const resolvedCwd = decodeCwd(
+      origMeta.projectPath || input.cwd || this.config.defaultCwd
+    );
+    const sqlSnap = this.brainWatcher.getSqliteSnapshot();
+    const fallbackProj = this.brainWatcher.getProjectForPath(resolvedCwd);
+    const projectId = origMeta.projectId || fallbackProj?.projectId;
+    const projectName =
+      origMeta.projectName ||
+      fallbackProj?.projectName ||
+      (path.basename(resolvedCwd) || "未分类项目");
+    const origTitle =
+      origMeta.customTitle ||
+      origMeta.autoTitle ||
+      (input.text.trim().replace(/\s+/g, " ").slice(0, 40) ||
+        (origMeta.isSideQuestion ? "旁路对话" : "对话"));
+    const fullModel =
+      input.explicitFullModel ??
+      resolveFullModelId(input.model, input.thoughtLevel, this.availableFullModelIds);
+    const desiredPolicy: ExecPolicy = origMeta.isSideQuestion
+      ? "plan"
+      : (origMeta.execPolicy ?? this.config.defaultExecPolicy);
+    const forceAcpForPlan = !origMeta.isSideQuestion && desiredPolicy === "plan" && !this.disableAcp;
+
+    let newSid: string | null = null;
+    let channel: "desktop" | "acp" = "acp";
+
+    if (!forceAcpForPlan && (await this.desktopBridge.isAvailable())) {
+      this.lastDesktopBridgeAvailable = true;
+      try {
+        let created: { conversationId: string; projectId?: string } | null = null;
+        if (origMeta.isSideQuestion) {
+          try {
+            created = await this.desktopBridge.createConversation({
+              projectId,
+              title: origTitle,
+              model: fullModel,
+              tags: ["side-question"],
+              readOnly: true
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const isReadOnlyUnsupported = /\bread-?only\b.*not\s+supported/i.test(msg);
+            const isTagsUnsupported =
+              /\btags\b|unknown\s+field|invalid\s+argument|unrecognized|HTTP\s+400/i.test(msg);
+            if (isReadOnlyUnsupported && !this.disableAcp) {
+              created = null;
+            } else if (isTagsUnsupported) {
+              try {
+                created = await this.desktopBridge.createConversation({
+                  projectId,
+                  title: origTitle,
+                  model: fullModel,
+                  readOnly: true
+                });
+              } catch (retryErr) {
+                const retryMsg =
+                  retryErr instanceof Error ? retryErr.message : String(retryErr);
+                if (/\bread-?only\b.*not\s+supported/i.test(retryMsg) && !this.disableAcp) {
+                  created = null;
+                } else {
+                  throw retryErr;
+                }
+              }
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          created = await this.desktopBridge.createConversation({
+            projectId,
+            title: origTitle,
+            model: fullModel
+          });
+        }
+        if (created && UUID_RE.test(created.conversationId)) {
+          newSid = created.conversationId;
+          channel = "desktop";
+        }
+      } catch (err) {
+        if (this.disableAcp) throw err;
+        newSid = null;
+      }
+    }
+
+    if (!newSid) {
+      if (this.disableAcp) return null;
+      const bridge = this.getAcpBridge("antigravity");
+      const cfg = await bridge.createSession(resolvedCwd, desiredPolicy);
+      newSid = cfg.sessionId;
+      channel = "acp";
+      try {
+        await bridge.setConfig(
+          newSid,
+          {
+            model: fullModel,
+            thoughtLevel: input.thoughtLevel,
+            execPolicy: desiredPolicy
+          },
+          { strictMode: desiredPolicy === "plan" }
+        );
+      } catch (err) {
+        await bridge.closeSession(newSid).catch(() => undefined);
+        if (origMeta.isSideQuestion) {
+          throw new Error(
+            `无法开启旁路只读沙箱，已终止操作: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const codexPriorItems = this.readMergedTranscript(sessionId, 250);
+    const ancestorPrefix = `cont-${sessionId.slice(0, 8)}-`;
+    const snapshotAncestors = codexPriorItems.map((it) => ({
+      ...it,
+      id: it.id.startsWith("cont-") ? it.id : `${ancestorPrefix}${it.id}`
+    }));
+    this.saveContinuedSnapshot(newSid, snapshotAncestors);
+
+    this.sessionAppDirs.set(newSid, "antigravity");
+    this.desktopSessionModels.set(newSid, fullModel);
+    const resolvedSqlProj = sqlSnap.projectByPath.get(path.resolve(resolvedCwd));
+    this.metaStore.update(newSid, {
+      ...(origMeta.isSideQuestion
+        ? {
+            isSideQuestion: true,
+            ...(origMeta.parentSessionId ? { parentSessionId: origMeta.parentSessionId } : {})
+          }
+        : {}),
+      ...(origMeta.customTitle ? { customTitle: origMeta.customTitle } : {}),
+      ...(origMeta.autoTitle ? { autoTitle: origMeta.autoTitle } : {}),
+      starred: origMeta.starred,
+      pinned: origMeta.pinned,
+      archived: false,
+      execPolicy: desiredPolicy,
+      ...(projectId ?? resolvedSqlProj?.projectId
+        ? { projectId: projectId ?? resolvedSqlProj?.projectId }
+        : {}),
+      projectName,
+      projectPath: resolvedCwd,
+      lastModel: input.model,
+      lastThoughtLevel: input.thoughtLevel,
+      lastModelUpdatedAt: nowMs,
+      lastViewedAt: nowIso,
+      continuedFromSessionId: sessionId,
+      continuedFromCount: codexPriorItems.length
+    });
+    this.metaStore.update(sessionId, {
+      supersededBySessionId: newSid,
+      deleted: true,
+      archived: true,
+      pinned: false,
+      starred: false,
+      markedAsUnread: false
+    });
+
+    this.liveTurns.set(newSid, {
+      id: `live-${nowMs}`,
+      startedAt: nowMs,
+      userMessage: {
+        id: `live-u-${nowMs}`,
+        text: input.displayText,
+        images: input.images.length > 0 ? input.images : undefined,
+        createdAt: nowIso
+      },
+      thinking: "",
+      content: "",
+      toolCalls: [],
+      model: input.model,
+      via: channel
+    });
+
+    void this.broadcastEvent("sessions.changed", { ts: nowMs });
+
+    const contextBlock = formatRelayContextBlock(codexPriorItems, []);
+    const relayedPrompt = origMeta.isSideQuestion
+      ? `[旁路分支提问 / Side Question]\n请针对末尾的「旁路问题」仅做只读检索、分析与简明作答，切勿修改任何代码文件、配置或外部状态。\n\n${
+          contextBlock ? `${contextBlock}\n\n` : ""
+        }旁路问题：${input.text}`
+      : contextBlock
+        ? `${input.text}\n\n<AGY_LINK_CHANNEL>\n[Codex 切换至 Antigravity 续接上下文]\n当前会话此前在 Codex 模式下运行，用户现已切换模型继续对话。请直接衔接以下历史上下文推进：\n\n${contextBlock}\n</AGY_LINK_CHANNEL>`
+        : input.text;
+
+    this.inFlightPrompts.add(newSid);
+    const relayTimer = setTimeout(() => {
+      void this.sendPromptSmart(newSid!, {
+        text: relayedPrompt,
+        displayText: input.displayText,
+        images: input.images,
+        cwd: resolvedCwd
+      }).finally(() => {
+        this.inFlightPrompts.delete(newSid!);
+        if (!this.desktopRunningSessions.has(newSid!) && !this.isAnyBridgeRunning(newSid!)) {
+          this.liveTurns.delete(newSid!);
+        }
+      });
+    }, 60);
+    relayTimer.unref();
+
+    return {
+      started: true,
+      sessionId: newSid,
+      relayedFromSessionId: sessionId,
+      config: this.buildDesktopSessionConfig(newSid, channel)
+    };
   }
 
   private isAnyBridgeRunning(sessionId: string): boolean {

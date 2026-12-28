@@ -2734,3 +2734,108 @@ test("stale peer.offline arriving during an RPC still delivers direct rpc.res wh
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Codex-only side question switches to Antigravity model without Session not found and relays seamlessly on next prompt", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-codex-switch-"));
+  const homeDir = path.join(tmp, "home");
+  const projDir = path.join(tmp, "proj");
+  fs.mkdirSync(projDir, { recursive: true });
+  const runtime = new DaemonRuntime(homeDir);
+  try {
+    await runtime.start({ disableAcp: true });
+    const priv = runtime as unknown as {
+      metaStore: SessionMetaStore;
+      codexTranscripts: {
+        appendItems: (sid: string, items: unknown[]) => void;
+      };
+      desktopBridge: {
+        isAvailable: () => Promise<boolean>;
+        getConversationState: (id: string) => Promise<{ exists: boolean }>;
+        createConversation: (opts: Record<string, unknown>) => Promise<{ conversationId: string; projectId?: string }>;
+        sendMessage: (input: Record<string, unknown>) => Promise<{ ok: boolean }>;
+      };
+      dispatchRpc: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+    };
+
+    const codexSideId = "b48ea065-0896-4480-96f9-7721e61ddca8";
+    const parentId = "92fb32bc-dae7-449a-b742-b31f9c6bdccb";
+    priv.metaStore.update(codexSideId, {
+      isSideQuestion: true,
+      parentSessionId: parentId,
+      customTitle: "旁路：Codex 行情梳理",
+      projectName: "proj",
+      projectPath: projDir,
+      execPolicy: "plan",
+      lastModel: "codex:gpt-6.3-astra",
+      lastThoughtLevel: "high",
+      codexUpdatedAt: "2026-12-28T03:39:18.035Z",
+      codexThreadId: "01a2ba29-38b5-7ac1-80de-9ee4309dfe88"
+    });
+    priv.codexTranscripts.appendItems(codexSideId, [
+      { id: "codex-u-1", role: "user", content: "先帮我分析第一轮逻辑", createdAt: "2026-12-28T03:38:00.000Z" },
+      { id: "codex-a-1", role: "assistant", content: "主线集中在红利与AI", createdAt: "2026-12-28T03:39:00.000Z" }
+    ]);
+
+    const handedOffId = "99999999-1111-4222-8333-444444444444";
+    const createdCalls: Array<Record<string, unknown>> = [];
+    const sentPrompts: Array<Record<string, unknown>> = [];
+    priv.desktopBridge = {
+      isAvailable: async () => true,
+      getConversationState: async (id) => ({ exists: id === handedOffId }),
+      createConversation: async (opts) => {
+        createdCalls.push(opts);
+        return { conversationId: handedOffId, projectId: "proj-1" };
+      },
+      sendMessage: async (input) => {
+        sentPrompts.push(input);
+        return { ok: true };
+      }
+    };
+
+    // Switching from Codex to Gemini on the side question must NOT fail with Session not found
+    const cfgRes = (await priv.dispatchRpc("session.setConfig", {
+      sessionId: codexSideId,
+      model: "gemini-4-neon",
+      thoughtLevel: "medium",
+      execPolicy: "auto"
+    })) as { config: { model: string; thoughtLevel?: string; execPolicy: string } };
+    assert.equal(cfgRes.config.model, "gemini-4-neon");
+    assert.equal(cfgRes.config.execPolicy, "plan", "side question must stay locked in read-only plan mode");
+
+    // Sending a follow-up prompt seamlessly hands off to Antigravity Desktop read-only conversation
+    const promptRes = (await priv.dispatchRpc("session.prompt", {
+      sessionId: codexSideId,
+      text: "换 Gemini 再帮我补充风险点",
+      cwd: projDir
+    })) as { started: boolean; sessionId: string; relayedFromSessionId?: string };
+
+    assert.equal(promptRes.started, true);
+    assert.equal(promptRes.relayedFromSessionId, codexSideId);
+    assert.equal(promptRes.sessionId, handedOffId);
+    assert.equal(createdCalls[0]?.readOnly, true);
+    assert.deepEqual(createdCalls[0]?.tags, ["side-question"]);
+
+    const newMeta = priv.metaStore.get(handedOffId);
+    assert.equal(newMeta.isSideQuestion, true);
+    assert.equal(newMeta.parentSessionId, parentId);
+    assert.equal(newMeta.execPolicy, "plan");
+    assert.equal(newMeta.continuedFromSessionId, codexSideId);
+    assert.equal(priv.metaStore.get(codexSideId).supersededBySessionId, handedOffId);
+
+    const watched = (await priv.dispatchRpc("brain.watch", {
+      sessionId: handedOffId,
+      maxTurns: 15
+    })) as { items: Array<{ content: string }> };
+    assert.equal(watched.items.some((it) => it.content.includes("先帮我分析第一轮逻辑")), true);
+    assert.equal(watched.items.some((it) => it.content.includes("主线集中在红利与AI")), true);
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(sentPrompts[0]?.conversationId, handedOffId);
+    assert.equal(sentPrompts[0]?.readOnly, true);
+    assert.match(String(sentPrompts[0]?.text), /主线集中在红利与AI/);
+    assert.match(String(sentPrompts[0]?.text), /换 Gemini 再帮我补充风险点/);
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
