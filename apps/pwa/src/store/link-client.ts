@@ -112,6 +112,7 @@ export interface CallOptions {
 }
 
 const HANDSHAKE_TIMEOUT_MS = 15_000;
+const WS_CONNECT_TIMEOUT_MS = 6_000;
 const HELLO_CHALLENGE_WAIT_MS = 4500;
 const PAIR_CONFIRM_WAIT_MS = 150_000;
 
@@ -146,6 +147,9 @@ export class AgyLinkClient {
   private reconnectAttempt = 0;
   private destroyed = false;
   private reconnectTimer: number | null = null;
+  private connectTimeoutTimer: number | null = null;
+  private connectStartedAt = 0;
+  private connectTimeoutMs = WS_CONNECT_TIMEOUT_MS;
   private offlineGraceTimer: number | null = null;
   private pingTimer: number | null = null;
   private pingTimeoutTimer: number | null = null;
@@ -470,6 +474,22 @@ export class AgyLinkClient {
     const ws = tag ? new WebSocket(url, routeProtocols) : new WebSocket(url);
     this.retryPlain = tag;
     this.ws = ws;
+    this.connectStartedAt = Date.now();
+    this.clearConnectTimeout();
+    if (typeof window !== "undefined") {
+      this.connectTimeoutTimer = window.setTimeout(() => {
+        this.connectTimeoutTimer = null;
+        if (this.destroyed || this.ws !== ws) return;
+        if (ws.readyState === WebSocket.CONNECTING) {
+          this.handleSocketDown(ws, true);
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        }
+      }, this.connectTimeoutMs);
+    }
 
     ws.onopen = () => {
       if (this.ws !== ws || this.destroyed) {
@@ -480,6 +500,7 @@ export class AgyLinkClient {
         }
         return;
       }
+      this.clearConnectTimeout();
       this.connected = true;
       this.retryPlain = false;
       this.routeMeter.open(ws.protocol);
@@ -545,6 +566,7 @@ export class AgyLinkClient {
 
   destroy(): void {
     this.destroyed = true;
+    this.clearConnectTimeout();
     this.clearLanUpgradeTimers();
     this.clearLanMonitorInterval();
     this.connChangeCleanup?.();
@@ -556,6 +578,9 @@ export class AgyLinkClient {
     this.clearOfflineGraceTimer();
     this.clearAllDeviceOfflineTimers();
     this.clearHeartbeatTimers();
+    for (const id of Array.from(this.sessions.keys())) {
+      this.dropSession(id);
+    }
     this.resolvePongWaiters(false);
     this.resolveOpenWaiters(false);
     this.rejectAllPendingRpc("客户端已关闭");
@@ -619,6 +644,10 @@ export class AgyLinkClient {
       return this.waitForOpen(openWaitMs);
     }
     if (ws.readyState === WebSocket.CONNECTING) {
+      const staleConnectMs = Math.min(this.connectTimeoutMs, Math.max(probeTimeoutMs, 4000));
+      if (this.connectStartedAt > 0 && Date.now() - this.connectStartedAt >= staleConnectMs) {
+        this.forceReconnect();
+      }
       return this.waitForOpen(openWaitMs);
     }
     if (
@@ -795,6 +824,13 @@ export class AgyLinkClient {
     this.connChangeCleanup = () => {
       navConn.removeEventListener?.("change", onChange);
     };
+  }
+
+  private clearConnectTimeout(): void {
+    if (this.connectTimeoutTimer !== null) {
+      window.clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
   }
 
   private clearOfflineGraceTimer(): void {
@@ -1113,6 +1149,8 @@ export class AgyLinkClient {
   private handleSocketDown(ws: WebSocket, shouldScheduleReconnect: boolean): void {
     if (this.ws !== ws) return;
     this.ws = null;
+    this.clearConnectTimeout();
+    this.connectStartedAt = 0;
     this.routeMeter.close();
     this.connected = false;
     this.helloSentOn = null;
@@ -1184,6 +1222,7 @@ export class AgyLinkClient {
     const isRecovery = this.hasConnectedOnce && this.wasDisconnectedSinceLastOpen;
     this.hasConnectedOnce = true;
     this.wasDisconnectedSinceLastOpen = false;
+    this.prewarmSessions();
     this.resolveOpenWaiters(true);
     void this.replayPendingRpcAfterOpen(ws);
     if (isRecovery) {
@@ -1195,6 +1234,15 @@ export class AgyLinkClient {
         }
       }
       for (const fn of this.reconnectListeners) fn();
+    }
+  }
+
+  private prewarmSessions(): void {
+    if (this.destroyed || !this.isReady() || this.devices.length === 0) return;
+    for (const device of this.devices) {
+      if (this.revokedDevices.has(device.deviceId)) continue;
+      if (this.sessions.has(device.deviceId)) continue;
+      void this.ensureSession(device).catch(() => undefined);
     }
   }
 

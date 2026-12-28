@@ -125,3 +125,82 @@ test('notifyNetworkResume probes /api/health and automatically upgrades public o
     root.fetch=prevFetch;
   }
 });
+
+test('stalled CONNECTING sockets time out quickly, recycle on resume, and sendHello prewarms E2EE handshakes', async () => {
+  const {createRequire} = await import('node:module');
+  const {fileURLToPath} = await import('node:url');
+  const {generateIdentityKeyPair} = await import('@agy-link/protocol');
+  const load = createRequire(import.meta.url);
+  const esbuild = createRequire(load.resolve('vite'))('esbuild');
+  const result = await esbuild.build({entryPoints:[fileURLToPath(new URL('../src/store/link-client.ts',import.meta.url))],write:false,bundle:true,format:'esm',platform:'neutral',mainFields:['module','main']});
+  const {AgyLinkClient} = await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'));
+  const root=globalThis as any, prevWindow=root.window, prevWS=root.WebSocket;
+  const sockets:any[]=[];
+  class Socket {
+    static OPEN=1; static CLOSED=3; static CONNECTING=0;
+    readyState=0; protocol=''; sent:any[]=[]; closed=false;
+    constructor(_url:string,_offers?:string[]){sockets.push(this);}
+    close(){this.closed=true;this.readyState=3;}
+    send(data:string){this.sent.push(JSON.parse(data));}
+  }
+  root.window={location:{protocol:'https:',host:'example.tail-test.ts.net:10000'},__AGY_LINK_BASE__:'/agy',setTimeout,clearTimeout,setInterval,clearInterval};
+  root.WebSocket=Socket;
+
+  const clientKp = await generateIdentityKeyPair();
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    { ...clientKp.privateJwk, key_ops: ['deriveKey', 'deriveBits'] },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveKey', 'deriveBits']
+  );
+  const devKp = await generateIdentityKeyPair();
+  const cli=new AgyLinkClient({
+    identityKeyPair:{publicJwk:clientKp.publicJwk},
+    privateKey,
+    clientName:'test',
+    clientId:'cli-prewarm'
+  });
+  (cli as any).connectTimeoutMs = 30;
+  try {
+    cli.setDevices([{
+      deviceId:'dev-1',
+      deviceName:'Mac mini',
+      platform:'darwin',
+      publicJwk:devKp.publicJwk,
+      safetyCode:'123456',
+      pairedAt:new Date().toISOString()
+    }]);
+
+    // 1. Stalled CONNECTING socket is aborted cleanly on connectTimeoutMs without hanging 60s
+    cli.connect();
+    const s0 = sockets[0];
+    assert.equal(s0.readyState, 0);
+    await new Promise((r)=>setTimeout(r, 45));
+    assert.equal(s0.closed, true);
+
+    // 2. Foreground resume recycles a socket stuck in CONNECTING past timeout threshold
+    await new Promise((r)=>setTimeout(r, 260));
+    assert.ok(sockets.length >= 2);
+    const sCur = sockets[sockets.length - 1];
+    (cli as any).connectStartedAt = Date.now() - 100;
+    const prevCount = sockets.length;
+    const resumeP = cli.ensureAliveAndResume(10);
+    assert.ok(sockets.length > prevCount, 'stalled CONNECTING socket should be replaced on resume');
+
+    // 3. Once socket opens and sends client.hello, hs hello handshake is pipelined immediately
+    const liveSock = sockets[sockets.length - 1];
+    liveSock.readyState = 1;
+    liveSock.protocol = 'agy-public-v1';
+    liveSock.onopen();
+    await cli.sendHello();
+    assert.equal(await resumeP, true);
+    await new Promise((r)=>setTimeout(r, 30));
+    const hasRoutedHandshake = liveSock.sent.some((m:any)=>m.kind==='routed' && m.envelope?.k==='hs');
+    assert.equal(hasRoutedHandshake, true, 'client.hello must prewarm device E2EE handshake');
+  } finally {
+    cli.destroy();
+    root.window=prevWindow;
+    root.WebSocket=prevWS;
+  }
+});
