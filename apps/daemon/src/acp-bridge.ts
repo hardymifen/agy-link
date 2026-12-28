@@ -351,15 +351,6 @@ export class AcpBridge {
       toolCall.title ?? params.title ?? toolCall.name ?? "请求执行操作"
     );
 
-    if (meta.isSideQuestion) {
-      this.tryWriteForGen(reqGen, {
-        jsonrpc: "2.0",
-        id: rpcId,
-        result: { outcome: { outcome: "cancelled" } }
-      });
-      return;
-    }
-
     const backendMode = (this.sessionBackendModes.get(sessionId) ?? "").trim().toLowerCase();
     const isEscalatedRequest = Boolean(
       params.escalated === true ||
@@ -372,7 +363,12 @@ export class AcpBridge {
         toolCall.escalationReason
     );
 
-    if (policy === "auto" && backendMode !== "auto" && !isEscalatedRequest) {
+    if (
+      policy === "auto" &&
+      !meta.isSideQuestion &&
+      backendMode !== "auto" &&
+      !isEscalatedRequest
+    ) {
       const preferred =
         options.find((o) => o.optionId.includes("allow_once")) ??
         options.find((o) => o.kind === "allow_once" || o.kind === "allow") ??

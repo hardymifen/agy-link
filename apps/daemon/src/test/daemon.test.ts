@@ -41,6 +41,8 @@ import {
 } from "../daemon-runtime.js";
 import { DesktopBridgeClient } from "../desktop-bridge-client.js";
 import { startDesktopSidecarServer } from "../desktop-sidecar.js";
+import { AcpBridge } from "../acp-bridge.js";
+import { NotifierService } from "../notifier.js";
 import {
   SecureSession,
   computePairProof,
@@ -3009,4 +3011,203 @@ console.log("ok");
     if (sidecar) await sidecar.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("sendPromptSmart recovers and injects pending continued-snapshot context after earlier failed handoff or blank-session turns", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-handoff-recover-"));
+  const homeDir = path.join(tmp, "home");
+  const brainRoot = path.join(tmp, "brain");
+  const sid = "db1c014b-2981-4554-b532-7c215b12ccd7";
+  const parentCodexId = "b48ea065-0896-4480-96f9-7721e61ddca8";
+  const prevBrainEnv = process.env.AGY_BRAIN_DIR;
+  process.env.AGY_BRAIN_DIR = brainRoot;
+
+  // Simulate legacy/failed handoff where Antigravity transcript only has blank-session turns
+  // without any <AGY_LINK_CHANNEL> / [旁路分支提问 / Side Question] context block delivered yet.
+  const txDir = path.join(brainRoot, sid, ".system_generated", "logs");
+  fs.mkdirSync(txDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(txDir, "transcript.jsonl"),
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+        content: "<USER_REQUEST>\n/plan 继续\n</USER_REQUEST>"
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "这是一个全新的空白会话，里面没有你之前的对话记录"
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const runtime = new DaemonRuntime(homeDir);
+  const sentPrompts: Array<{ sessionId: string; text: string }> = [];
+
+  try {
+    await runtime.start({ disableAcp: true });
+    const priv = runtime as unknown as {
+      disableAcp: boolean;
+      metaStore: SessionMetaStore;
+      saveContinuedSnapshot: (
+        id: string,
+        items: Array<{ id: string; role: "user" | "assistant"; content: string }>
+      ) => void;
+      acpBridges: Map<string, unknown>;
+      desktopBridge: {
+        isAvailable: () => Promise<boolean>;
+      };
+      sendPromptSmart: (sid: string, inp: { text: string; cwd: string }) => Promise<void>;
+    };
+    priv.disableAcp = false;
+    priv.desktopBridge = { isAvailable: async () => false };
+
+    priv.saveContinuedSnapshot(sid, [
+      { id: "cont-u1", role: "user", content: "学长今天的帖子分析一下下一轮行情核心主线" },
+      { id: "cont-a1", role: "assistant", content: "核心主线聚焦网络安全、金融科技与机器人" }
+    ]);
+    priv.metaStore.update(sid, {
+      isSideQuestion: true,
+      execPolicy: "plan",
+      continuedFromSessionId: parentCodexId,
+      continuedFromCount: 2,
+      lastModel: "gemini-pro-orchestrator-neon",
+      projectPath: tmp
+    });
+
+    const loadedSet = new Set<string>();
+    const cfgState = new Map<string, { execPolicy: string; model: string; thoughtLevel: string }>();
+    priv.acpBridges.set("antigravity", {
+      hasSessionLoaded: (id: string) => loadedSet.has(id),
+      loadOrResumeSession: async (id: string) => {
+        loadedSet.add(id);
+        const st = { execPolicy: "plan", model: "gemini-pro-orchestrator-neon", thoughtLevel: "high" };
+        cfgState.set(id, st);
+        return st;
+      },
+      getSessionConfig: (id: string) => cfgState.get(id),
+      getAppliedBackendExecPolicy: (id: string) => cfgState.get(id)?.execPolicy,
+      setConfig: async (id: string, patch: Record<string, unknown>) => {
+        const cur = cfgState.get(id) ?? {
+          execPolicy: "plan",
+          model: "gemini-pro-orchestrator-neon",
+          thoughtLevel: "high"
+        };
+        if (typeof patch.execPolicy === "string") cur.execPolicy = patch.execPolicy;
+        cfgState.set(id, cur);
+        return cur;
+      },
+      sendPrompt: async (id: string, inp: { text: string }) => {
+        sentPrompts.push({ sessionId: id, text: inp.text });
+      },
+      isRunningSession: () => false,
+      closeSession: async () => {},
+      stop: () => {}
+    });
+
+    await priv.sendPromptSmart(sid, { text: "继续", cwd: tmp });
+    assert.equal(sentPrompts.length, 1);
+    assert.match(sentPrompts[0]!.text, /\[旁路分支提问 \/ Side Question\]/);
+    assert.match(sentPrompts[0]!.text, /忽略前面关于空白会话的判断/);
+    assert.match(sentPrompts[0]!.text, /核心主线聚焦网络安全、金融科技与机器人/);
+    assert.match(sentPrompts[0]!.text, /旁路问题：继续/);
+    assert.equal(priv.metaStore.get(sid).continuedContextDelivered, true);
+
+    // Subsequent turn after delivery succeeds does NOT re-inject the huge ancestor history
+    await priv.sendPromptSmart(sid, { text: "再展开讲讲机器人", cwd: tmp });
+    assert.equal(sentPrompts.length, 2);
+    assert.equal(sentPrompts[1]!.text, "再展开讲讲机器人");
+  } finally {
+    if (prevBrainEnv === undefined) {
+      delete process.env.AGY_BRAIN_DIR;
+    } else {
+      process.env.AGY_BRAIN_DIR = prevBrainEnv;
+    }
+    await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AcpBridge forwards permission requests on side questions to phone instead of silently cancelling", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-side-perm-"));
+  const store = new SessionMetaStore(tmp);
+  const sid = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+  store.update(sid, {
+    isSideQuestion: true,
+    execPolicy: "plan",
+    projectPath: tmp
+  });
+
+  const events: Array<{ name: string; data: Record<string, unknown> }> = [];
+  const written: Array<Record<string, unknown>> = [];
+  const notifier = new NotifierService(() => ({
+    enabled: false,
+    notifyOnDone: false,
+    notifyOnError: false,
+    notifyOnPermission: false,
+    feishuWebhook: "",
+    wecomWebhook: "",
+    barkUrl: "",
+    customWebhook: ""
+  }));
+
+  const bridge = new AcpBridge(
+    () => "agy",
+    store,
+    notifier,
+    {
+      onSessionEvent: (name, data) => events.push({ name, data: data as Record<string, unknown> }),
+      getInstalledSkills: () => [],
+      defaultExecPolicy: () => "plan"
+    },
+    "antigravity"
+  );
+
+  try {
+    const priv = bridge as unknown as {
+      handlePermissionRequest: (rpcId: number, params: Record<string, unknown>) => Promise<void>;
+      writeJsonLine: (obj: Record<string, unknown>) => void;
+    };
+    priv.writeJsonLine = (obj) => {
+      written.push(obj);
+    };
+
+    const reqPromise = priv.handlePermissionRequest(77, {
+      sessionId: sid,
+      title: "Check recent conversations and workspaces",
+      options: [
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject_once", name: "Reject", kind: "reject_once" }
+      ]
+    });
+
+    const permEvent = events.find((e) => e.name === "permission.request");
+    assert.ok(permEvent, "side-question permission request must be forwarded to the phone");
+    assert.equal(written.length, 0, "must wait for phone approval rather than silently cancelling");
+
+    const reqId = String(permEvent.data.requestId);
+    assert.equal(bridge.respondPermission(reqId, "allow_once"), true);
+    await reqPromise;
+    assert.deepEqual(written[0]?.result, {
+      outcome: { outcome: "selected", optionId: "allow_once" }
+    });
+  } finally {
+    bridge.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cleanUserInput strips ACP /plan prefix combined with side-question relay wrapper", () => {
+  const raw =
+    "<USER_REQUEST>\n" +
+    "/plan [旁路分支提问 / Side Question]\n" +
+    "请针对末尾的「旁路问题」仅做只读检索、分析与简明作答。\n\n" +
+    "## 历史对话摘要\n[用户]: 前情\n\n" +
+    "旁路问题：继续\n" +
+    "</USER_REQUEST>";
+  assert.equal(cleanUserInput(raw), "继续");
 });

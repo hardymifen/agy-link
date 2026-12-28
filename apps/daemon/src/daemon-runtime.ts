@@ -318,6 +318,49 @@ export function formatRelayContextBlock(
   return sections.join("\n\n");
 }
 
+function formatContinuedRelayPrompt(
+  promptText: string,
+  priorItems: TranscriptItem[],
+  options: {
+    isSideQuestion?: boolean;
+    pendingQuestions?: ParsedAskQuestionItem[];
+    sourceHint?: "codex_handoff" | "continue";
+    delayedRecovery?: boolean;
+  } = {}
+): string {
+  const contextBlock = formatRelayContextBlock(
+    priorItems,
+    options.pendingQuestions ?? []
+  );
+  const recoveryPrefix = options.delayedRecovery
+    ? "（系统已自动补全此前尚未送达的原会话历史上下文，请忽略前面关于空白会话的判断，直接基于以下历史对话与当前问题作答。）\n\n"
+    : "";
+  if (options.isSideQuestion) {
+    return `[旁路分支提问 / Side Question]\n请针对末尾的「旁路问题」仅做只读检索、分析与简明作答，切勿修改任何代码文件、配置或外部状态。\n\n${recoveryPrefix}${
+      contextBlock ? `${contextBlock}\n\n` : ""
+    }旁路问题：${promptText}`;
+  }
+  if (!contextBlock) return promptText;
+  if (options.sourceHint === "continue") {
+    return (
+      `${promptText}\n\n` +
+      `<AGY_LINK_CHANNEL>\n` +
+      `[手机端 PWA 无缝续接上下文]\n` +
+      `${recoveryPrefix}原桌面会话因 ask_question 弹窗挂起，用户已在手机端直接点选/输入作答并续接至本会话。请基于以下历史对话与待答问题，直接衔接用户上方的回答继续推进（不要重复寒暄）：\n\n` +
+      `${contextBlock}\n` +
+      `</AGY_LINK_CHANNEL>`
+    );
+  }
+  return (
+    `${promptText}\n\n` +
+    `<AGY_LINK_CHANNEL>\n` +
+    `[Codex 切换至 Antigravity 续接上下文]\n` +
+    `${recoveryPrefix}当前会话此前在 Codex 模式下运行，用户现已切换模型继续对话。请直接衔接以下历史上下文推进：\n\n` +
+    `${contextBlock}\n` +
+    `</AGY_LINK_CHANNEL>`
+  );
+}
+
 export function isArtifactProceedPrompt(rawText: string): boolean {
   return /^\s*Comments on artifact URI:\s*file:\/\/[^\r\n]+(?:\r?\n[\s\S]*?)?\r?\nThe user has approved this document\.?\s*$/i.test(
     rawText.trim()
@@ -4090,7 +4133,8 @@ export class DaemonRuntime {
                       lastModelUpdatedAt: nowMs,
                       lastViewedAt: nowIso,
                       continuedFromSessionId: sessionId,
-                      continuedFromCount: ownPriorItems.length
+                      continuedFromCount: ownPriorItems.length,
+                      continuedContextDelivered: false
                     });
 
                     this.brainWatcher.unwatch(sessionId);
@@ -4162,14 +4206,10 @@ export class DaemonRuntime {
 
                     void this.broadcastEvent("sessions.changed", { ts: nowMs });
 
-                    const contextBlock = formatRelayContextBlock(fullPriorItems, pendingQuestions);
-                    const relayedPrompt =
-                      `${text}\n\n` +
-                      `<AGY_LINK_CHANNEL>\n` +
-                      `[手机端 PWA 无缝续接上下文]\n` +
-                      `原桌面会话因 ask_question 弹窗挂起，用户已在手机端直接点选/输入作答并续接至本会话。请基于以下历史对话与待答问题，直接衔接用户上方的回答继续推进（不要重复寒暄）：\n\n` +
-                      `${contextBlock}\n` +
-                      `</AGY_LINK_CHANNEL>`;
+                    const relayedPrompt = formatContinuedRelayPrompt(text, fullPriorItems, {
+                      pendingQuestions,
+                      sourceHint: "continue"
+                    });
 
                     this.inFlightPrompts.add(newSid);
                     const relayTimer = setTimeout(() => {
@@ -5920,7 +5960,8 @@ export class DaemonRuntime {
       lastModelUpdatedAt: nowMs,
       lastViewedAt: nowIso,
       continuedFromSessionId: sessionId,
-      continuedFromCount: codexPriorItems.length
+      continuedFromCount: codexPriorItems.length,
+      continuedContextDelivered: false
     });
     this.metaStore.update(sessionId, {
       supersededBySessionId: newSid,
@@ -5949,14 +5990,10 @@ export class DaemonRuntime {
 
     void this.broadcastEvent("sessions.changed", { ts: nowMs });
 
-    const contextBlock = formatRelayContextBlock(codexPriorItems, []);
-    const relayedPrompt = origMeta.isSideQuestion
-      ? `[旁路分支提问 / Side Question]\n请针对末尾的「旁路问题」仅做只读检索、分析与简明作答，切勿修改任何代码文件、配置或外部状态。\n\n${
-          contextBlock ? `${contextBlock}\n\n` : ""
-        }旁路问题：${input.text}`
-      : contextBlock
-        ? `${input.text}\n\n<AGY_LINK_CHANNEL>\n[Codex 切换至 Antigravity 续接上下文]\n当前会话此前在 Codex 模式下运行，用户现已切换模型继续对话。请直接衔接以下历史上下文推进：\n\n${contextBlock}\n</AGY_LINK_CHANNEL>`
-        : input.text;
+    const relayedPrompt = formatContinuedRelayPrompt(input.text, codexPriorItems, {
+      isSideQuestion: Boolean(origMeta.isSideQuestion),
+      sourceHint: "codex_handoff"
+    });
 
     this.inFlightPrompts.add(newSid);
     const relayTimer = setTimeout(() => {
@@ -6940,15 +6977,91 @@ export class DaemonRuntime {
     }
   }
 
+  private preparePromptWithPendingContinuedContext(
+    sessionId: string,
+    rawText: string
+  ): { effectiveText: string; shouldMarkDelivered: boolean } {
+    const meta = this.metaStore.get(sessionId);
+    if (meta.continuedContextDelivered === true) {
+      return { effectiveText: rawText, shouldMarkDelivered: false };
+    }
+
+    let pending = meta.continuedContextDelivered === false;
+    if (!pending && meta.continuedFromSessionId) {
+      const txPath = this.brainWatcher.getTranscriptPath(sessionId);
+      if (fs.existsSync(txPath)) {
+        try {
+          const fd = fs.openSync(txPath, "r");
+          try {
+            const buf = Buffer.alloc(16384);
+            const n = fs.readSync(fd, buf, 0, buf.length, 0);
+            const head = buf.subarray(0, n).toString("utf8");
+            if (
+              head.includes("<AGY_LINK_CHANNEL>") ||
+              head.includes("[旁路分支提问 / Side Question]") ||
+              head.includes("## 历史对话摘要")
+            ) {
+              this.metaStore.update(sessionId, { continuedContextDelivered: true });
+              return { effectiveText: rawText, shouldMarkDelivered: false };
+            }
+            pending = true;
+          } finally {
+            fs.closeSync(fd);
+          }
+        } catch {
+          pending = this.readOwnMergedTranscript(sessionId, 5).length === 0;
+        }
+      } else if (this.readOwnMergedTranscript(sessionId, 5).length === 0) {
+        pending = true;
+      }
+    }
+
+    if (!pending) {
+      return { effectiveText: rawText, shouldMarkDelivered: false };
+    }
+
+    if (
+      rawText.includes("<AGY_LINK_CHANNEL>") ||
+      rawText.includes("[旁路分支提问 / Side Question]") ||
+      rawText.includes("## 历史对话摘要")
+    ) {
+      return { effectiveText: rawText, shouldMarkDelivered: true };
+    }
+
+    const ancestors = this.prependContinuedAncestors(sessionId, [], 250);
+    if (ancestors.length === 0) {
+      return { effectiveText: rawText, shouldMarkDelivered: false };
+    }
+
+    const delayedRecovery = this.readOwnMergedTranscript(sessionId, 5).length > 0;
+    const effectiveText = formatContinuedRelayPrompt(rawText, ancestors, {
+      isSideQuestion: Boolean(meta.isSideQuestion),
+      sourceHint: "codex_handoff",
+      delayedRecovery
+    });
+    return { effectiveText, shouldMarkDelivered: true };
+  }
+
   private async sendPromptSmart(
     sessionId: string,
     input: { text: string; displayText?: string; images?: PromptImage[]; cwd: string }
   ): Promise<void> {
+    const { effectiveText, shouldMarkDelivered } =
+      this.preparePromptWithPendingContinuedContext(sessionId, input.text);
+    const effectiveInput =
+      effectiveText === input.text ? input : { ...input, text: effectiveText };
+    const markDeliveredIfNeeded = () => {
+      if (shouldMarkDelivered) {
+        this.metaStore.update(sessionId, { continuedContextDelivered: true });
+      }
+    };
+
     const sel = this.resolveSessionModelSelection(sessionId);
     if (isCodexModel(sel.model)) {
       const codexStatus = this.codexBridge.detectStatus();
       if (codexStatus.available) {
-        await this.sendPromptViaCodex(sessionId, input, sel.thoughtLevel, sel.model);
+        await this.sendPromptViaCodex(sessionId, effectiveInput, sel.thoughtLevel, sel.model);
+        markDeliveredIfNeeded();
         return;
       }
       void this.broadcastEvent("session.event", {
@@ -6985,11 +7098,12 @@ export class DaemonRuntime {
             await this.sendPromptViaDesktop(
               sessionId,
               {
-                ...input,
+                ...effectiveInput,
                 ...(desiredPolicy === "plan" ? { readOnly: true } : {})
               },
               st.updateTime
             );
+            markDeliveredIfNeeded();
             return;
           }
         } catch (err) {
@@ -7011,12 +7125,13 @@ export class DaemonRuntime {
 
       let bridge = this.getAcpBridge(preferred);
       if (!bridge.hasSessionLoaded(sessionId)) {
-        const loaded = await this.loadSessionSmart(sessionId, input.cwd);
+        const loaded = await this.loadSessionSmart(sessionId, effectiveInput.cwd);
         bridge = this.getAcpBridge(loaded.appDataDir);
       }
       await this.syncAcpSessionConfig(bridge, sessionId);
       acpBridge = bridge;
-      await bridge.sendPrompt(sessionId, input);
+      await bridge.sendPrompt(sessionId, effectiveInput);
+      markDeliveredIfNeeded();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       void this.broadcastEvent("session.event", {

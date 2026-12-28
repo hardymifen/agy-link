@@ -226,23 +226,24 @@ export function cleanUserInput(raw: string): string {
   const reqMatches = Array.from(
     preSanitized.matchAll(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g)
   );
-  if (reqMatches.length > 0) {
-    return reqMatches
-      .map((m) => m[1].trim())
-      .filter(Boolean)
-      .join("\n\n");
-  }
+  const extracted =
+    reqMatches.length > 0
+      ? reqMatches
+          .map((m) => m[1].trim())
+          .filter(Boolean)
+          .join("\n\n")
+      : preSanitized;
 
   // Strip internal harness wrappers
-  const cleaned = preSanitized
+  const cleaned = extracted
     .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, "")
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "")
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, "")
     .trim();
 
-  // Strip internal /btw Side Question context block so user bubbles show the clean question
-  const btwHeader = "[旁路分支提问 / Side Question]";
-  if (cleaned.startsWith(btwHeader)) {
+  // Strip internal /btw Side Question context block (including optional ACP /plan prefix)
+  // so user bubbles show the clean question
+  if (/^(?:\/plan\s+)?\[旁路分支提问 \/ Side Question\]/.test(cleaned)) {
     const marker = "\n旁路问题：";
     const idx = cleaned.indexOf(marker);
     if (idx >= 0) {

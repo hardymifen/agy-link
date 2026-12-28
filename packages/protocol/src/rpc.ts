@@ -120,6 +120,7 @@ export interface SessionMeta {
   deleted?: boolean;
   continuedFromSessionId?: string;
   continuedFromCount?: number;
+  continuedContextDelivered?: boolean;
   supersededBySessionId?: string;
   codexThreadId?: string;
   codexUpdatedAt?: string;
