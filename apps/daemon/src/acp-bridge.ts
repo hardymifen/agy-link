@@ -928,9 +928,7 @@ export class AcpBridge {
 
     let appliedPolicy: ExecPolicy | undefined;
     if (patch.execPolicy) {
-      const effectivePolicy: ExecPolicy = this.metaStore.get(sessionId).isSideQuestion
-        ? "plan"
-        : patch.execPolicy;
+      const effectivePolicy: ExecPolicy = patch.execPolicy;
       const acpMode = this.resolveAcpModeValue(sessionId, effectivePolicy);
       const strict = opts?.strictMode ?? true;
       try {

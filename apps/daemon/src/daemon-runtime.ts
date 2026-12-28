@@ -323,6 +323,7 @@ function formatContinuedRelayPrompt(
   priorItems: TranscriptItem[],
   options: {
     isSideQuestion?: boolean;
+    readOnly?: boolean;
     pendingQuestions?: ParsedAskQuestionItem[];
     sourceHint?: "codex_handoff" | "continue";
     delayedRecovery?: boolean;
@@ -336,7 +337,11 @@ function formatContinuedRelayPrompt(
     ? "（系统已自动补全此前尚未送达的原会话历史上下文，请忽略前面关于空白会话的判断，直接基于以下历史对话与当前问题作答。）\n\n"
     : "";
   if (options.isSideQuestion) {
-    return `[旁路分支提问 / Side Question]\n请针对末尾的「旁路问题」仅做只读检索、分析与简明作答，切勿修改任何代码文件、配置或外部状态。\n\n${recoveryPrefix}${
+    const header =
+      options.readOnly === false
+        ? "[旁路分支续接上下文]\n用户已手动将当前旁路分支解锁为可写/可执行权限，请直接衔接以下历史上下文处理末尾问题："
+        : "[旁路分支提问 / Side Question]\n请针对末尾的「旁路问题」仅做只读检索、分析与简明作答，切勿修改任何代码文件、配置或外部状态。";
+    return `${header}\n\n${recoveryPrefix}${
       contextBlock ? `${contextBlock}\n\n` : ""
     }旁路问题：${promptText}`;
   }
@@ -4762,10 +4767,7 @@ export class DaemonRuntime {
           typeof params.execPolicy === "string"
             ? (params.execPolicy as ExecPolicy)
             : undefined;
-        const requestedPolicy =
-          existingMeta.isSideQuestion && rawExecPolicy && rawExecPolicy !== "plan"
-            ? ("plan" as ExecPolicy)
-            : rawExecPolicy;
+        const requestedPolicy = rawExecPolicy;
 
         const nowMs = Date.now();
         const currentSel = this.resolveSessionModelSelection(sessionId);
@@ -4813,16 +4815,21 @@ export class DaemonRuntime {
         const appDir = this.resolveSessionAppDataDir(sessionId);
         let bridge = this.getAcpBridge(appDir);
         const targetPolicy =
-          requestedPolicy ?? existingMeta.execPolicy ?? this.config.defaultExecPolicy;
+          requestedPolicy ?? this.resolveSessionExecPolicy(existingMeta);
+        const forceAcpForUnlockedSide =
+          Boolean(existingMeta.isSideQuestion) && targetPolicy !== "plan" && !this.disableAcp;
         const forceAcpForPlan =
           !existingMeta.isSideQuestion &&
           (requestedPolicy === "plan" || targetPolicy === "plan") &&
           !this.disableAcp;
         const policyToApplyOnAcp =
-          forceAcpForPlan && !requestedPolicy ? ("plan" as ExecPolicy) : requestedPolicy;
+          (forceAcpForPlan || forceAcpForUnlockedSide) && !requestedPolicy
+            ? targetPolicy
+            : requestedPolicy;
 
         if (
           !forceAcpForPlan &&
+          !forceAcpForUnlockedSide &&
           !bridge.hasSessionLoaded(sessionId) &&
           UUID_RE.test(sessionId) &&
           appDir === "antigravity" &&
@@ -4880,15 +4887,16 @@ export class DaemonRuntime {
             });
           }
           if (requestedPolicy) {
-            const storedPolicy: ExecPolicy = existingMeta.isSideQuestion
-              ? "plan"
-              : requestedPolicy === "ask" && !forceAcpForPlan
+            const storedPolicy: ExecPolicy =
+              requestedPolicy === "ask" && !forceAcpForPlan && !forceAcpForUnlockedSide
                 ? "auto"
                 : requestedPolicy;
             this.metaStore.update(sessionId, { execPolicy: storedPolicy });
           }
           const bridgedChannel =
-            forceAcpForPlan || !this.lastDesktopBridgeAvailable ? "acp" : "desktop";
+            forceAcpForPlan || forceAcpForUnlockedSide || !this.lastDesktopBridgeAvailable
+              ? "acp"
+              : "desktop";
           const updatedCfg = this.buildDesktopSessionConfig(sessionId, bridgedChannel);
           void this.broadcastEvent("session.event", {
             sessionId,
@@ -5832,10 +5840,11 @@ export class DaemonRuntime {
     const fullModel =
       input.explicitFullModel ??
       resolveFullModelId(input.model, input.thoughtLevel, this.availableFullModelIds);
-    const desiredPolicy: ExecPolicy = origMeta.isSideQuestion
-      ? "plan"
-      : (origMeta.execPolicy ?? this.config.defaultExecPolicy);
-    const forceAcpForPlan = !origMeta.isSideQuestion && desiredPolicy === "plan" && !this.disableAcp;
+    const desiredPolicy: ExecPolicy = this.resolveSessionExecPolicy(origMeta);
+    const forceAcpForPlan =
+      ((!origMeta.isSideQuestion && desiredPolicy === "plan") ||
+        (Boolean(origMeta.isSideQuestion) && desiredPolicy !== "plan")) &&
+      !this.disableAcp;
 
     let newSid: string | null = null;
     let channel: "desktop" | "acp" = "acp";
@@ -5844,7 +5853,7 @@ export class DaemonRuntime {
       this.lastDesktopBridgeAvailable = true;
       try {
         let created: { conversationId: string; projectId?: string } | null = null;
-        if (origMeta.isSideQuestion) {
+        if (origMeta.isSideQuestion && desiredPolicy === "plan") {
           try {
             created = await this.desktopBridge.createConversation({
               projectId,
@@ -5992,6 +6001,7 @@ export class DaemonRuntime {
 
     const relayedPrompt = formatContinuedRelayPrompt(input.text, codexPriorItems, {
       isSideQuestion: Boolean(origMeta.isSideQuestion),
+      readOnly: desiredPolicy === "plan",
       sourceHint: "codex_handoff"
     });
 
@@ -6081,6 +6091,13 @@ export class DaemonRuntime {
     return this.getAcpBridge(this.resolveSessionAppDataDir(sessionId));
   }
 
+  private resolveSessionExecPolicy(meta: SessionMeta): ExecPolicy {
+    if (meta.isSideQuestion) {
+      return meta.execPolicy ?? "plan";
+    }
+    return meta.execPolicy ?? this.config.defaultExecPolicy;
+  }
+
   private async syncAcpSessionConfig(
     bridge: AcpBridge,
     sessionId: string
@@ -6090,9 +6107,7 @@ export class DaemonRuntime {
       return bridge.getSessionConfig(sessionId);
     }
     const meta = this.metaStore.get(sessionId);
-    const desiredPolicy: ExecPolicy = meta.isSideQuestion
-      ? "plan"
-      : (meta.execPolicy ?? this.config.defaultExecPolicy);
+    const desiredPolicy: ExecPolicy = this.resolveSessionExecPolicy(meta);
     const supportedLevels = getSupportedThoughtLevels(
       sel.model,
       this.availableFullModelIds
@@ -6144,8 +6159,7 @@ export class DaemonRuntime {
       let cfg = await bridge.loadOrResumeSession(sessionId, cwd);
       this.sessionAppDirs.set(sessionId, preferred);
       const meta = this.metaStore.get(sessionId);
-      const isPlan =
-        meta.isSideQuestion || (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan";
+      const isPlan = this.resolveSessionExecPolicy(meta) === "plan";
       try {
         cfg = (await this.syncAcpSessionConfig(bridge, sessionId)) ?? cfg;
       } catch (syncErr) {
@@ -6161,8 +6175,7 @@ export class DaemonRuntime {
         let cfg = await altBridge.loadOrResumeSession(sessionId, cwd);
         this.sessionAppDirs.set(sessionId, altDir);
         const meta = this.metaStore.get(sessionId);
-        const isPlan =
-          meta.isSideQuestion || (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan";
+        const isPlan = this.resolveSessionExecPolicy(meta) === "plan";
         try {
           cfg = (await this.syncAcpSessionConfig(altBridge, sessionId)) ?? cfg;
         } catch (syncErr) {
@@ -6301,9 +6314,7 @@ export class DaemonRuntime {
       ? "codex"
       : (channelHint ?? (this.lastDesktopBridgeAvailable ? "desktop" : "acp"));
     const supported = getSupportedThoughtLevels(sel.model, this.availableFullModelIds);
-    const rawPolicy = meta.isSideQuestion
-      ? "plan"
-      : (meta.execPolicy ?? this.config.defaultExecPolicy);
+    const rawPolicy = this.resolveSessionExecPolicy(meta);
     const effectivePolicy: ExecPolicy =
       (channel === "codex" || channel === "desktop") && rawPolicy === "ask"
         ? "auto"
@@ -6473,9 +6484,7 @@ export class DaemonRuntime {
     const t0 = Date.now();
     const meta = this.metaStore.get(sessionId);
     const effectiveReadOnly = Boolean(
-      input.readOnly ||
-        meta.isSideQuestion ||
-        (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan"
+      input.readOnly || this.resolveSessionExecPolicy(meta) === "plan"
     );
     const sel = this.resolveSessionModelSelection(sessionId);
     const explicitModel = sel.explicitFullModel;
@@ -6699,9 +6708,7 @@ export class DaemonRuntime {
     }
 
     const meta = this.metaStore.get(sessionId);
-    const readOnlyPlan =
-      !meta.isSideQuestion &&
-      (meta.execPolicy ?? this.config.defaultExecPolicy) === "plan";
+    const readOnlyPlan = !meta.isSideQuestion && this.resolveSessionExecPolicy(meta) === "plan";
 
     let interveningContext: string | undefined;
     if (meta.codexUpdatedAt) {
@@ -6755,7 +6762,7 @@ export class DaemonRuntime {
     const preTurnAutoTitle = meta.autoTitle?.trim() || "";
     const effectiveCodexModel = normalizeCodexModelId(modelId ?? meta.lastModel);
     const cwd = decodeCwd(input.cwd || meta.projectPath || this.config.defaultCwd);
-    const execPolicy = meta.execPolicy ?? this.config.defaultExecPolicy;
+    const execPolicy = this.resolveSessionExecPolicy(meta);
     const userTs = Date.now();
     const userCreatedAt = new Date(userTs).toISOString();
 
@@ -7036,6 +7043,7 @@ export class DaemonRuntime {
     const delayedRecovery = this.readOwnMergedTranscript(sessionId, 5).length > 0;
     const effectiveText = formatContinuedRelayPrompt(rawText, ancestors, {
       isSideQuestion: Boolean(meta.isSideQuestion),
+      readOnly: this.resolveSessionExecPolicy(meta) === "plan",
       sourceHint: "codex_handoff",
       delayedRecovery
     });
@@ -7076,17 +7084,16 @@ export class DaemonRuntime {
     let acpBridge: AcpBridge | null = null;
     try {
       const meta = this.metaStore.get(sessionId);
-      const desiredPolicy: ExecPolicy = meta.isSideQuestion
-        ? "plan"
-        : (meta.execPolicy ?? this.config.defaultExecPolicy);
-      const forceAcpForPlan =
-        (!meta.isSideQuestion || this.desktopSendSupportsReadOnly === false) &&
-        desiredPolicy === "plan" &&
-        !this.disableAcp;
+      const desiredPolicy: ExecPolicy = this.resolveSessionExecPolicy(meta);
+      const forceAcpForPolicy =
+        !this.disableAcp &&
+        (desiredPolicy === "plan"
+          ? !meta.isSideQuestion || this.desktopSendSupportsReadOnly === false
+          : Boolean(meta.isSideQuestion));
 
       const preferred = this.resolveSessionAppDataDir(sessionId);
       if (
-        !forceAcpForPlan &&
+        !forceAcpForPolicy &&
         UUID_RE.test(sessionId) &&
         preferred === "antigravity" &&
         (await this.desktopBridge.isAvailable())

@@ -2022,7 +2022,8 @@ test("DaemonRuntime enforces Codex /btw read-only execPolicy and blocks revoked 
     assert.equal(sent.length, 0);
     await assert.rejects(() => openTestSession(priv, info.deviceId, clientId, clientKp));
 
-    // Verify Codex /btw forces execPolicy = "plan" and refuses escalation via session.setConfig
+    // Verify Codex /btw defaults to execPolicy = "plan", preserves "plan" on model/config refresh,
+    // and allows explicit manual unlock via session.setConfig
     priv.codexBridge.detectStatus = () => ({ available: true }) as { available: boolean };
     priv.codexBridge.runTurn = async () =>
       new Promise(() => undefined) as never;
@@ -2034,12 +2035,19 @@ test("DaemonRuntime enforces Codex /btw read-only execPolicy and blocks revoked 
     assert.equal(res.via, "codex");
     assert.equal(priv.metaStore.get(res.sessionId).execPolicy, "plan");
 
-    const updatedCfg = (await priv.dispatchRpc(
+    const modelOnlyCfg = (await priv.dispatchRpc(
+      "session.setConfig",
+      { sessionId: res.sessionId, model: "codex" },
+      "iphone-ok"
+    )) as { config: { execPolicy: string } };
+    assert.equal(modelOnlyCfg.config.execPolicy, "plan");
+
+    const unlockedCfg = (await priv.dispatchRpc(
       "session.setConfig",
       { sessionId: res.sessionId, model: "codex", execPolicy: "auto" },
       "iphone-ok"
     )) as { config: { execPolicy: string } };
-    assert.equal(updatedCfg.config.execPolicy, "plan");
+    assert.equal(unlockedCfg.config.execPolicy, "auto");
   } finally {
     await runtime.stop();
     if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;
@@ -2796,15 +2804,15 @@ test("Codex-only side question switches to Antigravity model without Session not
       }
     };
 
-    // Switching from Codex to Gemini on the side question must NOT fail with Session not found
+    // Switching from Codex to Gemini on the side question (model-only patch) preserves default read-only plan
+    // and must NOT fail with Session not found
     const cfgRes = (await priv.dispatchRpc("session.setConfig", {
       sessionId: codexSideId,
       model: "gemini-4-neon",
-      thoughtLevel: "medium",
-      execPolicy: "auto"
+      thoughtLevel: "medium"
     })) as { config: { model: string; thoughtLevel?: string; execPolicy: string } };
     assert.equal(cfgRes.config.model, "gemini-4-neon");
-    assert.equal(cfgRes.config.execPolicy, "plan", "side question must stay locked in read-only plan mode");
+    assert.equal(cfgRes.config.execPolicy, "plan", "side question remains read-only plan until manually unlocked");
 
     // Sending a follow-up prompt seamlessly hands off to Antigravity Desktop read-only conversation
     const promptRes = (await priv.dispatchRpc("session.prompt", {
@@ -3210,4 +3218,138 @@ test("cleanUserInput strips ACP /plan prefix combined with side-question relay w
     "旁路问题：继续\n" +
     "</USER_REQUEST>";
   assert.equal(cleanUserInput(raw), "继续");
+});
+
+test("side questions default to plan read-only and allow manual unlock to auto or ask via session.setConfig", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-side-unlock-"));
+  const runtime = new DaemonRuntime(tmp);
+  const agySideSid = "12121212-1212-4212-8212-121212121212";
+  const codexSideSid = "34343434-3434-4434-8434-343434343434";
+
+  const desktopSendCalls: Array<Record<string, unknown>> = [];
+  const acpCalls: Array<{ op: string; sid: string; payload?: unknown }> = [];
+
+  try {
+    await runtime.start({ disableAcp: true });
+    const priv = runtime as unknown as {
+      disableAcp: boolean;
+      metaStore: SessionMetaStore;
+      desktopBridge: {
+        isAvailable: () => Promise<boolean>;
+        getConversationState: (id: string) => Promise<{ exists: boolean; updateTime?: string }>;
+        sendMessage: (inp: Record<string, unknown>) => Promise<void>;
+      };
+      acpBridges: Map<string, unknown>;
+      dispatchRpc: (
+        method: string,
+        params: Record<string, unknown>
+      ) => Promise<{ config: { execPolicy: string; executionChannel?: string } }>;
+      sendPromptSmart: (sid: string, inp: { text: string; cwd: string }) => Promise<void>;
+    };
+    priv.disableAcp = false;
+    priv.desktopBridge = {
+      isAvailable: async () => true,
+      getConversationState: async () => ({ exists: true, updateTime: "2026-12-28T00:00:00Z" }),
+      sendMessage: async (inp) => {
+        desktopSendCalls.push(inp);
+      }
+    };
+
+    const loadedSet = new Set<string>();
+    const cfgState = new Map<string, { execPolicy: string; model: string; thoughtLevel: string }>();
+    const appliedBackend = new Map<string, string>();
+    priv.acpBridges.set("antigravity", {
+      hasSessionLoaded: (id: string) => loadedSet.has(id),
+      loadOrResumeSession: async (id: string) => {
+        loadedSet.add(id);
+        const st = {
+          execPolicy: "plan",
+          model: "gemini-pro-orchestrator-neon",
+          thoughtLevel: "high"
+        };
+        cfgState.set(id, st);
+        appliedBackend.set(id, "plan");
+        acpCalls.push({ op: "load", sid: id });
+        return st;
+      },
+      getSessionConfig: (id: string) => cfgState.get(id),
+      getAppliedBackendExecPolicy: (id: string) => appliedBackend.get(id),
+      setConfig: async (
+        id: string,
+        patch: { execPolicy?: string; model?: string; thoughtLevel?: string }
+      ) => {
+        acpCalls.push({ op: "setConfig", sid: id, payload: patch });
+        const cur = cfgState.get(id) ?? {
+          execPolicy: "plan",
+          model: "gemini-pro-orchestrator-neon",
+          thoughtLevel: "high"
+        };
+        if (patch.execPolicy) {
+          cur.execPolicy = patch.execPolicy;
+          appliedBackend.set(id, patch.execPolicy);
+        }
+        if (patch.model) cur.model = patch.model;
+        if (patch.thoughtLevel) cur.thoughtLevel = patch.thoughtLevel;
+        cfgState.set(id, cur);
+        return { ...cur, executionChannel: "acp" };
+      },
+      sendPrompt: async (id: string, inp: { text: string }) => {
+        acpCalls.push({ op: "prompt", sid: id, payload: inp.text });
+      },
+      isRunningSession: () => false,
+      closeSession: async () => {},
+      stop: () => {}
+    });
+
+    // Side questions start in read-only "plan" by default
+    priv.metaStore.update(agySideSid, {
+      isSideQuestion: true,
+      execPolicy: "plan",
+      lastModel: "gemini-pro-orchestrator-neon",
+      projectPath: tmp
+    });
+    priv.metaStore.update(codexSideSid, {
+      isSideQuestion: true,
+      execPolicy: "plan",
+      lastModel: "codex:gpt-6.3-high",
+      codexUpdatedAt: "2026-12-28T00:00:00.000Z",
+      projectPath: tmp
+    });
+
+    // Manually unlock Antigravity side question to "auto"
+    const unlockAgy = await priv.dispatchRpc("session.setConfig", {
+      sessionId: agySideSid,
+      execPolicy: "auto"
+    });
+    assert.equal(unlockAgy.config.execPolicy, "auto");
+    assert.equal(priv.metaStore.get(agySideSid).execPolicy, "auto");
+
+    // Subsequent prompt routes via ACP in "auto" mode (does not stay stuck on Desktop readOnly stub)
+    await priv.sendPromptSmart(agySideSid, { text: "执行修改", cwd: tmp });
+    assert.equal(desktopSendCalls.length, 0);
+    assert.equal(
+      acpCalls.some((c) => c.op === "prompt" && c.sid === agySideSid && c.payload === "执行修改"),
+      true
+    );
+    assert.equal(appliedBackend.get(agySideSid), "auto");
+
+    // Can switch back to read-only "plan" cleanly
+    const relockAgy = await priv.dispatchRpc("session.setConfig", {
+      sessionId: agySideSid,
+      execPolicy: "plan"
+    });
+    assert.equal(relockAgy.config.execPolicy, "plan");
+    assert.equal(priv.metaStore.get(agySideSid).execPolicy, "plan");
+
+    // Codex side question can also be manually unlocked to "auto"
+    const unlockCodex = await priv.dispatchRpc("session.setConfig", {
+      sessionId: codexSideSid,
+      execPolicy: "auto"
+    });
+    assert.equal(unlockCodex.config.execPolicy, "auto");
+    assert.equal(priv.metaStore.get(codexSideSid).execPolicy, "auto");
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
