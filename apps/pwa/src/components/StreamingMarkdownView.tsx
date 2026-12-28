@@ -121,7 +121,12 @@ export function StreamingMarkdownView({
       {visibleContent && (
         <div className={isStreaming || isAnimating ? "md-split md-streaming" : "md-split"}>
           {pieces.map((piece, i) => (
-            <MarkdownView key={i} content={piece} onOpenFile={onOpenFile} />
+            <MarkdownView
+              key={i}
+              content={piece}
+              isStreaming={(isStreaming || isAnimating) && i === pieces.length - 1}
+              onOpenFile={onOpenFile}
+            />
           ))}
         </div>
       )}

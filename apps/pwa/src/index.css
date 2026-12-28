@@ -745,3 +745,71 @@ button {
     font-size: max(16px, 1em);
   }
 }
+
+/* Mermaid visual diagram cards & zoom lightbox */
+.md-body .md-mermaid-wrap {
+  background: var(--bg-grouped-2);
+}
+.md-body .md-mermaid-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.md-body .md-mermaid-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ios-blue);
+}
+.md-body .md-mermaid-btn[hidden] {
+  display: none;
+}
+.md-body .md-mermaid-stage {
+  padding: 12px 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  background: var(--bg-grouped-2);
+}
+.md-body .md-mermaid-stage.hidden,
+.md-body .md-mermaid-source.hidden {
+  display: none;
+}
+.md-body .md-mermaid-stage[data-rendered="1"] {
+  cursor: zoom-in;
+}
+.md-body .md-mermaid-stage svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
+.md-body .md-mermaid-status {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--label-2);
+}
+.md-body .md-mermaid-status.md-mermaid-error {
+  padding: 8px 10px 6px;
+  text-align: left;
+  font-size: 12px;
+  color: var(--label-3);
+  border-bottom: 0.5px solid var(--separator);
+}
+.md-body .md-mermaid-source {
+  background: var(--code-bg);
+}
+.md-mermaid-lightbox-scroll {
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
+}
+.md-mermaid-lightbox-canvas svg {
+  display: block;
+  width: 100% !important;
+  max-width: none !important;
+  height: auto !important;
+}

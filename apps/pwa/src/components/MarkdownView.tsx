@@ -1,7 +1,14 @@
-import { memo, useEffect, useMemo, useRef, type MouseEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { Marked, Renderer, type Tokens } from "marked";
 import DOMPurify from "dompurify";
 import { hljs } from "../utils/highlight";
+import {
+  getCachedMermaidSvg,
+  renderMermaidSvg,
+  type MermaidRenderOutput
+} from "../utils/mermaid-render";
+import { acquireTopOverlay } from "../utils/top-surface";
 
 function escapeAttr(value: string): string {
   return value
@@ -131,6 +138,11 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
     const rawLang = (lang || "").trim().split(/\s+/)[0] || "";
     const safeLangToken = rawLang.replace(/[^a-zA-Z0-9_+#.-]/g, "");
     const langLabel = rawLang || "code";
+    if (rawLang.toLowerCase() === "mermaid") {
+      return `<div class="md-code-wrap md-mermaid-wrap" data-mermaid-block="1"><div class="md-code-header"><span class="md-code-lang" data-mermaid-label="1">流程图</span><div class="md-mermaid-actions"><button type="button" class="ios-press md-mermaid-btn" data-mermaid-zoom="1" hidden>放大</button><button type="button" class="ios-press md-mermaid-btn" data-mermaid-toggle="1">源码</button><button type="button" class="ios-press md-mermaid-btn" data-copy-code="1">复制</button></div></div><div class="md-mermaid-stage" data-mermaid-stage="1"><div class="md-mermaid-status">正在绘制流程图…</div></div><pre class="md-mermaid-source hidden"><code class="language-mermaid">${escapeAttr(
+        text
+      )}</code></pre></div>\n`;
+    }
     const langClass = safeLangToken ? ` class="language-${escapeAttr(safeLangToken)}"` : "";
     return `<div class="md-code-wrap"><div class="md-code-header"><span class="md-code-lang font-mono">${escapeAttr(
       langLabel
@@ -164,14 +176,170 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
   const rawHtml = md.parse(content || "") as string;
   return DOMPurify.sanitize(rawHtml, {
     ADD_TAGS: ["button"],
-    ADD_ATTR: ["data-local-file", "data-line-range", "data-copy-code", "target", "rel", "type"]
+    ADD_ATTR: [
+      "data-local-file",
+      "data-line-range",
+      "data-copy-code",
+      "data-mermaid-block",
+      "data-mermaid-label",
+      "data-mermaid-stage",
+      "data-mermaid-zoom",
+      "data-mermaid-toggle",
+      "hidden",
+      "target",
+      "rel",
+      "type"
+    ]
   });
 }
 
 interface MarkdownViewProps {
   content: string;
   baseFilePath?: string;
+  isStreaming?: boolean;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
+}
+
+interface MermaidDialogState {
+  svg: string;
+  title: string;
+  width: number;
+  height: number;
+}
+
+function applyMermaidResult(
+  blockEl: HTMLElement,
+  out: MermaidRenderOutput,
+  renderKey: string
+): void {
+  const stageEl = blockEl.querySelector<HTMLElement>("[data-mermaid-stage='1']");
+  const labelEl = blockEl.querySelector<HTMLElement>("[data-mermaid-label='1']");
+  const zoomBtn = blockEl.querySelector<HTMLButtonElement>("[data-mermaid-zoom='1']");
+  const toggleBtn = blockEl.querySelector<HTMLButtonElement>("[data-mermaid-toggle='1']");
+  const sourceEl = blockEl.querySelector<HTMLElement>(".md-mermaid-source");
+  if (!stageEl) return;
+
+  stageEl.innerHTML = out.svg;
+  stageEl.dataset.svgWidth = String(out.width || 640);
+  stageEl.dataset.svgHeight = String(out.height || 400);
+  stageEl.dataset.rendered = "1";
+  blockEl.dataset.renderedKey = renderKey;
+  if (labelEl) labelEl.textContent = out.label;
+  if (zoomBtn) zoomBtn.hidden = false;
+  if (toggleBtn) toggleBtn.hidden = false;
+  if (toggleBtn?.dataset.mode !== "source") {
+    stageEl.classList.remove("hidden");
+    sourceEl?.classList.add("hidden");
+  }
+}
+
+function applyMermaidFallback(blockEl: HTMLElement): void {
+  const stageEl = blockEl.querySelector<HTMLElement>("[data-mermaid-stage='1']");
+  const zoomBtn = blockEl.querySelector<HTMLButtonElement>("[data-mermaid-zoom='1']");
+  const toggleBtn = blockEl.querySelector<HTMLButtonElement>("[data-mermaid-toggle='1']");
+  const sourceEl = blockEl.querySelector<HTMLElement>(".md-mermaid-source");
+  if (stageEl) {
+    stageEl.innerHTML =
+      '<div class="md-mermaid-status md-mermaid-error">当前图表语法暂不支持可视化，已切换为源码显示</div>';
+    stageEl.dataset.rendered = "";
+    stageEl.classList.remove("hidden");
+  }
+  if (zoomBtn) zoomBtn.hidden = true;
+  if (toggleBtn) toggleBtn.hidden = true;
+  sourceEl?.classList.remove("hidden");
+}
+
+function MermaidLightbox({
+  dialog,
+  onClose
+}: {
+  dialog: MermaidDialogState;
+  onClose: () => void;
+}) {
+  const [scale, setScale] = useState<number>(() => {
+    if (typeof window === "undefined") return 1;
+    const availW = Math.max(280, window.innerWidth - 40);
+    const naturalW = dialog.width || 640;
+    const fit = availW / naturalW;
+    return Math.max(0.75, Math.min(1.6, Number(fit.toFixed(2))));
+  });
+
+  useEffect(() => {
+    const release = acquireTopOverlay("lightbox");
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      release();
+    };
+  }, [onClose]);
+
+  const baseW = dialog.width > 0 ? dialog.width : 640;
+  const targetWidthPx = Math.max(260, Math.round(baseW * scale));
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[85] flex flex-col bg-[var(--bg-system)] ios-anim-fade"
+      role="dialog"
+      aria-modal="true"
+      aria-label={dialog.title}
+    >
+      <div
+        className="shrink-0 flex items-center justify-between gap-2 px-3 border-b border-[var(--separator)] bg-[var(--glass-bg-strong)] backdrop-blur-md"
+        style={{
+          paddingTop: "calc(10px + env(safe-area-inset-top, 0px))",
+          paddingBottom: "10px"
+        }}
+      >
+        <span className="ios-headline text-[var(--label)] truncate">{dialog.title}</span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.max(0.5, Number((s - 0.25).toFixed(2))))}
+            className="ios-press h-8 px-2.5 rounded-[9px] bg-[var(--fill-3)] text-[13px] font-semibold text-[var(--label)]"
+            aria-label="缩小"
+          >
+            －
+          </button>
+          <button
+            type="button"
+            onClick={() => setScale(1)}
+            className="ios-press h-8 px-2.5 rounded-[9px] bg-[var(--fill-3)] text-[12px] font-semibold text-[var(--label-2)] tabular-nums"
+          >
+            {Math.round(scale * 100)}%
+          </button>
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.min(3, Number((s + 0.25).toFixed(2))))}
+            className="ios-press h-8 px-2.5 rounded-[9px] bg-[var(--fill-3)] text-[13px] font-semibold text-[var(--label)]"
+            aria-label="放大"
+          >
+            ＋
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="ios-press h-8 px-3 rounded-[9px] bg-[var(--ios-blue)] text-[13px] font-semibold text-white ml-1"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+      <div
+        className="flex-1 overflow-auto p-4 md-mermaid-lightbox-scroll"
+        style={{ paddingBottom: "calc(20px + env(safe-area-inset-bottom, 0px))" }}
+      >
+        <div
+          className="md-mermaid-lightbox-canvas mx-auto"
+          style={{ width: `${targetWidthPx}px` }}
+          dangerouslySetInnerHTML={{ __html: dialog.svg }}
+        />
+      </div>
+    </div>,
+    document.body
+  );
 }
 
 /**
@@ -181,30 +349,127 @@ interface MarkdownViewProps {
  */
 export const MarkdownView = memo(MarkdownViewImpl);
 
-function MarkdownViewImpl({ content, baseFilePath, onOpenFile }: MarkdownViewProps) {
+function MarkdownViewImpl({
+  content,
+  baseFilePath,
+  isStreaming = false,
+  onOpenFile
+}: MarkdownViewProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const [isDark, setIsDark] = useState<boolean>(() =>
+    typeof document !== "undefined" ? document.documentElement.classList.contains("dark") : false
+  );
+  const [zoomDialog, setZoomDialog] = useState<MermaidDialogState | null>(null);
+
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const root = document.documentElement;
+    const sync = () => setIsDark(root.classList.contains("dark"));
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(root, { attributes: true, attributeFilter: ["class"] });
+    return () => obs.disconnect();
+  }, []);
 
   const html = useMemo(
     () => renderMarkdownHtml(content, baseFilePath),
     [content, baseFilePath]
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+
     el.querySelectorAll("pre code").forEach((block) => {
       const codeEl = block as HTMLElement;
-      if (codeEl.dataset.highlighted) return;
+      if (codeEl.classList.contains("language-mermaid") || codeEl.dataset.highlighted) return;
       try {
         hljs.highlightElement(codeEl);
       } catch {
         // ignore unknown language
       }
     });
-  }, [html]);
+
+    const blocks = Array.from(
+      el.querySelectorAll<HTMLElement>("[data-mermaid-block='1']")
+    );
+    if (blocks.length === 0) return;
+
+    let cancelled = false;
+    for (const blockEl of blocks) {
+      const codeEl = blockEl.querySelector<HTMLElement>(".md-mermaid-source code");
+      if (!codeEl) continue;
+      const rawCode = (codeEl.textContent || "").trim();
+      if (!rawCode) continue;
+      const renderKey = `${isDark ? "dark" : "light"}:${rawCode}`;
+      if (blockEl.dataset.renderedKey === renderKey) continue;
+
+      const cached = getCachedMermaidSvg(rawCode, isDark);
+      if (cached) {
+        applyMermaidResult(blockEl, cached, renderKey);
+        continue;
+      }
+
+      void renderMermaidSvg(rawCode, { isDark })
+        .then((out) => {
+          if (cancelled || !el.contains(blockEl)) return;
+          if ((codeEl.textContent || "").trim() !== rawCode) return;
+          applyMermaidResult(blockEl, out, renderKey);
+        })
+        .catch(() => {
+          if (cancelled || !el.contains(blockEl)) return;
+          if (!isStreaming) {
+            applyMermaidFallback(blockEl);
+          }
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [html, isStreaming, isDark]);
 
   function handleClick(e: MouseEvent<HTMLDivElement>) {
     const target = e.target as HTMLElement | null;
+    const toggleBtn = target?.closest("button[data-mermaid-toggle]") as HTMLButtonElement | null;
+    if (toggleBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const wrap = toggleBtn.closest<HTMLElement>("[data-mermaid-block='1']");
+      const stageEl = wrap?.querySelector<HTMLElement>("[data-mermaid-stage='1']");
+      const sourceEl = wrap?.querySelector<HTMLElement>(".md-mermaid-source");
+      if (stageEl && sourceEl) {
+        const showSource = toggleBtn.dataset.mode !== "source";
+        toggleBtn.dataset.mode = showSource ? "source" : "diagram";
+        toggleBtn.textContent = showSource ? "图表" : "源码";
+        stageEl.classList.toggle("hidden", showSource);
+        sourceEl.classList.toggle("hidden", !showSource);
+      }
+      return;
+    }
+
+    const zoomBtn = target?.closest("button[data-mermaid-zoom]") as HTMLButtonElement | null;
+    const tappedStage = !zoomBtn
+      ? (target?.closest("[data-mermaid-stage='1']") as HTMLElement | null)
+      : null;
+    if (zoomBtn || (tappedStage && tappedStage.dataset.rendered === "1")) {
+      e.preventDefault();
+      e.stopPropagation();
+      const wrap = (zoomBtn ?? tappedStage)?.closest<HTMLElement>("[data-mermaid-block='1']");
+      const stageEl = wrap?.querySelector<HTMLElement>("[data-mermaid-stage='1']");
+      const labelEl = wrap?.querySelector<HTMLElement>("[data-mermaid-label='1']");
+      const svgEl = stageEl?.querySelector("svg");
+      if (stageEl && svgEl) {
+        setZoomDialog({
+          svg: stageEl.innerHTML,
+          title: labelEl?.textContent || "流程图",
+          width: Number(stageEl.dataset.svgWidth || 640),
+          height: Number(stageEl.dataset.svgHeight || 400)
+        });
+      }
+      return;
+    }
+
     const copyBtn = target?.closest("button[data-copy-code]") as HTMLButtonElement | null;
     if (copyBtn) {
       e.preventDefault();
@@ -239,11 +504,16 @@ function MarkdownViewImpl({ content, baseFilePath, onOpenFile }: MarkdownViewPro
   }
 
   return (
-    <div
-      ref={ref}
-      onClick={handleClick}
-      className="md-body"
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    <>
+      <div
+        ref={ref}
+        onClick={handleClick}
+        className="md-body"
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+      {zoomDialog && (
+        <MermaidLightbox dialog={zoomDialog} onClose={() => setZoomDialog(null)} />
+      )}
+    </>
   );
 }
