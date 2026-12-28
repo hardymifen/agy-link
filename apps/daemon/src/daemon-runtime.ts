@@ -175,6 +175,13 @@ export interface ParsedAskQuestionItem {
   isMultiSelect?: boolean;
 }
 
+function isDesktopReadOnlyUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\bread-?only\b.*not\s+supported|flag provided but not defined:\s*-*read-?only|unknown\s+flag:\s*-*read-?only|READ_ONLY_UNSUPPORTED/i.test(
+    msg
+  );
+}
+
 function toolOutputToText(output: unknown): string {
   if (typeof output === "string") return output;
   if (Array.isArray(output)) {
@@ -846,6 +853,7 @@ export class DaemonRuntime {
     string,
     { startedAt: number; timer: NodeJS.Timeout | null; model?: string }
   >();
+  private desktopSendSupportsReadOnly: boolean | null = null;
   private desktopSessionModels = new Map<string, string>();
   private createdDesktopMetadata = new Map<
     string,
@@ -4553,46 +4561,60 @@ export class DaemonRuntime {
               lastViewedAt: new Date(nowMs).toISOString()
             });
 
-            const entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string } = {
-              startedAt: nowMs,
-              timer: null,
-              model: fullModel
-            };
-            this.desktopRunningSessions.set(sideSid, entry);
-            if (!this.internalDesktopWatches.has(sideSid)) {
-              const sub = this.subscribeClientToBrainWatch("", sideSid, { skipInitial: true });
-              this.internalDesktopWatches.set(sideSid, sub.unsubscribe);
-            }
-            this.brainWatcher.setFastPoll(sideSid, true);
-
             if (images.length > 0) {
-              void this.sendPromptViaDesktop(sideSid, {
-                text: wrappedPrompt,
-                images,
-                readOnly: true
-              }).catch(
-                (err) => {
-                  const msg = err instanceof Error ? err.message : String(err);
-                  this.desktopRunningSessions.delete(sideSid);
-                  this.brainWatcher.setFastPoll(sideSid, false);
-                  const unsub = this.internalDesktopWatches.get(sideSid);
-                  if (unsub) {
-                    this.internalDesktopWatches.delete(sideSid);
-                    unsub();
-                  }
-                  this.sideErrorTurns.set(sideSid, {
-                    id: `err-${Date.now()}`,
-                    role: "system",
-                    content: `旁路发送失败：${msg}`
-                  });
-                  void this.broadcastEvent("session.event", {
-                    sessionId: sideSid,
-                    kind: "error",
-                    message: msg
-                  });
+              const dispatchPromise =
+                this.desktopSendSupportsReadOnly === false && !this.disableAcp
+                  ? this.sendPromptSmart(sideSid, {
+                      text: wrappedPrompt,
+                      images,
+                      cwd: resolvedCwd
+                    })
+                  : this.sendPromptViaDesktop(sideSid, {
+                      text: wrappedPrompt,
+                      images,
+                      readOnly: true
+                    }).catch((err) => {
+                      if (!this.disableAcp && isDesktopReadOnlyUnsupportedError(err)) {
+                        return this.sendPromptSmart(sideSid, {
+                          text: wrappedPrompt,
+                          images,
+                          cwd: resolvedCwd
+                        });
+                      }
+                      throw err;
+                    });
+              void dispatchPromise.catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                this.desktopRunningSessions.delete(sideSid);
+                this.brainWatcher.setFastPoll(sideSid, false);
+                const unsub = this.internalDesktopWatches.get(sideSid);
+                if (unsub) {
+                  this.internalDesktopWatches.delete(sideSid);
+                  unsub();
                 }
-              );
+                this.sideErrorTurns.set(sideSid, {
+                  id: `err-${Date.now()}`,
+                  role: "system",
+                  content: `旁路发送失败：${msg}`
+                });
+                void this.broadcastEvent("session.event", {
+                  sessionId: sideSid,
+                  kind: "error",
+                  message: msg
+                });
+              });
             } else {
+              const entry: { startedAt: number; timer: NodeJS.Timeout | null; model?: string } = {
+                startedAt: nowMs,
+                timer: null,
+                model: fullModel
+              };
+              this.desktopRunningSessions.set(sideSid, entry);
+              if (!this.internalDesktopWatches.has(sideSid)) {
+                const sub = this.subscribeClientToBrainWatch("", sideSid, { skipInitial: true });
+                this.internalDesktopWatches.set(sideSid, sub.unsubscribe);
+              }
+              this.brainWatcher.setFastPoll(sideSid, true);
               this.pollDesktopTurnCompletion(sideSid, entry, undefined, { notify: false });
             }
 
@@ -6427,13 +6449,6 @@ export class DaemonRuntime {
     };
     this.desktopRunningSessions.set(sessionId, entry);
 
-    void this.broadcastEvent("session.event", {
-      sessionId,
-      kind: "turn_start",
-      ts: t0,
-      via: "desktop"
-    });
-
     try {
       await this.desktopBridge.sendMessage({
         conversationId: sessionId,
@@ -6443,6 +6458,9 @@ export class DaemonRuntime {
         ...(effectiveReadOnly ? { readOnly: true } : {})
       });
     } catch (err) {
+      if (effectiveReadOnly && isDesktopReadOnlyUnsupportedError(err)) {
+        this.desktopSendSupportsReadOnly = false;
+      }
       if (this.desktopRunningSessions.get(sessionId) === entry) {
         this.desktopRunningSessions.delete(sessionId);
       }
@@ -6454,6 +6472,13 @@ export class DaemonRuntime {
       this.brainWatcher.setFastPoll(sessionId, false);
       throw err;
     }
+
+    void this.broadcastEvent("session.event", {
+      sessionId,
+      kind: "turn_start",
+      ts: t0,
+      via: "desktop"
+    });
 
     this.pollDesktopTurnCompletion(sessionId, entry, preUpdateTime, {
       notify: !meta.isSideQuestion
@@ -6942,7 +6967,9 @@ export class DaemonRuntime {
         ? "plan"
         : (meta.execPolicy ?? this.config.defaultExecPolicy);
       const forceAcpForPlan =
-        !meta.isSideQuestion && desiredPolicy === "plan" && !this.disableAcp;
+        (!meta.isSideQuestion || this.desktopSendSupportsReadOnly === false) &&
+        desiredPolicy === "plan" &&
+        !this.disableAcp;
 
       const preferred = this.resolveSessionAppDataDir(sessionId);
       if (
@@ -6966,8 +6993,19 @@ export class DaemonRuntime {
             return;
           }
         } catch (err) {
-          if (usedDesktop) throw err;
-          // If ConversationService lookup failed transiently, fall through to ACP
+          if (usedDesktop) {
+            if (
+              desiredPolicy === "plan" &&
+              !this.disableAcp &&
+              isDesktopReadOnlyUnsupportedError(err)
+            ) {
+              usedDesktop = false;
+            } else {
+              throw err;
+            }
+          }
+          // If ConversationService lookup failed or Desktop send-message lacks --read-only,
+          // fall through to ACP.
         }
       }
 

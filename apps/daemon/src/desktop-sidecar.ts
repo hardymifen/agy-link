@@ -16,6 +16,55 @@ const MAX_ATTACHED_IMAGES = 4;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MODEL_ID_RE = /^[A-Za-z0-9._-]+$/;
 
+class ReadOnlyFlagUnsupportedError extends Error {
+  readonly code = "READ_ONLY_UNSUPPORTED";
+  constructor() {
+    super("Read-only CLI prompt execution is not supported by agentapi");
+    this.name = "ReadOnlyFlagUnsupportedError";
+  }
+}
+
+function isReadOnlyFlagUnsupportedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /flag provided but not defined:\s*-*read-?only|unknown\s+flag:\s*-*read-?only/i.test(
+    msg
+  );
+}
+
+async function runAgentApiSendMessage(
+  runAgentApi: (args: string[], projectId?: string) => Promise<string>,
+  conversationId: string,
+  content: string,
+  options: { model?: string; readOnly: boolean }
+): Promise<void> {
+  const args = ["send-message", "--as-user"];
+  if (options.readOnly) {
+    args.push("--read-only");
+  }
+  if (options.model) {
+    args.push(`--model=${options.model}`);
+  }
+  args.push("--", conversationId, content);
+  try {
+    await runAgentApi(args);
+  } catch (err) {
+    if (options.readOnly && isReadOnlyFlagUnsupportedError(err)) {
+      throw new ReadOnlyFlagUnsupportedError();
+    }
+    throw err;
+  }
+}
+
+function sendReadOnlyUnsupportedIfMatched(res: http.ServerResponse, err: unknown): boolean {
+  if (!(err instanceof ReadOnlyFlagUnsupportedError)) return false;
+  sendJson(res, 400, {
+    ok: false,
+    code: err.code,
+    error: err.message
+  });
+  return true;
+}
+
 const MIME_EXT_MAP: Record<string, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
@@ -538,10 +587,15 @@ export async function startDesktopSidecarServer(
             throw new Error("CreateConversation did not return a valid conversation id");
           }
           if (deferredReadOnlyPrompt && prompt) {
-            const roArgs = ["send-message", "--as-user", "--read-only"];
-            if (model) roArgs.push(`--model=${model}`);
-            roArgs.push("--", convId, prompt);
-            await runAgentApi(roArgs);
+            try {
+              await runAgentApiSendMessage(runAgentApi, convId, prompt, {
+                model,
+                readOnly: true
+              });
+            } catch (err) {
+              if (sendReadOnlyUnsupportedIfMatched(res, err)) return;
+              throw err;
+            }
           }
           const metadata = (conv.metadata ?? {}) as Record<string, unknown>;
           sendJson(res, 200, {
@@ -654,16 +708,15 @@ export async function startDesktopSidecarServer(
             : undefined;
         const readOnly = body.readOnly === true;
 
-        const args = ["send-message", "--as-user"];
-        if (readOnly) {
-          args.push("--read-only");
+        try {
+          await runAgentApiSendMessage(runAgentApi, conversationId, content, {
+            model,
+            readOnly
+          });
+        } catch (err) {
+          if (sendReadOnlyUnsupportedIfMatched(res, err)) return;
+          throw err;
         }
-        if (model) {
-          args.push(`--model=${model}`);
-        }
-        args.push("--", conversationId, content);
-
-        await runAgentApi(args);
         sendJson(res, 200, {
           ok: true,
           conversationId,

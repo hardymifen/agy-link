@@ -39,6 +39,8 @@ import {
   formatRelayContextBlock,
   mergeLiveTurnSnapshot
 } from "../daemon-runtime.js";
+import { DesktopBridgeClient } from "../desktop-bridge-client.js";
+import { startDesktopSidecarServer } from "../desktop-sidecar.js";
 import {
   SecureSession,
   computePairProof,
@@ -2836,6 +2838,175 @@ test("Codex-only side question switches to Antigravity model without Session not
     assert.match(String(sentPrompts[0]?.text), /换 Gemini 再帮我补充风险点/);
   } finally {
     await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("sendPromptSmart falls back cleanly to AcpBridge in plan mode when Desktop send-message lacks --read-only, and remembers capability", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ro-fallback-"));
+  const runtime = new DaemonRuntime(tmp);
+  const sid1 = "db1c014b-2981-4554-b532-7c215b12ccd7";
+  const sid2 = "ec2d125c-3a92-4665-9643-8d326c23dde8";
+
+  const desktopSendCalls: Array<Record<string, unknown>> = [];
+  const acpLoaded: string[] = [];
+  const acpConfigs: Array<{ sessionId: string; patch: Record<string, unknown>; strictMode?: boolean }> = [];
+  const acpPrompts: Array<{ sessionId: string; text: string }> = [];
+
+  try {
+    await runtime.start({ disableAcp: true });
+    const priv = runtime as unknown as {
+      disableAcp: boolean;
+      metaStore: SessionMetaStore;
+      desktopBridge: {
+        isAvailable: () => Promise<boolean>;
+        getConversationState: (id: string) => Promise<{ exists: boolean; updateTime?: string }>;
+        sendMessage: (inp: Record<string, unknown>) => Promise<void>;
+      };
+      acpBridges: Map<string, unknown>;
+      desktopRunningSessions: Map<string, unknown>;
+      desktopSendSupportsReadOnly: boolean | null;
+      sendPromptSmart: (
+        sid: string,
+        inp: { text: string; cwd: string }
+      ) => Promise<void>;
+    };
+    priv.disableAcp = false;
+
+    priv.metaStore.update(sid1, {
+      isSideQuestion: true,
+      execPolicy: "plan",
+      lastModel: "gemini-pro-orchestrator-neon",
+      projectPath: tmp
+    });
+    priv.metaStore.update(sid2, {
+      isSideQuestion: true,
+      execPolicy: "plan",
+      lastModel: "gemini-pro-orchestrator-neon",
+      projectPath: tmp
+    });
+
+    priv.desktopBridge = {
+      isAvailable: async () => true,
+      getConversationState: async () => ({ exists: true, updateTime: "2026-12-28T00:00:00Z" }),
+      sendMessage: async (inp) => {
+        desktopSendCalls.push(inp);
+        throw new Error(
+          "DesktopBridge POST /send-message failed (500): agentapi send-message failed (1): flag provided but not defined: -read-only"
+        );
+      }
+    };
+
+    const loadedSet = new Set<string>();
+    const cfgState = new Map<string, { execPolicy: string; model: string; thoughtLevel: string }>();
+    priv.acpBridges.set("antigravity", {
+      hasSessionLoaded: (id: string) => loadedSet.has(id),
+      loadOrResumeSession: async (id: string) => {
+        acpLoaded.push(id);
+        loadedSet.add(id);
+        const st = { execPolicy: "default", model: "gemini-pro-orchestrator-neon", thoughtLevel: "medium" };
+        cfgState.set(id, st);
+        return st;
+      },
+      getSessionConfig: (id: string) => cfgState.get(id),
+      getAppliedBackendExecPolicy: (id: string) => cfgState.get(id)?.execPolicy,
+      setConfig: async (
+        id: string,
+        patch: Record<string, unknown>,
+        opts?: { strictMode?: boolean }
+      ) => {
+        acpConfigs.push({ sessionId: id, patch, strictMode: opts?.strictMode });
+        const cur = cfgState.get(id) ?? {
+          execPolicy: "default",
+          model: "gemini-pro-orchestrator-neon",
+          thoughtLevel: "medium"
+        };
+        if (typeof patch.execPolicy === "string") cur.execPolicy = patch.execPolicy;
+        if (typeof patch.model === "string") cur.model = patch.model;
+        if (typeof patch.thoughtLevel === "string") cur.thoughtLevel = patch.thoughtLevel;
+        cfgState.set(id, cur);
+        return cur;
+      },
+      sendPrompt: async (id: string, inp: { text: string }) => {
+        acpPrompts.push({ sessionId: id, text: inp.text });
+      },
+      isRunningSession: () => false,
+      closeSession: async () => {},
+      stop: () => {}
+    });
+
+    await priv.sendPromptSmart(sid1, { text: "请结合最新版本，合并你的改动", cwd: tmp });
+    assert.equal(desktopSendCalls.length, 1);
+    assert.equal(desktopSendCalls[0]?.readOnly, true);
+    assert.equal(priv.desktopSendSupportsReadOnly, false);
+    assert.equal(acpLoaded.includes(sid1), true);
+    assert.equal(
+      acpConfigs.some((c) => c.sessionId === sid1 && c.patch.execPolicy === "plan" && c.strictMode),
+      true
+    );
+    assert.deepEqual(acpPrompts[0], {
+      sessionId: sid1,
+      text: "请结合最新版本，合并你的改动"
+    });
+    assert.equal(priv.desktopRunningSessions.size, 0);
+
+    // Subsequent side-question turn skips the failing Desktop /send-message round-trip
+    await priv.sendPromptSmart(sid2, { text: "第二轮跟进", cwd: tmp });
+    assert.equal(desktopSendCalls.length, 1);
+    assert.equal(acpLoaded.includes(sid2), true);
+    assert.deepEqual(acpPrompts[1], {
+      sessionId: sid2,
+      text: "第二轮跟进"
+    });
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DesktopSidecar returns HTTP 400 READ_ONLY_UNSUPPORTED when agentapi rejects --read-only", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sidecar-ro-400-"));
+  const homeDir = path.join(tmp, "home");
+  const agDir = path.join(homeDir, ".gemini", "antigravity");
+  fs.mkdirSync(agDir, { recursive: true });
+
+  const mockAgentApi = path.join(tmp, "mock-agentapi.mjs");
+  fs.writeFileSync(
+    mockAgentApi,
+    `if (process.argv.includes("--read-only")) {
+  console.error("flag provided but not defined: -read-only");
+  process.exit(1);
+}
+console.log("ok");
+`,
+    "utf8"
+  );
+
+  let sidecar: Awaited<ReturnType<typeof startDesktopSidecarServer>> | null = null;
+  try {
+    sidecar = await startDesktopSidecarServer({
+      homeDir,
+      antigravityDir: agDir,
+      lsAddress: "",
+      csrfToken: "",
+      agentApiBin: { file: process.execPath, prefix: [mockAgentApi] }
+    });
+    const client = new DesktopBridgeClient(homeDir);
+    const sid = "11111111-1111-4111-8111-111111111111";
+
+    await assert.rejects(
+      () => client.sendMessage({ conversationId: sid, text: "readonly test", readOnly: true }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /\(400\)/);
+        assert.match(msg, /Read-only CLI prompt execution is not supported by agentapi/);
+        return true;
+      }
+    );
+
+    await client.sendMessage({ conversationId: sid, text: "normal test", readOnly: false });
+  } finally {
+    if (sidecar) await sidecar.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
