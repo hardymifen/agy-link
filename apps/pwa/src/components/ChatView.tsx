@@ -1,4 +1,5 @@
 import { LinkRoute } from "./LinkRoute";
+import { SessionStatusStrip } from "./SessionStatusStrip";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AudioTranscribeResult,
@@ -2183,6 +2184,24 @@ export function ChatView({
         header="切换受控电脑"
         width={250}
         align="right"
+      />
+
+      <SessionStatusStrip
+        hasDevice={Boolean(activeDevice)}
+        relayConnected={relayConnected}
+        deviceOnline={deviceOnline}
+        linkRevoked={linkRevoked}
+        loadingSession={loadingSession}
+        syncingSession={syncingSession}
+        bootHydrating={bootHydrating}
+        running={running}
+        waitingForApproval={Boolean(permissionRequest)}
+        sessionLoadError={sessionLoadError}
+        loadPhaseText={loadPhaseText}
+        serverConfirmedEmpty={serverConfirmedEmpty}
+        deviceName={activeDevice?.deviceName}
+        queuedCount={queuedMessages.length}
+        onRetry={onRetryLoadSession}
       />
 
       {/* Side-question return banner */}
