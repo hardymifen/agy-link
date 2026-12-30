@@ -1,6 +1,19 @@
-const CACHE_NAME = "agy-link-shell-v83";
+const CACHE_NAME = "agy-link-shell-v84";
 const CACHE_PREFIX = "agy-link-shell-";
-const NAV_NETWORK_TIMEOUT_MS = 1800;
+const NAV_NETWORK_TIMEOUT_MS = 2500;
+
+async function cacheOrReuseAsset(cache, url, fetchInit) {
+  const existing = await caches.match(url);
+  if (existing && existing.ok) {
+    await cache.put(url, existing.clone());
+    return;
+  }
+  const res = await fetch(url, fetchInit);
+  if (!res.ok) {
+    throw new Error(`Failed to precache asset: ${url}`);
+  }
+  await cache.put(url, res);
+}
 
 async function precacheHtmlAndAssets(cache, htmlRes, reqUrl) {
   const html = await htmlRes.clone().text();
@@ -15,16 +28,13 @@ async function precacheHtmlAndAssets(cache, htmlRes, reqUrl) {
           .filter(Boolean)
       )
     );
+    // Content-hashed /assets/* files are immutable: reuse matching entries from prior shell
+    // caches or browser HTTP cache so unchanged vendor bundles never re-download on upgrades.
     await Promise.all(
-      urls.map(async (u) => {
-        const res = await fetch(u, { cache: "no-store" });
-        if (!res.ok) {
-          throw new Error(`Failed to precache asset: ${u}`);
-        }
-        await cache.put(u, res);
-      })
+      urls.map((u) => cacheOrReuseAsset(cache, u, { cache: "default" }))
     );
   }
+  // Commit HTML only after all referenced JS/CSS assets are cached (atomic shell update).
   await cache.put(reqUrl || "./", htmlRes.clone());
 }
 
@@ -42,8 +52,17 @@ self.addEventListener("install", (event) => {
         "./icons/apple-touch-icon.png?v=2"
       ];
       try {
-        await cache.addAll(staticUrls);
-        const res = await fetch("./", { cache: "no-store" });
+        // Fetch fresh shell HTML in parallel with reusing/fetching static icons & manifest
+        const [, res] = await Promise.all([
+          Promise.all(
+            staticUrls.map((u) =>
+              cacheOrReuseAsset(cache, u, {
+                cache: u.includes("manifest") ? "no-cache" : "default"
+              })
+            )
+          ),
+          fetch("./", { cache: "no-store" })
+        ]);
         if (!res.ok) {
           throw new Error(`Shell fetch HTTP ${res.status}`);
         }
@@ -163,8 +182,10 @@ self.addEventListener("fetch", (event) => {
         if (cached && !hasBypassQuery && !url.pathname.endsWith("manifest.webmanifest")) {
           return cached;
         }
-        const controller =
-          typeof AbortController !== "undefined" ? new AbortController() : null;
+        // Only abort a slow network navigation when a cached shell exists to fall back to;
+        // on cold uncached boot, aborting at 2.5s only wastes a Funnel RTT and restarts from scratch.
+        const useTimeout = Boolean(cached) && typeof AbortController !== "undefined";
+        const controller = useTimeout ? new AbortController() : null;
         const timeoutId = controller
           ? setTimeout(() => controller.abort(), NAV_NETWORK_TIMEOUT_MS)
           : null;

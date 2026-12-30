@@ -9,7 +9,9 @@ import {
   aggregateTranscriptLines,
   parseTranscriptLine
 } from "../brain-watcher.js";
+import { CodexTranscriptStore } from "../codex-bridge.js";
 import {
+  DaemonRuntime,
   buildCodexAwareTranscriptWindow,
   compactInitialTranscriptWireItems,
   mergeCodexItemsIntoHistoryPage
@@ -411,6 +413,54 @@ test("BrainWatcher resolves sibling antigravity-cli brain dir for artifacts and 
     assert.equal(arts[0].name, "plan.md");
     const content = bw.readArtifact(convId, "plan.md");
     assert.match(content.content, /CLI Plan/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("CodexTranscriptStore caches reads by stat signature and invalidates on append/delete", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-codex-cache-"));
+  try {
+    const store = new CodexTranscriptStore(tmp);
+    const sid = "codex-cache-session-1";
+    assert.deepEqual(store.readItems(sid), []);
+
+    store.appendItems(sid, [{ id: "u-1", role: "user", content: "first" }]);
+    const first = store.readItems(sid);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].content, "first");
+
+    // Repeated read hits cache with identical content
+    const cached = store.readItems(sid);
+    assert.equal(cached.length, 1);
+    assert.equal(cached[0].content, "first");
+
+    // Append invalidates cache cleanly
+    store.appendItems(sid, [{ id: "a-1", role: "assistant", content: "second" }]);
+    const afterAppend = store.readItems(sid);
+    assert.equal(afterAppend.length, 2);
+    assert.equal(afterAppend[1].content, "second");
+
+    // Delete invalidates cache cleanly
+    store.deleteSession(sid);
+    assert.deepEqual(store.readItems(sid), []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DaemonRuntime default pong deadline strictly exceeds relay heartbeat interval", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hb-defaults-"));
+  try {
+    const runtime = new DaemonRuntime(tmp) as unknown as {
+      relayHeartbeatIntervalMs: number;
+      relaySilenceDeadlineMs: number;
+    };
+    const pongDeadlineMs = runtime.relaySilenceDeadlineMs - runtime.relayHeartbeatIntervalMs;
+    assert.ok(
+      pongDeadlineMs > runtime.relayHeartbeatIntervalMs,
+      `expected pongDeadlineMs (${pongDeadlineMs}) > relayHeartbeatIntervalMs (${runtime.relayHeartbeatIntervalMs})`
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -390,6 +390,10 @@ export function trimTranscriptImagesToBudget(
 
 export class CodexTranscriptStore {
   private readonly dir: string;
+  private readonly readCache = new Map<
+    string,
+    { mtimeMs: number; size: number; items: TranscriptItem[] }
+  >();
 
   constructor(agyLinkHome: string) {
     this.dir = path.join(agyLinkHome, "codex-transcripts");
@@ -402,11 +406,26 @@ export class CodexTranscriptStore {
   private readRawItems(sessionId: string): TranscriptItem[] {
     if (!sessionId) return [];
     const fp = this.filePath(sessionId);
-    if (!fs.existsSync(fp)) return [];
     try {
+      const st = fs.statSync(fp);
+      const cached = this.readCache.get(sessionId);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        this.readCache.delete(sessionId);
+        this.readCache.set(sessionId, cached);
+        return cached.items;
+      }
       const raw = JSON.parse(fs.readFileSync(fp, "utf8")) as unknown;
-      return Array.isArray(raw) ? (raw as TranscriptItem[]) : [];
+      const items = Array.isArray(raw) ? (raw as TranscriptItem[]) : [];
+      this.readCache.delete(sessionId);
+      this.readCache.set(sessionId, { mtimeMs: st.mtimeMs, size: st.size, items });
+      while (this.readCache.size > 32) {
+        const oldest = this.readCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.readCache.delete(oldest);
+      }
+      return items;
     } catch {
+      this.readCache.delete(sessionId);
       return [];
     }
   }
@@ -438,10 +457,12 @@ export class CodexTranscriptStore {
       encoding: "utf8",
       mode: 0o600
     });
+    this.readCache.delete(sessionId);
   }
 
   deleteSession(sessionId: string): void {
     if (!sessionId) return;
+    this.readCache.delete(sessionId);
     const fp = this.filePath(sessionId);
     try {
       if (fs.existsSync(fp)) fs.unlinkSync(fp);

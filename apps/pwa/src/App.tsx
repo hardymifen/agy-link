@@ -156,7 +156,9 @@ const UsageModal = lazy(() =>
   import("./components/UsageModal").then((m) => ({ default: m.UsageModal }))
 );
 import { SessionDrawer } from "./components/SessionDrawer";
-import { PairModal } from "./components/PairModal";
+const PairModal = lazy(() =>
+  import("./components/PairModal").then((m) => ({ default: m.PairModal }))
+);
 import { UpdatePromptBanner } from "./components/UpdatePromptBanner";
 import {
   applyUpdate,
@@ -164,11 +166,12 @@ import {
   dismissUpdate,
   usePwaUpdate
 } from "./store/pwa-update";
-import {
-  BottomInspectorDrawer,
-  type DrawerSnap,
-  type InspectorTab
-} from "./components/BottomInspectorDrawer";
+import type { DrawerSnap, InspectorTab } from "./components/BottomInspectorDrawer";
+const BottomInspectorDrawer = lazy(() =>
+  import("./components/BottomInspectorDrawer").then((m) => ({
+    default: m.BottomInspectorDrawer
+  }))
+);
 import {
   computeLatestArtifactResolutionMap,
   formatArtifactApprovalMessage,
@@ -340,6 +343,19 @@ export function App() {
   );
   const [pinShakeSeq, setPinShakeSeq] = useState(0);
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const [isDesktopLg, setIsDesktopLg] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1024px)").matches
+      : false
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const onChange = (ev: MediaQueryListEvent) => setIsDesktopLg(ev.matches);
+    setIsDesktopLg(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [viewportBox, setViewportBox] = useState<{ top: number; height: number } | null>(null);
 
@@ -365,6 +381,7 @@ export function App() {
   }, []);
   const deviceInfoReqSeqRef = useRef(0);
   const skillsReqSeqRef = useRef(0);
+  const lastSkillsFetchRef = useRef<{ key: string; at: number } | null>(null);
   const activeLoadMetricIdRef = useRef<string | null>(null);
   const clientCreatedAtRef = useRef(0);
   const initialUsageTimerRef = useRef<number | null>(null);
@@ -2104,6 +2121,7 @@ export function App() {
 
     // 3. Fire skills.list independently with its own request sequence (never blocks chat or session.list)
     const skillCwd = activeProjectDirRef.current;
+    lastSkillsFetchRef.current = { key: `${devId}::${skillCwd ?? ""}`, at: Date.now() };
     void cli
       .call<{ skills: SlashCommandItem[] }>(
         devId,
@@ -3062,6 +3080,10 @@ export function App() {
   useEffect(() => {
     const devId = activeDevice?.deviceId;
     if (!client || !devId || !activeOnline || !activeProjectDir) return;
+    const fetchKey = `${devId}::${activeProjectDir}`;
+    const last = lastSkillsFetchRef.current;
+    if (last && last.key === fetchKey && Date.now() - last.at < 10_000) return;
+    lastSkillsFetchRef.current = { key: fetchKey, at: Date.now() };
     let cancelled = false;
     void client
       .call<{ skills: SlashCommandItem[] }>(devId, "skills.list", {
@@ -5685,7 +5707,8 @@ export function App() {
           backgroundColor: "var(--agy-base-top-bg, var(--bg-system))"
         }}
       />
-      {/* Desktop Persistent Sidebar */}
+      {/* Desktop Persistent Sidebar (only mounted on lg+ viewports to avoid dual-rendering all rows) */}
+      {isDesktopLg && (
       <div className="hidden lg:flex h-full">
         <SessionDrawer
           key={`sidebar-${activeDevice?.deviceId ?? "none"}`}
@@ -5705,6 +5728,7 @@ export function App() {
           deviceName={activeDevice?.deviceName ?? null}
           deviceOnline={activeOnline}
           relayConnected={relayConnected}
+          onRetryLink={handleRetryLink}
           devices={devices}
           presence={presence}
           revokedDeviceIds={revokedDeviceIds}
@@ -5742,9 +5766,10 @@ export function App() {
           onDeleteSession={handleDeleteSession}
         />
       </div>
+      )}
 
       {/* Mobile iOS Home: 「对话」 list page (always mounted underneath chat for native edge-swipe back) */}
-      {activeDevice && (
+      {!isDesktopLg && activeDevice && (
         <div
           className={`lg:hidden absolute inset-0 z-0 flex ${
             effectiveMobileView === "chat" && edgeSwipeX === 0 ? "invisible" : ""
@@ -5777,6 +5802,7 @@ export function App() {
             deviceName={activeDevice.deviceName}
             deviceOnline={activeOnline}
             relayConnected={relayConnected}
+            onRetryLink={handleRetryLink}
             devices={devices}
             presence={presence}
             revokedDeviceIds={revokedDeviceIds}
@@ -6023,6 +6049,8 @@ export function App() {
           />
         </main>
 
+        {(inspectorSnap !== "closed" || resolvedInspectorTabs.length > 0) && (
+        <Suspense fallback={null}>
         <BottomInspectorDrawer
           snap={inspectorSnap}
           onChangeSnap={setInspectorSnap}
@@ -6090,6 +6118,8 @@ export function App() {
           }}
           onToast={showToast}
         />
+        </Suspense>
+        )}
       </div>
 
       {/* Slide-Over Devices & Security Settings Sheet */}
@@ -6142,12 +6172,16 @@ export function App() {
         </div>
       )}
 
-      <PairModal
-        open={pairOpen}
-        initialCode={initialPairCode}
-        onClose={() => setPairOpen(false)}
-        onSubmitCode={handlePairCode}
-      />
+      {pairOpen && (
+        <Suspense fallback={null}>
+          <PairModal
+            open={pairOpen}
+            initialCode={initialPairCode}
+            onClose={() => setPairOpen(false)}
+            onSubmitCode={handlePairCode}
+          />
+        </Suspense>
+      )}
 
       {(usageOpen || usageEverOpened) && (
         <Suspense fallback={null}>

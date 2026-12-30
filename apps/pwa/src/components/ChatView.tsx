@@ -682,6 +682,7 @@ export function ChatView({
   const [activeUserActionMsgId, setActiveUserActionMsgId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [respondingPerm, setRespondingPerm] = useState(false);
+  const [slowEmptyLoad, setSlowEmptyLoad] = useState(false);
   const [, setNowTick] = useState(0);
 
   useEffect(() => {
@@ -696,6 +697,15 @@ export function ChatView({
   const jumpTop = useRef<number | null>(null);
   const readingId = readingSessionId || activeSession?.sessionId || sessionConfig?.sessionId;
   const readingKey = `${activeDevice?.deviceId ?? ""}::${readingId ?? ""}`;
+  const isEmptyLoading = Boolean(activeDevice && (loadingSession || bootHydrating) && messages.length === 0);
+  useEffect(() => {
+    if (!isEmptyLoading) {
+      setSlowEmptyLoad(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowEmptyLoad(true), 8_000);
+    return () => window.clearTimeout(timer);
+  }, [isEmptyLoading, readingKey]);
 
   function cancelReadingTimer() {
     if (readingTimer.current !== null) window.clearTimeout(readingTimer.current);
@@ -1214,15 +1224,42 @@ export function ChatView({
     setShowScrollBtn(false);
   }
 
-  // Immutable message objects survive composer keystrokes and sibling deltas.
-  // Keep derived timelines only as long as their source messages remain reachable.
+  // Key derived timelines by message ID + immutable field refs so streaming text_delta
+  // clones (which only replace `content`) reuse the cached timeline instead of reparsing tools.
   const timelineFor = useMemo(() => {
-    const cache = new WeakMap<TranscriptItem, ReturnType<typeof buildTimeline>>();
+    const cache = new Map<
+      string,
+      {
+        thinking: string;
+        toolCalls: TranscriptItem["toolCalls"];
+        steps: TranscriptItem["steps"];
+        entries: ReturnType<typeof buildTimeline>;
+      }
+    >();
     return (item: TranscriptItem, thinking: string) => {
-      const cached = cache.get(item);
-      if (cached) return cached;
+      const cached = cache.get(item.id);
+      if (
+        cached &&
+        cached.thinking === thinking &&
+        cached.toolCalls === item.toolCalls &&
+        cached.steps === item.steps
+      ) {
+        cache.delete(item.id);
+        cache.set(item.id, cached);
+        return cached.entries;
+      }
       const entries = buildTimeline(thinking, item.toolCalls ?? [], item.steps);
-      cache.set(item, entries);
+      cache.delete(item.id);
+      cache.set(item.id, {
+        thinking,
+        toolCalls: item.toolCalls,
+        steps: item.steps,
+        entries
+      });
+      if (cache.size > 200) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
       return entries;
     };
   }, []);
@@ -2303,9 +2340,26 @@ export function ChatView({
         align="right"
       />
 
-      {/* Offline/revoked and empty-load recovery already have their own actionable controls. */}
-      {activeDevice && relayConnected && deviceOnline &&
-        (messages.length > 0 || receipt || turnIssue || (serverConfirmedEmpty && !sessionLoadError)) && (
+      {/* Keep cached chats quiet during routine background sync (the 2px nav bar handles progress);
+          surface the status strip for errors, receipts, waiting approvals, completions, or empty chats. */}
+      {(() => {
+        const hasActionableStripState = Boolean(
+          sessionLoadError ||
+          turnIssue ||
+          receipt ||
+          (permissionRequest && permissionElsewhereTitle === null) ||
+          turnCompleted
+        );
+        const showStatusStrip = Boolean(
+          activeDevice &&
+          relayConnected &&
+          deviceOnline &&
+          (messages.length > 0
+            ? hasActionableStripState
+            : Boolean(receipt || turnIssue || (serverConfirmedEmpty && !sessionLoadError)))
+        );
+        if (!showStatusStrip || !activeDevice) return null;
+        return (
           <SessionStatusStrip
             hasDevice
             relayConnected={relayConnected}
@@ -2326,7 +2380,8 @@ export function ChatView({
             queuedCount={queuedMessages.length}
             onRetry={messages.length ? onRetryLoadSession : undefined}
           />
-        )}
+        );
+      })()}
 
       {/* Side-question return banner */}
       {parentSessionReturn && onReturnToParentSession && (
@@ -2558,7 +2613,7 @@ export function ChatView({
 
         {activeDevice && (loadingSession || bootHydrating) && messages.length === 0 && (
           <div aria-busy="true" aria-live="polite" className="max-w-3xl mx-auto pt-2 pb-6 space-y-6">
-            <div className="flex items-center justify-center">
+            <div className="flex flex-col items-center gap-2.5">
               <span className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[var(--fill-4)] ios-footnote text-[var(--label-2)]">
                 <Loader2 className="w-3.5 h-3.5 text-[var(--ios-blue)] animate-spin shrink-0" />
                 <span className="truncate max-w-[72vw]">
@@ -2571,6 +2626,15 @@ export function ChatView({
                         : "正在恢复最近对话与消息记录…"}
                 </span>
               </span>
+              {slowEmptyLoad && (onRetryLoadSession || onRetryLink) && (
+                <button
+                  type="button"
+                  onClick={() => (onRetryLoadSession ? onRetryLoadSession() : onRetryLink?.())}
+                  className="ios-press min-h-[36px] px-3.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[12.5px] font-semibold"
+                >
+                  网络较慢，立即重试
+                </button>
+              )}
             </div>
             <div className="space-y-5">
               <div className="flex justify-end">

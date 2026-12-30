@@ -200,7 +200,8 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
     });
   });
   server.requestTimeout = 30_000;
-  server.headersTimeout = 15_000;
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     if (req.method !== "GET" && req.method !== "HEAD") {
@@ -355,7 +356,7 @@ export function createRelayServer(overrides: Partial<RelayConfig> = {}): RelaySe
           const rawBuf = await fs.promises.readFile(candidate);
           gz = await gzipAsync(rawBuf, { level: 6 });
           if (isImmutableAsset) {
-            if (gzipAssetCache.size >= 64) {
+            if (gzipAssetCache.size >= 256) {
               const oldestKey = gzipAssetCache.keys().next().value;
               if (oldestKey !== undefined) gzipAssetCache.delete(oldestKey);
             }

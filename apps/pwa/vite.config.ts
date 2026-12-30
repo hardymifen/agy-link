@@ -80,6 +80,9 @@ export default defineConfig(({ command }) => {
             if (/[\\/]node_modules[\\/](\.pnpm[\\/])?(react|react-dom|scheduler)[@\\/]/.test(id)) {
               return "react";
             }
+            if (/[\\/]node_modules[\\/](\.pnpm[\\/])?lucide-react[@\\/]/.test(id)) {
+              return "icons";
+            }
             if (/highlight\.js|[\\/]marked[@\\/]|dompurify/.test(id)) return "markdown";
             return undefined;
           }

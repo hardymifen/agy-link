@@ -30,9 +30,10 @@ export interface PwaUpdateState {
 
 const CHECK_THROTTLE_MS = 15_000;
 const PERIODIC_POLL_MS = 3 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 4_000;
+const FETCH_TIMEOUT_MS = 10_000;
 const RELOAD_GUARD_MS = 15_000;
 const RELOAD_GUARD_KEY = "agy-link:pwa-update-reload-guard";
+const INITIAL_UPDATE_CHECK_DELAY_MS = 2_500;
 
 const LOCAL_VERSION: PwaVersionManifest & { isDev: boolean } =
   typeof __AGY_PWA_VERSION__ !== "undefined"
@@ -232,22 +233,34 @@ async function fetchRemoteVersionManifest(): Promise<PwaVersionManifest | null> 
  * Verifies the live server is actually reachable and returns valid shell HTML
  * + primary entry assets BEFORE we touch any existing offline shell cache.
  */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function verifyAndPrefetchFreshShell(): Promise<{
   ok: boolean;
   htmlResponse?: Response;
   assetUrls?: string[];
+  prefetchedAssets?: Map<string, Response>;
 }> {
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     return { ok: false };
   }
-  const ctrl = new AbortController();
-  const timer = window.setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const base = getBasePath();
     const shellUrl = `${base}/`;
-    const res = await fetch(`${shellUrl}?_upd=${Date.now()}`, {
-      cache: "no-store",
-      signal: ctrl.signal
+    const res = await fetchWithTimeout(`${shellUrl}?_upd=${Date.now()}`, {
+      cache: "no-store"
     });
     if (!res.ok) return { ok: false };
     const ct = res.headers.get("content-type") || "";
@@ -271,12 +284,25 @@ async function verifyAndPrefetchFreshShell(): Promise<{
         )
       : [];
 
-    // Confirm the primary JS entry asset is actually reachable on the server
-    const entryJs = assetUrls.find((u) => u.endsWith(".js"));
-    if (entryJs) {
-      const assetRes = await fetch(entryJs, { cache: "no-store", signal: ctrl.signal });
-      if (!assetRes.ok) return { ok: false };
-    }
+    // Reuse cached immutable assets where available and fetch only misses with bounded per-asset
+    // timeouts so we never download entry JS twice or leave a half-updated offline shell.
+    const prefetchedAssets = new Map<string, Response>();
+    await Promise.all(
+      assetUrls.map(async (u) => {
+        if (typeof window !== "undefined" && "caches" in window) {
+          const cached = await window.caches.match(u).catch(() => undefined);
+          if (cached && cached.ok) {
+            prefetchedAssets.set(u, cached.clone());
+            return;
+          }
+        }
+        const assetRes = await fetchWithTimeout(u, { cache: "default" }, FETCH_TIMEOUT_MS);
+        if (!assetRes.ok) {
+          throw new Error(`Failed to fetch asset: ${u}`);
+        }
+        prefetchedAssets.set(u, assetRes);
+      })
+    );
 
     const cleanHeaders = new Headers(res.headers);
     const htmlResponse = new Response(html, {
@@ -284,11 +310,9 @@ async function verifyAndPrefetchFreshShell(): Promise<{
       statusText: "OK",
       headers: cleanHeaders
     });
-    return { ok: true, htmlResponse, assetUrls };
+    return { ok: true, htmlResponse, assetUrls, prefetchedAssets };
   } catch {
     return { ok: false };
-  } finally {
-    window.clearTimeout(timer);
   }
 }
 
@@ -415,7 +439,11 @@ function clearReloadGuardIfCurrent() {
   }
 }
 
-async function replaceShellHtmlInCaches(htmlResponse: Response, assetUrls: string[]) {
+async function replaceShellHtmlInCaches(
+  htmlResponse: Response,
+  assetUrls: string[],
+  prefetchedAssets?: Map<string, Response>
+) {
   if (typeof window === "undefined" || !("caches" in window)) return;
   try {
     const base = getBasePath();
@@ -424,11 +452,19 @@ async function replaceShellHtmlInCaches(htmlResponse: Response, assetUrls: strin
     const shellKeys = keys.filter((k) => k.startsWith("agy-link-shell-"));
     for (const k of shellKeys) {
       const cache = await window.caches.open(k);
+      // Commit every referenced asset BEFORE overwriting cached HTML so an offline shell is never half-updated.
+      for (const u of assetUrls) {
+        const pre = prefetchedAssets?.get(u);
+        if (pre) {
+          await cache.put(u, pre.clone());
+        } else {
+          const res = await fetchWithTimeout(u, { cache: "default" }, FETCH_TIMEOUT_MS);
+          if (!res.ok) throw new Error(`Failed to cache asset: ${u}`);
+          await cache.put(u, res);
+        }
+      }
       await cache.put(shellUrl, htmlResponse.clone());
       await cache.put(new URL("./", window.location.href).href, htmlResponse.clone());
-      if (assetUrls.length > 0) {
-        await cache.addAll(assetUrls).catch(() => undefined);
-      }
     }
   } catch {
     // ignore cache update error — fresh network response was already verified
@@ -441,7 +477,7 @@ function triggerSingleReload() {
   window.location.reload();
 }
 
-function waitForInstalled(worker: ServiceWorker, timeoutMs = 2500): Promise<boolean> {
+function waitForInstalled(worker: ServiceWorker, timeoutMs = 12_000): Promise<boolean> {
   if (worker.state === "installed" || worker.state === "activated") {
     return Promise.resolve(true);
   }
@@ -491,7 +527,11 @@ function activateWaitingAndReload(waiting: ServiceWorker): Promise<PwaApplyResul
       void (async () => {
         const verified = await verifyAndPrefetchFreshShell();
         if (verified.ok && verified.htmlResponse) {
-          await replaceShellHtmlInCaches(verified.htmlResponse, verified.assetUrls ?? []);
+          await replaceShellHtmlInCaches(
+            verified.htmlResponse,
+            verified.assetUrls ?? [],
+            verified.prefetchedAssets
+          );
           triggerSingleReload();
           finish({ ok: true });
         } else {
@@ -499,7 +539,7 @@ function activateWaitingAndReload(waiting: ServiceWorker): Promise<PwaApplyResul
           finish({ ok: false, reason: "unreachable" });
         }
       })();
-    }, 1800);
+    }, 5_000);
 
     navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
     try {
@@ -551,7 +591,11 @@ export async function applyUpdate(): Promise<PwaApplyResult> {
       return { ok: false, reason: "unreachable" };
     }
 
-    await replaceShellHtmlInCaches(verified.htmlResponse, verified.assetUrls ?? []);
+    await replaceShellHtmlInCaches(
+      verified.htmlResponse,
+      verified.assetUrls ?? [],
+      verified.prefetchedAssets
+    );
     writeReloadGuard(targetKey);
     triggerSingleReload();
     return { ok: true };
@@ -580,16 +624,18 @@ export function initPwaUpdateWatcher(): void {
     await checkForUpdate({ force: true });
   };
 
+  // Defer background SW update & manifest check briefly so cold-boot WebSocket + initial
+  // transcript sync never contend with precache downloads on high-RTT Funnel links.
+  const scheduleStart = () => {
+    window.setTimeout(() => {
+      void start();
+    }, INITIAL_UPDATE_CHECK_DELAY_MS);
+  };
+
   if (document.readyState === "complete") {
-    void start();
+    scheduleStart();
   } else {
-    window.addEventListener(
-      "load",
-      () => {
-        void start();
-      },
-      { once: true }
-    );
+    window.addEventListener("load", scheduleStart, { once: true });
   }
 
   const checkIfVisible = () => {

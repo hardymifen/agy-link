@@ -938,8 +938,8 @@ export class DaemonRuntime {
   private lastRelayInboundAt = 0;
   private pendingRelayPingAt: number | null = null;
   private relayConnectTimeoutMs = 12_000;
-  private relayHeartbeatIntervalMs = 25_000;
-  private relaySilenceDeadlineMs = 45_000;
+  private relayHeartbeatIntervalMs = 20_000;
+  private relaySilenceDeadlineMs = 60_000;
   private desktopPollIntervalMs = 1000;
   private desktopPickupTimeoutMs = 28_000;
   private desktopDisconnectTimeoutMs = 15_000;
@@ -1954,7 +1954,12 @@ export class DaemonRuntime {
 
   private forceDropRelaySocket(ws: WebSocket, reason: string): void {
     if (this.ws !== ws) return;
-    console.warn(`[agy-link-daemon] ${reason}; reconnecting relay`);
+    const now = Date.now();
+    const silentMs = this.lastRelayInboundAt > 0 ? now - this.lastRelayInboundAt : -1;
+    const pingAgeMs = this.pendingRelayPingAt !== null ? now - this.pendingRelayPingAt : -1;
+    console.warn(
+      `[agy-link-daemon] ${new Date(now).toISOString()} ${reason} (silentMs=${silentMs}, pingAgeMs=${pingAgeMs}); reconnecting relay`
+    );
     if (this.relayConnectTimer) {
       clearTimeout(this.relayConnectTimer);
       this.relayConnectTimer = null;

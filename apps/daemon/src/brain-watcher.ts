@@ -1406,8 +1406,8 @@ interface ScannedTranscriptLine {
  * reused for as long as the file is unchanged (same size and mtime), so paging back through a
  * long conversation costs one read instead of one per page.
  */
-const SCAN_CACHE_MAX_ENTRIES = 3;
-const SCAN_CACHE_MAX_FILE_BYTES = 48 * 1024 * 1024;
+const SCAN_CACHE_MAX_ENTRIES = 2;
+const SCAN_CACHE_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const transcriptScanCache = new Map<
   string,
   { size: number; mtimeMs: number; scanned: ReturnType<typeof scanCompleteTranscriptBuffer> }
@@ -2130,7 +2130,7 @@ export class BrainWatcher {
         };
         const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
         try {
-          db.exec("PRAGMA busy_timeout = 1200;");
+          db.exec("PRAGMA busy_timeout = 300;");
           const tokens = trimmed
             .split(/\s+/)
             .map((t) => t.replace(/"/g, '""').trim())
@@ -2373,7 +2373,7 @@ export class BrainWatcher {
       };
       const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
       try {
-        db.exec("PRAGMA busy_timeout = 1500;");
+        db.exec("PRAGMA busy_timeout = 300;");
 
         try {
           const parentRows = db
@@ -3872,7 +3872,7 @@ export class BrainWatcher {
         };
       };
       const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-      db.exec("PRAGMA busy_timeout = 1500;");
+      db.exec("PRAGMA busy_timeout = 300;");
       return db;
     } catch {
       return null;

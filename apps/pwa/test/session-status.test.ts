@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { deriveSessionStatus, isConfirmedEmpty } from "../src/store/session-status.ts";
 
 const base = {
@@ -92,4 +93,13 @@ test('an explicit negative receipt is a send failure, not an invitation to rerun
   const status=deriveSessionStatus({...base,receipt:'declined'});
   assert.equal(status.label,'发送未成功');
   assert.equal(status.canRetry,false);
+});
+
+test('sw.js v84 reuses immutable cached assets and avoids aborting uncached cold navigations', () => {
+  const sw = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+  assert.match(sw, /const CACHE_NAME = "agy-link-shell-v84"/);
+  assert.match(sw, /caches\.match\(url\)/);
+  assert.match(sw, /cache:\s*"default"/);
+  assert.doesNotMatch(sw, /fetch\(u,\s*\{\s*cache:\s*"no-store"\s*\}\)/);
+  assert.match(sw, /const useTimeout = Boolean\(cached\)/);
 });

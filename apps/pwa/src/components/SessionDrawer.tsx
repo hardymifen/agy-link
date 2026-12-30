@@ -94,6 +94,7 @@ interface SessionDrawerProps {
   deviceName?: string | null;
   deviceOnline?: boolean;
   relayConnected?: boolean;
+  onRetryLink?: () => void;
   /** All paired computers so the user can switch devices directly from the top-left header. */
   devices?: PairedDevice[];
   presence?: Record<string, DevicePresence>;
@@ -517,6 +518,7 @@ export function SessionDrawer({
   deviceName = null,
   deviceOnline,
   relayConnected,
+  onRetryLink,
   devices = [],
   presence,
   revokedDeviceIds,
@@ -1396,6 +1398,7 @@ export function SessionDrawer({
     </div>
   );
 
+  const [slowListLoad, setSlowListLoad] = useState(false);
   const syncStageText =
     relayConnected === false
       ? "正在连接加密中继服务…"
@@ -1405,11 +1408,20 @@ export function SessionDrawer({
 
   const skeleton = (
     <section className={cx(sectionMx, "mt-3 space-y-3")} aria-busy="true" aria-label="正在加载对话">
-      <div className="flex items-center justify-center pt-1">
+      <div className="flex flex-col items-center gap-2 pt-1">
         <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] ios-footnote text-[var(--label-2)]">
           <Loader2 className="w-3.5 h-3.5 text-[var(--ios-blue)] animate-spin shrink-0" />
-          <span>{syncStageText}</span>
+          <span>{slowListLoad ? "连接较慢，仍在后台重连…" : syncStageText}</span>
         </span>
+        {slowListLoad && onRetryLink && (
+          <button
+            type="button"
+            onClick={onRetryLink}
+            className="ios-press min-h-[36px] px-3.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[12.5px] font-semibold"
+          >
+            立即重试
+          </button>
+        )}
       </div>
       <div className="rounded-[13px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] px-1 py-1">
         <div className="px-2.5 pb-1 pt-2">
@@ -1673,6 +1685,14 @@ export function SessionDrawer({
       : "calc(env(safe-area-inset-bottom, 0px) + 24px)";
 
   const showSkeleton = (loading || relayConnected === false) && groups.length === 0 && !activeRevoked;
+  useEffect(() => {
+    if (!showSkeleton) {
+      setSlowListLoad(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowListLoad(true), 8_000);
+    return () => window.clearTimeout(timer);
+  }, [showSkeleton]);
   const showEmpty = !showSkeleton && groups.length === 0;
 
   // The inbox is a shortcut; project order, search and filter results stay intact.

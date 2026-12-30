@@ -113,6 +113,7 @@ export interface CallOptions {
 
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const WS_CONNECT_TIMEOUT_MS = 6_000;
+const WS_PUBLIC_CONNECT_TIMEOUT_MS = 10_000;
 const HELLO_CHALLENGE_WAIT_MS = 4500;
 const PAIR_CONFIRM_WAIT_MS = 150_000;
 
@@ -130,6 +131,7 @@ const LINK_SILENCE_LIMIT_MS = 45_000;
 const LAN_PROBE_TIMEOUT_MS = 2000;
 const LAN_CHECK_INTERVAL_MS = 45_000;
 const LAN_RESUME_PROBE_DELAYS_MS = [1500, 6000, 15_000];
+const MAX_LAN_UPGRADE_FAILURES = 2;
 
 export class AgyLinkClient {
   readonly routeMeter = new RouteMeter();
@@ -137,6 +139,8 @@ export class AgyLinkClient {
   private lanUpgradeTimers = new Set<number>();
   private lanCheckInterval: number | null = null;
   private lanProbeInFlight = false;
+  private lanUpgradePending = false;
+  private lanUpgradeFailures = 0;
   private connChangeCleanup: (() => void) | null = null;
   private ws: WebSocket | null = null;
   private connected = false;
@@ -476,6 +480,10 @@ export class AgyLinkClient {
     this.ws = ws;
     this.connectStartedAt = Date.now();
     this.clearConnectTimeout();
+    const effectiveConnectTimeoutMs =
+      this.connectTimeoutMs === WS_CONNECT_TIMEOUT_MS && url.endsWith(".ts.net:10000/agy/ws")
+        ? WS_PUBLIC_CONNECT_TIMEOUT_MS
+        : this.connectTimeoutMs;
     if (typeof window !== "undefined") {
       this.connectTimeoutTimer = window.setTimeout(() => {
         this.connectTimeoutTimer = null;
@@ -488,7 +496,7 @@ export class AgyLinkClient {
             // ignore
           }
         }
-      }, this.connectTimeoutMs);
+      }, effectiveConnectTimeoutMs);
     }
 
     ws.onopen = () => {
@@ -506,11 +514,20 @@ export class AgyLinkClient {
       this.routeMeter.open(ws.protocol);
       this.clearOfflineGraceTimer();
       if (ws.protocol === routeProtocols[1]) {
+        this.lanUpgradePending = false;
+        this.lanUpgradeFailures = 0;
         this.clearLanUpgradeTimers();
         this.clearLanMonitorInterval();
       } else if (this.supportsLanGatewayUrl()) {
+        if (this.lanUpgradePending) {
+          this.lanUpgradePending = false;
+          this.lanUpgradeFailures += 1;
+        }
         this.ensureLanMonitorInterval();
-        if (this.routeMeter.read()?.route === "unknown") {
+        if (
+          this.lanUpgradeFailures < MAX_LAN_UPGRADE_FAILURES &&
+          this.routeMeter.read()?.route === "unknown"
+        ) {
           this.scheduleLanUpgradeChecks(1500);
         }
       }
@@ -721,6 +738,7 @@ export class AgyLinkClient {
   notifyNetworkResume(initialDelayMs = 1500): void {
     if (this.destroyed || !this.supportsLanGatewayUrl()) return;
     if (this.routeMeter.read()?.route === "lan") return;
+    this.lanUpgradeFailures = 0;
     this.scheduleLanUpgradeChecks(initialDelayMs);
   }
 
@@ -730,6 +748,7 @@ export class AgyLinkClient {
 
   private canAttemptLanUpgrade(): boolean {
     if (this.destroyed || !this.supportsLanGatewayUrl()) return false;
+    if (this.lanUpgradeFailures >= MAX_LAN_UPGRADE_FAILURES) return false;
     if (typeof fetch !== "function") return false;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
@@ -759,6 +778,7 @@ export class AgyLinkClient {
       if (routeHeader.toLowerCase() !== "lan") return false;
       if (!this.canAttemptLanUpgrade()) return false;
       this.clearLanUpgradeTimers();
+      this.lanUpgradePending = true;
       this.forceReconnect();
       return true;
     } catch {

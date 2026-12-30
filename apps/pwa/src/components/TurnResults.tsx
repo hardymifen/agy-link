@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { ChevronRight, FileDiff } from "lucide-react";
 import type { TranscriptItem, TurnFileChange } from "@agy-link/protocol";
 import { checkSummary, type TimelineEntry } from "../store/turn-workspace";
@@ -21,21 +21,38 @@ interface TurnResultsProps {
   onComment: (path: string, comment: string) => Promise<void>;
 }
 
-export function TurnResults({
+export const TurnResults = memo(function TurnResults({
   entries, messages, index, projectDir, turnChanges, turnLabel, disabled,
   onOpenFile, onOpenTurnReview, onApprove, onComment
 }: TurnResultsProps) {
   const [filesExpanded, setFilesExpanded] = useState(false);
   const message = messages[index];
   const toolCalls = message.toolCalls ?? [];
-  const checks = checkSummary(entries);
-  const actionable = new Set(extractActionableArtifacts(toolCalls, projectDir).map(a => a.path));
-  const links = collectArtifactChips(toolCalls, projectDir, actionable);
-  if (!checks.length && !links.length && !actionable.size && !(turnChanges.length && onOpenTurnReview)) return null;
-  const turnStats = turnChanges.reduce(
-    (acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }),
-    { added: 0, removed: 0 }
+  const checks = useMemo(() => checkSummary(entries), [entries]);
+  const actionable = useMemo(
+    () => new Set(extractActionableArtifacts(toolCalls, projectDir).map(a => a.path)),
+    [toolCalls, projectDir]
   );
+  const links = useMemo(
+    () => collectArtifactChips(toolCalls, projectDir, actionable),
+    [toolCalls, projectDir, actionable]
+  );
+  const resolvedStates = useMemo(
+    () =>
+      actionable.size > 0
+        ? computeTurnArtifactResolutionMap(messages, index, projectDir)
+        : undefined,
+    [actionable.size, messages, index, projectDir]
+  );
+  const turnStats = useMemo(
+    () =>
+      turnChanges.reduce(
+        (acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }),
+        { added: 0, removed: 0 }
+      ),
+    [turnChanges]
+  );
+  if (!checks.length && !links.length && !actionable.size && !(turnChanges.length && onOpenTurnReview)) return null;
   return (
     <section aria-label="本轮成果" className="rounded-[16px] p-3 ring-1 ring-inset ring-[var(--border-subtle)] space-y-2">
       <div className="flex items-center justify-between gap-2">
@@ -57,11 +74,11 @@ export function TurnResults({
           <p className="text-[11.5px] text-[var(--label-2)]">按已加载的命令统计，不代表全部用例通过</p>
         </div>
       )}
-      {actionable.size > 0 && (
+      {actionable.size > 0 && resolvedStates && (
         <ArtifactReviewCards
           toolCalls={toolCalls}
           baseCwd={projectDir}
-          resolvedStates={computeTurnArtifactResolutionMap(messages, index, projectDir)}
+          resolvedStates={resolvedStates}
           disabled={disabled}
           onOpenFile={onOpenFile}
           onApprove={onApprove}
@@ -147,4 +164,4 @@ export function TurnResults({
       )}
     </section>
   );
-}
+});

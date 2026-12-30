@@ -361,7 +361,14 @@ function MarkdownViewImpl({
   );
   const [zoomDialog, setZoomDialog] = useState<MermaidDialogState | null>(null);
 
+  const html = useMemo(
+    () => renderMarkdownHtml(content, baseFilePath),
+    [content, baseFilePath]
+  );
+  const hasMermaid = html.includes('data-mermaid-block="1"');
+
   useEffect(() => {
+    if (!hasMermaid) return;
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
     const root = document.documentElement;
     const sync = () => setIsDark(root.classList.contains("dark"));
@@ -369,12 +376,7 @@ function MarkdownViewImpl({
     const obs = new MutationObserver(sync);
     obs.observe(root, { attributes: true, attributeFilter: ["class"] });
     return () => obs.disconnect();
-  }, []);
-
-  const html = useMemo(
-    () => renderMarkdownHtml(content, baseFilePath),
-    [content, baseFilePath]
-  );
+  }, [hasMermaid]);
 
   useLayoutEffect(() => {
     const el = ref.current;
