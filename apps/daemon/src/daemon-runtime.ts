@@ -6384,9 +6384,7 @@ export class DaemonRuntime {
       maxTurns?: number;
     } = {}
   ) {
-    if (clientId) {
-      this.unsubscribeClientBrainWatch(clientId, sessionId);
-    }
+    const prevSub = clientId ? this.clientBrainSubs.get(clientId)?.get(sessionId) : undefined;
     const watchToken = clientId ? crypto.randomUUID() : "";
 
     const res = this.brainWatcher.watch(
@@ -6463,6 +6461,9 @@ export class DaemonRuntime {
         this.clientBrainSubs.set(clientId, subMap);
       }
       subMap.set(sessionId, { unsub: res.unsubscribe, token: watchToken });
+      if (prevSub) {
+        prevSub.unsub();
+      }
     }
     if (this.isSessionRunningNow(sessionId)) {
       this.brainWatcher.setFastPoll(sessionId, true);

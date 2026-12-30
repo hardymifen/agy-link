@@ -3353,3 +3353,84 @@ test("side questions default to plan read-only and allow manual unlock to auto o
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("re-subscribing the same client and session reuses the active BrainWatcher state without unwatch churn", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-resub-watch-test-"));
+  const prevBrainDir = process.env.AGY_BRAIN_DIR;
+  const homeDir = path.join(tmp, "home");
+  const brainDir = path.join(tmp, ".gemini", "antigravity", "brain");
+  const projDir = path.join(tmp, "proj");
+  const sid = "11111111-2222-4333-8444-555555555555";
+  const logsDir = path.join(brainDir, sid, ".system_generated", "logs");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, "config.json"),
+    JSON.stringify({
+      relayUrl: "ws://127.0.0.1:1/ws",
+      workspaceRoots: [projDir],
+      defaultCwd: projDir,
+      agyBin: "/usr/bin/true"
+    })
+  );
+  fs.writeFileSync(
+    path.join(logsDir, "transcript.jsonl"),
+    JSON.stringify({
+      step_index: 1,
+      type: "USER_INPUT",
+      created_at: new Date().toISOString(),
+      content: "hello"
+    }) + "\n"
+  );
+
+  process.env.AGY_BRAIN_DIR = brainDir;
+  const runtime = new DaemonRuntime(homeDir);
+  await runtime.start({ disableAcp: true });
+  try {
+    const priv = runtime as unknown as {
+      brainWatcher: {
+        unwatch: (convId: string) => void;
+        activeWatches: Map<string, { listeners: Map<symbol, unknown> }>;
+      };
+      subscribeClientToBrainWatch: (
+        clientId: string,
+        sessionId: string,
+        options?: { skipInitial?: boolean; maxTurns?: number }
+      ) => { watchToken: string };
+      unsubscribeClientBrainWatch: (
+        clientId: string,
+        sessionId: string,
+        expectedToken?: string
+      ) => void;
+    };
+
+    const origUnwatch = priv.brainWatcher.unwatch.bind(priv.brainWatcher);
+    let unwatchCalls = 0;
+    priv.brainWatcher.unwatch = (convId: string) => {
+      unwatchCalls += 1;
+      origUnwatch(convId);
+    };
+
+    const first = priv.subscribeClientToBrainWatch("client-a", sid, { skipInitial: true });
+    const stateBefore = priv.brainWatcher.activeWatches.get(sid);
+    assert.ok(stateBefore);
+    assert.equal(stateBefore.listeners.size, 1);
+
+    const second = priv.subscribeClientToBrainWatch("client-a", sid, { skipInitial: true });
+    const stateAfter = priv.brainWatcher.activeWatches.get(sid);
+    assert.equal(stateAfter, stateBefore);
+    assert.equal(stateAfter?.listeners.size, 1);
+    assert.equal(unwatchCalls, 0);
+    assert.notEqual(second.watchToken, first.watchToken);
+
+    priv.unsubscribeClientBrainWatch("client-a", sid, second.watchToken);
+    assert.equal(unwatchCalls, 1);
+    assert.equal(priv.brainWatcher.activeWatches.has(sid), false);
+  } finally {
+    await runtime.stop();
+    if (prevBrainDir === undefined) delete process.env.AGY_BRAIN_DIR;
+    else process.env.AGY_BRAIN_DIR = prevBrainDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

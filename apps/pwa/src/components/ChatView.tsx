@@ -94,10 +94,15 @@ import {
 import { parseBtwPrompt } from "../utils/btw-utils";
 import {
   computePaletteMaxHeight,
+  computeTurnArtifactResolutionMap,
+  extractActionableArtifacts,
   extractActiveComposerToken,
   replaceActiveComposerToken,
   resolveSupportedThoughtLevelsForModel
 } from "../utils/artifact-utils";
+
+const EMPTY_TOOL_CALLS: NonNullable<TranscriptItem["toolCalls"]> = [];
+const EMPTY_ARTIFACT_RESOLUTION: ReadonlyMap<string, "approved" | "commented"> = new Map();
 import {
   formatModelDisplayName,
   formatSystemNoticeForDisplay,
@@ -1264,6 +1269,47 @@ export function ChatView({
     };
   }, []);
 
+  const turnChangesFor = useMemo(() => {
+    const cache = new Map<
+      string,
+      {
+        fileChanges: TranscriptItem["fileChanges"];
+        toolCalls: TranscriptItem["toolCalls"];
+        changes: TurnFileChange[];
+      }
+    >();
+    return (item: TranscriptItem) => {
+      const cached = cache.get(item.id);
+      if (
+        cached &&
+        cached.fileChanges === item.fileChanges &&
+        cached.toolCalls === item.toolCalls
+      ) {
+        cache.delete(item.id);
+        cache.set(item.id, cached);
+        return cached.changes;
+      }
+      const changes =
+        item.fileChanges && item.fileChanges.length > 0
+          ? item.fileChanges
+          : extractLiveTurnFileChanges(
+              item.toolCalls?.filter((tc) => tc.status === "completed"),
+              projectDir
+            );
+      cache.delete(item.id);
+      cache.set(item.id, {
+        fileChanges: item.fileChanges,
+        toolCalls: item.toolCalls,
+        changes
+      });
+      if (cache.size > 200) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+      return changes;
+    };
+  }, [projectDir]);
+
   const allCommands = useMemo(() => {
     const raw =
       sessionConfig?.availableCommands && sessionConfig.availableCommands.length > 0
@@ -2017,7 +2063,7 @@ export function ChatView({
     }
   }
 
-  async function submitArtifactApprove(artifactPath: string) {
+  const submitArtifactApprove = useCallback(async (artifactPath: string) => {
     if (running) {
       onToast("当前会话正在执行中，请等待本轮结束或先打断后再批准");
       return;
@@ -2033,9 +2079,9 @@ export function ChatView({
       onToast(err instanceof Error ? err.message : "发送批准指令失败");
       throw err;
     }
-  }
+  }, [running, projectDir, onSendPrompt, onToast]);
 
-  async function submitArtifactComment(artifactPath: string, comment: string) {
+  const submitArtifactComment = useCallback(async (artifactPath: string, comment: string) => {
     if (running) {
       onToast("当前会话正在执行中，请等待本轮结束后再发送修改意见");
       return;
@@ -2051,7 +2097,7 @@ export function ChatView({
       onToast(err instanceof Error ? err.message : "发送修改意见失败");
       throw err;
     }
-  }
+  }, [running, projectDir, onSendPrompt, onToast]);
 
   const menuIcon = "w-[18px] h-[18px]";
   const moreMenuItems: GlassMenuItem[] = [];
@@ -2992,12 +3038,14 @@ export function ChatView({
             }
 
             // Assistant turn: no bubble, full-width editorial stream
-            const toolCalls = m.toolCalls ?? [];
-            const turnChanges =
-              m.fileChanges && m.fileChanges.length > 0
-                ? m.fileChanges
-                : extractLiveTurnFileChanges(m.toolCalls?.filter(tc => tc.status === "completed"), projectDir);
+            const toolCalls = m.toolCalls ?? EMPTY_TOOL_CALLS;
+            const turnChanges = turnChangesFor(m);
             const timeline = timelineFor(m, combinedThinking);
+            const hasActionableArtifacts =
+              toolCalls.length > 0 && extractActionableArtifacts(toolCalls, projectDir).length > 0;
+            const turnResolvedStates = hasActionableArtifacts
+              ? computeTurnArtifactResolutionMap(messages, idx, projectDir)
+              : EMPTY_ARTIFACT_RESOLUTION;
             const turnLabel = m.promptPreview || activeSession?.title || "本轮代码变更";
             const ago = formatAgo(m.createdAt);
             const askCalls = toolCalls.length > 0 ? getAskQuestionCalls(toolCalls) : [];
@@ -3118,8 +3166,9 @@ export function ChatView({
                 <TurnResults
                   key={`results:${activeContextKey}:${m.id}`}
                   entries={timeline}
-                  messages={messages}
-                  index={idx}
+                  messageId={m.id}
+                  toolCalls={toolCalls}
+                  resolvedStates={turnResolvedStates}
                   projectDir={projectDir}
                   turnChanges={turnChanges}
                   turnLabel={turnLabel}

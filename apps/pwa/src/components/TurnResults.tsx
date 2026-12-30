@@ -3,14 +3,18 @@ import { ChevronRight, FileDiff } from "lucide-react";
 import type { TranscriptItem, TurnFileChange } from "@agy-link/protocol";
 import { checkSummary, type TimelineEntry } from "../store/turn-workspace";
 import { getFileBadge } from "../utils/diff-utils";
-import { computeTurnArtifactResolutionMap, extractActionableArtifacts } from "../utils/artifact-utils";
+import { extractActionableArtifacts } from "../utils/artifact-utils";
 import { ArtifactLinks, ArtifactReviewCards, collectArtifactChips } from "./TurnProcess";
 import { IOSButton } from "./ios";
 
+const EMPTY_TOOL_CALLS: NonNullable<TranscriptItem["toolCalls"]> = [];
+const EMPTY_RESOLUTION_MAP: ReadonlyMap<string, "approved" | "commented"> = new Map();
+
 interface TurnResultsProps {
   entries: TimelineEntry[];
-  messages: TranscriptItem[];
-  index: number;
+  messageId: string;
+  toolCalls?: TranscriptItem["toolCalls"];
+  resolvedStates?: ReadonlyMap<string, "approved" | "commented">;
   projectDir: string;
   turnChanges: TurnFileChange[];
   turnLabel: string;
@@ -22,12 +26,20 @@ interface TurnResultsProps {
 }
 
 export const TurnResults = memo(function TurnResults({
-  entries, messages, index, projectDir, turnChanges, turnLabel, disabled,
-  onOpenFile, onOpenTurnReview, onApprove, onComment
+  entries,
+  messageId,
+  toolCalls = EMPTY_TOOL_CALLS,
+  resolvedStates = EMPTY_RESOLUTION_MAP,
+  projectDir,
+  turnChanges,
+  turnLabel,
+  disabled,
+  onOpenFile,
+  onOpenTurnReview,
+  onApprove,
+  onComment
 }: TurnResultsProps) {
   const [filesExpanded, setFilesExpanded] = useState(false);
-  const message = messages[index];
-  const toolCalls = message.toolCalls ?? [];
   const checks = useMemo(() => checkSummary(entries), [entries]);
   const actionable = useMemo(
     () => new Set(extractActionableArtifacts(toolCalls, projectDir).map(a => a.path)),
@@ -36,13 +48,6 @@ export const TurnResults = memo(function TurnResults({
   const links = useMemo(
     () => collectArtifactChips(toolCalls, projectDir, actionable),
     [toolCalls, projectDir, actionable]
-  );
-  const resolvedStates = useMemo(
-    () =>
-      actionable.size > 0
-        ? computeTurnArtifactResolutionMap(messages, index, projectDir)
-        : undefined,
-    [actionable.size, messages, index, projectDir]
   );
   const turnStats = useMemo(
     () =>
@@ -74,7 +79,7 @@ export const TurnResults = memo(function TurnResults({
           <p className="text-[11.5px] text-[var(--label-2)]">按已加载的命令统计，不代表全部用例通过</p>
         </div>
       )}
-      {actionable.size > 0 && resolvedStates && (
+      {actionable.size > 0 && (
         <ArtifactReviewCards
           toolCalls={toolCalls}
           baseCwd={projectDir}
@@ -116,7 +121,7 @@ export const TurnResults = memo(function TurnResults({
             <IOSButton
               variant="tinted"
               size="sm"
-              onClick={() => onOpenTurnReview(message.id, turnLabel, turnChanges)}
+              onClick={() => onOpenTurnReview(messageId, turnLabel, turnChanges)}
               className="shrink-0 min-h-[44px]"
             >
               看差异

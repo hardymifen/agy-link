@@ -1,4 +1,4 @@
-import { useMemo, useState, type JSX } from "react";
+import { memo, useMemo, useState, type JSX } from "react";
 import type {
   ConversationOverview,
   TranscriptItem,
@@ -945,7 +945,7 @@ export function TurnProcess({
 
 const timelinePageSize = 12;
 
-export function TurnTimeline({ entries, isStreaming, onOpenFile }: {
+export const TurnTimeline = memo(function TurnTimeline({ entries, isStreaming, onOpenFile }: {
   entries: Entry[];
   isStreaming: boolean;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
@@ -1064,7 +1064,7 @@ export function TurnTimeline({ entries, isStreaming, onOpenFile }: {
       )}
     </div>
   );
-}
+});
 
 function extractSubagentIdFromOutput(output: unknown): string | undefined {
   const raw = typeof output === "string" ? output : output !== undefined ? JSON.stringify(output) : "";

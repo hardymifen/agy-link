@@ -1407,7 +1407,7 @@ interface ScannedTranscriptLine {
  * long conversation costs one read instead of one per page.
  */
 const SCAN_CACHE_MAX_ENTRIES = 2;
-const SCAN_CACHE_MAX_FILE_BYTES = 16 * 1024 * 1024;
+const SCAN_CACHE_MAX_FILE_BYTES = 64 * 1024 * 1024;
 const transcriptScanCache = new Map<
   string,
   { size: number; mtimeMs: number; scanned: ReturnType<typeof scanCompleteTranscriptBuffer> }
@@ -1685,17 +1685,9 @@ export class BrainWatcher {
     {
       convId: string;
       watcher: fs.FSWatcher | null;
-      dirWatcher: fs.FSWatcher | null;
-      sysWatcher: fs.FSWatcher | null;
-      tasksWatcher: fs.FSWatcher | null;
-      subagentsWatcher: fs.FSWatcher | null;
-      watchedDirPath: string;
-      watchedSysPath: string;
-      watchedTasksPath: string;
-      watchedSubagentsPath: string;
       pollTimer: NodeJS.Timeout;
       debounceTimer: NodeJS.Timeout | null;
-      overviewDebounceTimer: NodeJS.Timeout | null;
+      lastOverviewCheckAt: number;
       lastOverviewSig: string;
       currentPath: string;
       turnAnchorOffset: number;
@@ -3294,17 +3286,9 @@ export class BrainWatcher {
     const state = {
       convId,
       watcher: null as fs.FSWatcher | null,
-      dirWatcher: null as fs.FSWatcher | null,
-      sysWatcher: null as fs.FSWatcher | null,
-      tasksWatcher: null as fs.FSWatcher | null,
-      subagentsWatcher: null as fs.FSWatcher | null,
-      watchedDirPath: "",
-      watchedSysPath: "",
-      watchedTasksPath: "",
-      watchedSubagentsPath: "",
       pollTimer: setInterval(() => readNew(), 200),
       debounceTimer: null as NodeJS.Timeout | null,
-      overviewDebounceTimer: null as NodeJS.Timeout | null,
+      lastOverviewCheckAt: Date.now(),
       lastOverviewSig: this.computeOverviewDirSig(convId),
       currentPath: initialPath,
       turnAnchorOffset: initialData.turnAnchorOffset,
@@ -3331,20 +3315,6 @@ export class BrainWatcher {
       }
     };
 
-    const scheduleOverviewDirty = () => {
-      if (state.overviewDebounceTimer) clearTimeout(state.overviewDebounceTimer);
-      state.overviewDebounceTimer = setTimeout(() => {
-        state.overviewDebounceTimer = null;
-        attachWatchers();
-        const nextSig = this.computeOverviewDirSig(convId);
-        if (nextSig !== state.lastOverviewSig) {
-          state.lastOverviewSig = nextSig;
-          emitToAll([], { overviewDirty: true });
-        }
-      }, 90);
-      state.overviewDebounceTimer.unref();
-    };
-
     const scheduleDebouncedRead = () => {
       if (state.debounceTimer) clearTimeout(state.debounceTimer);
       state.debounceTimer = setTimeout(() => {
@@ -3354,62 +3324,7 @@ export class BrainWatcher {
       state.debounceTimer.unref();
     };
 
-    const findBestExistingWatchDir = (): string => {
-      const baseBrainDir = this.getConversationBrainDir(convId);
-      const logsDir = path.join(
-        baseBrainDir,
-        path.basename(convId),
-        ".system_generated",
-        "logs"
-      );
-      const sysDir = path.dirname(logsDir);
-      const convRoot = path.join(baseBrainDir, path.basename(convId));
-      for (const cand of [logsDir, sysDir, convRoot, baseBrainDir]) {
-        if (fs.existsSync(cand)) return cand;
-      }
-      return "";
-    };
-
-    const attachSubdirWatcher = (
-      dirPath: string,
-      currentWatcher: fs.FSWatcher | null,
-      currentPath: string,
-      onEvt: () => void
-    ): { watcher: fs.FSWatcher | null; watchedPath: string } => {
-      if (!fs.existsSync(dirPath)) {
-        if (currentWatcher) {
-          currentWatcher.close();
-        }
-        return { watcher: null, watchedPath: "" };
-      }
-      if (currentWatcher && currentPath === dirPath) {
-        return { watcher: currentWatcher, watchedPath: currentPath };
-      }
-      if (currentWatcher) currentWatcher.close();
-      try {
-        return {
-          watcher: fs.watch(dirPath, () => onEvt()),
-          watchedPath: dirPath
-        };
-      } catch {
-        return { watcher: null, watchedPath: "" };
-      }
-    };
-
     const attachWatchers = () => {
-      const bestDir = findBestExistingWatchDir();
-      if (bestDir && bestDir !== state.watchedDirPath) {
-        if (state.dirWatcher) {
-          state.dirWatcher.close();
-          state.dirWatcher = null;
-        }
-        try {
-          state.dirWatcher = fs.watch(bestDir, () => scheduleDebouncedRead());
-          state.watchedDirPath = bestDir;
-        } catch {
-          // poll fallback handles it
-        }
-      }
       if (!state.watcher && fs.existsSync(state.currentPath)) {
         try {
           state.watcher = fs.watch(state.currentPath, () => scheduleDebouncedRead());
@@ -3417,37 +3332,6 @@ export class BrainWatcher {
           // poll fallback handles it
         }
       }
-      const sysRoot = path.join(
-        this.getConversationBrainDir(convId),
-        path.basename(convId),
-        ".system_generated"
-      );
-      const sysRes = attachSubdirWatcher(
-        sysRoot,
-        state.sysWatcher,
-        state.watchedSysPath,
-        scheduleOverviewDirty
-      );
-      state.sysWatcher = sysRes.watcher;
-      state.watchedSysPath = sysRes.watchedPath;
-
-      const tasksRes = attachSubdirWatcher(
-        path.join(sysRoot, "tasks"),
-        state.tasksWatcher,
-        state.watchedTasksPath,
-        scheduleOverviewDirty
-      );
-      state.tasksWatcher = tasksRes.watcher;
-      state.watchedTasksPath = tasksRes.watchedPath;
-
-      const subRes = attachSubdirWatcher(
-        path.join(sysRoot, "subagents"),
-        state.subagentsWatcher,
-        state.watchedSubagentsPath,
-        scheduleOverviewDirty
-      );
-      state.subagentsWatcher = subRes.watcher;
-      state.watchedSubagentsPath = subRes.watchedPath;
     };
 
     const readNew = () => {
@@ -3498,10 +3382,14 @@ export class BrainWatcher {
 
       attachWatchers();
 
-      const nextOverviewSig = this.computeOverviewDirSig(convId);
-      if (nextOverviewSig !== state.lastOverviewSig) {
-        state.lastOverviewSig = nextOverviewSig;
-        emitToAll([], { overviewDirty: true });
+      const now = Date.now();
+      if (now - state.lastOverviewCheckAt >= 400) {
+        state.lastOverviewCheckAt = now;
+        const nextOverviewSig = this.computeOverviewDirSig(convId);
+        if (nextOverviewSig !== state.lastOverviewSig) {
+          state.lastOverviewSig = nextOverviewSig;
+          emitToAll([], { overviewDirty: true });
+        }
       }
 
       const tPath = state.currentPath;
@@ -3728,15 +3616,13 @@ export class BrainWatcher {
       clearTimeout(existing.debounceTimer);
       existing.debounceTimer = null;
     }
-    if (existing.overviewDebounceTimer) {
-      clearTimeout(existing.overviewDebounceTimer);
-      existing.overviewDebounceTimer = null;
+    if (existing.watcher) {
+      try {
+        existing.watcher.close();
+      } catch {
+        // ignore close error
+      }
     }
-    if (existing.watcher) existing.watcher.close();
-    if (existing.dirWatcher) existing.dirWatcher.close();
-    if (existing.sysWatcher) existing.sysWatcher.close();
-    if (existing.tasksWatcher) existing.tasksWatcher.close();
-    if (existing.subagentsWatcher) existing.subagentsWatcher.close();
     clearInterval(existing.pollTimer);
     this.activeWatches.delete(convId);
   }
