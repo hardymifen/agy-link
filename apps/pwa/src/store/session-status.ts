@@ -1,3 +1,4 @@
+import type { Receipt } from "./turn-workspace";
 import type { SessionLoadState } from "./session-load-state";
 
 export function isConfirmedEmpty(
@@ -13,6 +14,7 @@ export type SessionStatusKind =
   | "loading"
   | "syncing"
   | "waiting"
+  | "delivery"
   | "running"
   | "error"
   | "ready";
@@ -29,6 +31,8 @@ export interface SessionStatusInput {
   waitingForApproval: boolean;
   sessionLoadError?: string | null;
   turnIssue?: string | null;
+  receipt?: Receipt["phase"];
+  turnCompleted?: boolean;
   loadPhaseText?: string;
   serverConfirmedEmpty?: boolean;
 }
@@ -149,6 +153,27 @@ export function deriveSessionStatus(input: SessionStatusInput): SessionStatusMod
     };
   }
 
+  if (input.receipt) {
+    if (input.receipt === "declined") {
+      return {
+        kind: "error", label: "发送未成功", detail: "电脑未启动本轮任务，请检查消息后再试",
+        tone: "red", busy: false, canRetry: false
+      };
+    }
+    if (input.receipt === "unconfirmed") {
+      return {
+        kind: "error", label: "未确认送达", detail: "先核对会话记录，避免重复发送",
+        tone: "orange", busy: false, canRetry: false
+      };
+    }
+    const sending = input.receipt === "sending";
+    return {
+      kind: "delivery", label: sending ? "正在发送" : "电脑已接收",
+      detail: sending ? "等待电脑确认接收" : "等待执行进度",
+      tone: "blue", busy: true, canRetry: false
+    };
+  }
+
   if (input.running) {
     return {
       kind: "running",
@@ -168,6 +193,13 @@ export function deriveSessionStatus(input: SessionStatusInput): SessionStatusMod
       tone: "orange",
       busy: false,
       canRetry: false
+    };
+  }
+
+  if (input.turnCompleted && !input.serverConfirmedEmpty) {
+    return {
+      kind: "ready", label: "本轮已完成", detail: "可查看回复或继续提问",
+      tone: "green", busy: false, canRetry: false
     };
   }
 

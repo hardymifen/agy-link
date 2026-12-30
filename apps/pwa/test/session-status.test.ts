@@ -74,3 +74,22 @@ test('a failed turn is not a failed sync, and does not offer a duplicate retry',
   assert.equal(deriveSessionStatus({...base, turnIssue:'模型授权异常', running:true}).kind, 'running');
   assert.equal(deriveSessionStatus({...base, turnIssue:'模型授权异常', sessionLoadError:'超时'}).label, '会话同步失败');
 });
+
+test('optimistic running does not mean delivered; only a real acknowledgement says received', () => {
+  const optimistic = {...base, running:true};
+  assert.equal(deriveSessionStatus({...optimistic, receipt:'sending'}).label,'正在发送');
+  assert.equal(deriveSessionStatus({...optimistic, receipt:'accepted'}).label,'电脑已接收');
+  const unsure = deriveSessionStatus({...base, receipt:'unconfirmed'});
+  assert.equal(unsure.label,'未确认送达');
+  assert.equal(unsure.canRetry,false);
+  assert.equal(deriveSessionStatus({...base, receipt:'accepted', deviceOnline:false}).kind,'offline');
+  assert.equal(deriveSessionStatus({...base, receipt:'accepted', waitingForApproval:true}).kind,'waiting');
+  assert.equal(deriveSessionStatus({...base, turnCompleted:true}).label,'本轮已完成');
+  assert.equal(deriveSessionStatus({...base, turnCompleted:true, turnIssue:'执行失败'}).label,'执行失败');
+});
+
+test('an explicit negative receipt is a send failure, not an invitation to rerun the task', () => {
+  const status=deriveSessionStatus({...base,receipt:'declined'});
+  assert.equal(status.label,'发送未成功');
+  assert.equal(status.canRetry,false);
+});

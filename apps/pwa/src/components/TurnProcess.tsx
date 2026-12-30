@@ -15,6 +15,7 @@ import {
   Minus,
   X
 } from "lucide-react";
+import { buildTimeline, timelineWindow, type TimelineEntry as Entry } from "../store/turn-workspace";
 import { IOSButton, ThinkingDots, cx } from "./ios";
 import { parseAskQuestionInput, type AskQuestionItem } from "./QuestionCard";
 import {
@@ -105,7 +106,6 @@ function toolNameLower(name: string | undefined): string {
   return (name || "").trim().toLowerCase();
 }
 
-const HIDDEN_TOOLS = new Set(["update_steps", "update_focus", "ask_question"]);
 
 const READ_TOOLS = new Set(["read_file", "view_file", "view_file_outline", "view_code_item"]);
 const WRITE_TOOLS = new Set(["write_file", "write_to_file"]);
@@ -556,36 +556,44 @@ export function ArtifactChips({
   excludePaths?: ReadonlySet<string>;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
 }): JSX.Element | null {
-  const artifacts = useMemo(() => {
-    const seen = new Set<string>();
-    const list: Array<{ path: string; title: string }> = [];
-    for (const tc of toolCalls) {
-      const lower = toolNameLower(tc.name);
-      if (!WRITE_TOOLS.has(lower) && !EDIT_TOOLS.has(lower)) continue;
-      if (tc.status === "failed") continue;
-      const args = getArgs(tc.input);
-      const rawPath = argStr(args, "Path", "TargetFile", "AbsolutePath", "path", "file_path");
-      if (!rawPath) continue;
-      const normRaw = normalizeFilePath(rawPath);
-      const path =
-        baseCwd &&
-        normRaw &&
-        !normRaw.startsWith("/") &&
-        !normRaw.startsWith("~") &&
-        !/^[A-Za-z]:[\\/]/.test(normRaw)
-          ? `${normalizeFilePath(baseCwd).replace(/\\/g, "/").replace(/\/+$/, "")}/${normRaw.replace(/^\.?\//, "")}`
-          : normRaw;
-      if (excludePaths?.has(path)) continue;
-      const hasMeta = args.ArtifactMetadata !== undefined && args.ArtifactMetadata !== null;
-      const isBrainMd = path.replace(/\\/g, "/").includes("/brain/") && /\.md$/i.test(path);
-      if (!hasMeta && !isBrainMd) continue;
-      if (seen.has(path)) continue;
-      seen.add(path);
-      list.push({ path, title: titleFromFilename(path) });
-    }
-    return list;
-  }, [toolCalls, baseCwd, excludePaths]);
+  const artifacts = useMemo(() => collectArtifactChips(toolCalls, baseCwd, excludePaths), [toolCalls, baseCwd, excludePaths]);
+  return <ArtifactLinks artifacts={artifacts} onOpenFile={onOpenFile} />;
+}
 
+export function collectArtifactChips(toolCalls: ToolCalls, baseCwd?: string, excludePaths?: ReadonlySet<string>) {
+  const seen = new Set<string>();
+  const list: Array<{ path: string; title: string }> = [];
+  for (const tc of toolCalls) {
+    const lower = toolNameLower(tc.name);
+    if (!WRITE_TOOLS.has(lower) && !EDIT_TOOLS.has(lower)) continue;
+    if (tc.status !== "completed") continue;
+    const args = getArgs(tc.input);
+    const rawPath = argStr(args, "Path", "TargetFile", "AbsolutePath", "path", "file_path", "target_file");
+    if (!rawPath) continue;
+    const normRaw = normalizeFilePath(rawPath);
+    const path =
+      baseCwd &&
+      normRaw &&
+      !normRaw.startsWith("/") &&
+      !normRaw.startsWith("~") &&
+      !/^[A-Za-z]:[\\/]/.test(normRaw)
+        ? `${normalizeFilePath(baseCwd).replace(/\\/g, "/").replace(/\/+$/, "")}/${normRaw.replace(/^\.?\//, "")}`
+        : normRaw;
+    if (excludePaths?.has(path)) continue;
+    const hasMeta = args.ArtifactMetadata !== undefined && args.ArtifactMetadata !== null;
+    const isBrainMd = path.replace(/\\/g, "/").includes("/brain/") && /\.md$/i.test(path);
+    if (!hasMeta && !isBrainMd) continue;
+    if (seen.has(path)) continue;
+    seen.add(path);
+    list.push({ path, title: titleFromFilename(path) });
+  }
+  return list;
+}
+
+export function ArtifactLinks({artifacts, onOpenFile}: {
+  artifacts: Array<{path: string; title: string}>;
+  onOpenFile?: (filePath: string, lineRange?: string) => void;
+}) {
   if (artifacts.length === 0) return null;
 
   return (
@@ -597,7 +605,7 @@ export function ArtifactChips({
           disabled={!onOpenFile}
           onClick={() => onOpenFile?.(a.path)}
           title={a.path}
-          className="ios-press inline-flex max-w-full items-center gap-1.5 h-9 pl-3 pr-3.5 rounded-full bg-[var(--fill-4)] text-[15px] font-medium text-[var(--label)] disabled:opacity-100"
+          className="ios-press inline-flex max-w-full items-center gap-1.5 min-h-[44px] pl-3 pr-3.5 rounded-full bg-[var(--fill-4)] text-[15px] font-medium text-[var(--label)] disabled:opacity-100"
         >
           <FileText className="w-4 h-4 shrink-0 text-[var(--ios-blue)]" strokeWidth={2} aria-hidden />
           <span className="min-w-0 truncate">{a.title}</span>
@@ -754,10 +762,6 @@ export function TurnFocusLine({
 
 /* ---------------- Turn process timeline ---------------- */
 
-type Entry =
-  | { kind: "thought"; text: string }
-  | { kind: "tool"; name: string; status?: ToolStatus; input?: unknown; output?: unknown };
-
 const OUTPUT_PREVIEW_CHARS = 900;
 const OUTPUT_PREVIEW_LINES = 10;
 
@@ -830,16 +834,18 @@ function ThoughtBlock({ text }: { text: string }) {
 
 function ActionRow({
   entry,
-  onOpenFile
+  onOpenFile,
+  live
 }: {
+  live: boolean;
   entry: Extract<Entry, { kind: "tool" }>;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const info = useMemo(() => describeAction(entry.name, entry.input), [entry.name, entry.input]);
-  const running = entry.status === "running" || entry.status === "pending";
+  const running = live && (entry.status === "running" || entry.status === "pending");
   const failed = entry.status === "failed";
-  const outputText = useMemo(() => stringifyValue(entry.output).trim(), [entry.output]);
+  const outputText = useMemo(() => open ? stringifyValue(entry.output).trim() : "", [open, entry.output]);
   const lower = toolNameLower(entry.name);
   const isFileTool = READ_TOOLS.has(lower) || WRITE_TOOLS.has(lower) || EDIT_TOOLS.has(lower);
 
@@ -849,8 +855,9 @@ function ActionRow({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="ios-row-press -mx-1 px-1 w-[calc(100%+0.5rem)] min-h-[32px] py-1 rounded-[8px] flex items-center gap-2 text-left"
+        className="ios-row-press -mx-1 px-1 w-[calc(100%+0.5rem)] min-h-[44px] py-1 rounded-[8px] flex items-center gap-2 text-left"
       >
+        <span className="text-[11px] text-[var(--label-2)] font-medium shrink-0">{entry.phase}</span>
         {running && <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[var(--label-3)]" aria-label="运行中" />}
         {failed && (
           <span className="shrink-0 w-[14px] h-[14px] rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center" aria-label="失败">
@@ -932,31 +939,25 @@ export function TurnProcess({
   isStreaming: boolean;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
 }): JSX.Element | null {
-  const [open, setOpen] = useState(false);
+  const entries = useMemo(() => buildTimeline(thinking, toolCalls, steps), [steps, thinking, toolCalls]);
+  return <TurnTimeline entries={entries} isStreaming={isStreaming} onOpenFile={onOpenFile} />;
+}
 
-  const entries = useMemo<Entry[]>(() => {
-    const out: Entry[] = [];
-    if (steps && steps.length > 0) {
-      for (const st of steps) {
-        if (st.kind === "thought") {
-          const t = (st.text || "").trim();
-          if (t) out.push({ kind: "thought", text: t });
-        } else {
-          const name = st.toolName || "tool";
-          if (HIDDEN_TOOLS.has(toolNameLower(name))) continue;
-          out.push({ kind: "tool", name, status: st.status, input: st.input, output: st.output });
-        }
-      }
-      return out;
-    }
-    const t = (thinking || "").trim();
-    if (t) out.push({ kind: "thought", text: t });
-    for (const tc of toolCalls) {
-      if (HIDDEN_TOOLS.has(toolNameLower(tc.name))) continue;
-      out.push({ kind: "tool", name: tc.name, status: tc.status, input: tc.input, output: tc.output });
-    }
-    return out;
-  }, [steps, thinking, toolCalls]);
+const timelinePageSize = 12;
+
+export function TurnTimeline({ entries, isStreaming, onOpenFile }: {
+  entries: Entry[];
+  isStreaming: boolean;
+  onOpenFile?: (filePath: string, lineRange?: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [failuresOnly, setFailuresOnly] = useState(false);
+  const [limit, setLimit] = useState(timelinePageSize);
+  function collapse() {
+    setOpen(false);
+    setLimit(timelinePageSize);
+    setFailuresOnly(false);
+  }
 
   if (entries.length === 0) return null;
 
@@ -982,15 +983,19 @@ export function TurnProcess({
   }
 
   const hasFailure = !isStreaming && failedCount > 0;
+  const incomplete = !isStreaming && entries.some(e => e.kind === "tool" && e.status !== "completed" && e.status !== "failed");
+  const filtered = failuresOnly && failedCount > 0;
+  const page = open ? timelineWindow(entries, limit, filtered) : null;
 
   return (
     <div className="mb-0.5">
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        aria-label={`执行时间线：${summary}`}
+        onClick={() => open ? collapse() : setOpen(true)}
         className={cx(
-          "ios-press min-h-[28px] max-w-full px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-left text-[13px] leading-[18px] transition-colors",
+          "ios-press min-h-[44px] max-w-full px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-left text-[13px] leading-[18px] transition-colors",
           hasFailure
             ? "bg-[rgba(220,38,38,0.08)] text-[var(--ios-red)] ring-[0.5px] ring-inset ring-[rgba(220,38,38,0.22)]"
             : "bg-[var(--fill-4)] text-[var(--label-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)]"
@@ -1005,6 +1010,8 @@ export function TurnProcess({
           >
             <X className="w-2.5 h-2.5" strokeWidth={3.2} />
           </span>
+        ) : incomplete ? (
+          <Minus className="w-3.5 h-3.5 shrink-0" aria-label="部分步骤状态待确认" />
         ) : (
           <Check className="w-3.5 h-3.5 shrink-0 text-[var(--ios-green)]" strokeWidth={2.6} aria-hidden />
         )}
@@ -1022,25 +1029,38 @@ export function TurnProcess({
         />
       </button>
 
-      {open && (
-        <div className="mt-1.5 ml-2.5 pl-3 border-l-[1.5px] border-[var(--fill-3)] ios-anim-fade">
-          {entries.map((e, i) =>
-            e.kind === "thought" ? (
-              <ThoughtBlock key={`t-${i}`} text={e.text} />
-            ) : (
-              <ActionRow key={`a-${i}`} entry={e} onOpenFile={onOpenFile} />
-            )
-          )}
-          {!isStreaming && (
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="mt-0.5 h-7 text-[12.5px] font-medium text-[var(--ios-blue)]"
-            >
-              收起
+      {page && (
+        <section aria-label="执行时间线" className="mt-1.5 px-3 rounded-[14px] bg-[var(--fill-4)] ios-anim-fade">
+          <div className="flex items-center justify-between gap-2 min-h-[44px] text-[12px] font-medium">
+            <span className="text-[var(--label-2)]">执行时间线 · {entries.length} 条记录</span>
+            {failedCount > 0 && (
+              <button type="button" aria-pressed={filtered}
+                onClick={() => { setFailuresOnly(!filtered); setLimit(timelinePageSize); }}
+                className="min-h-[44px] text-[var(--ios-red)]">
+                {filtered ? "显示全部" : `只看异常 (${failedCount})`}
+              </button>
+            )}
+          </div>
+          {page.hidden > 0 && (
+            <button type="button" onClick={() => setLimit(n => n + timelinePageSize)}
+              className="w-full min-h-[44px] text-[13px] text-[var(--ios-blue)]">
+              展开更早记录 · 还有 {page.hidden} 条
             </button>
           )}
-        </div>
+          <ol className="ml-1 border-l border-[var(--separator)]">
+            {page.visible.map(({entry, index}) => (
+              <li key={`${entry.kind}-${index}`} className="relative pl-3">
+                <span aria-hidden className={cx("absolute -left-[4px] top-[18px] w-[7px] h-[7px] rounded-full",
+                  entry.kind === "thought" ? "bg-[var(--ios-gray)]" : entry.status === "failed" ? "bg-[var(--ios-red)]" :
+                  entry.status === "completed" ? "bg-[var(--ios-green)]" : "bg-[var(--ios-blue)]")} />
+                {entry.kind === "thought" ? (
+                  <div className="pt-3"><span className="text-[11px] text-[var(--label-2)]">思考</span><ThoughtBlock text={entry.text} /></div>
+                ) : <ActionRow entry={entry} live={isStreaming} onOpenFile={onOpenFile} />}
+              </li>
+            ))}
+          </ol>
+          <button type="button" onClick={collapse} className="w-full min-h-[44px] text-[13px] text-[var(--ios-blue)]">收起时间线</button>
+        </section>
       )}
     </div>
   );

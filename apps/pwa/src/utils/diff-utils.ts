@@ -496,7 +496,7 @@ export function extractLiveTurnFileChanges(
       isNew,
       hunks: []
     };
-    byPath.set(filePath, created);
+    byPath.set(resolved, created);
     return created;
   };
 

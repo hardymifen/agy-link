@@ -5,6 +5,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState
 } from "react";
@@ -130,6 +131,7 @@ import {
   type SessionLoadAction,
   type SessionLoadState
 } from "./store/session-load-state";
+import { reduceReceipt } from "./store/turn-workspace";
 import { isConfirmedEmpty } from "./store/session-status";
 import {
   observeCodexReply,
@@ -385,6 +387,8 @@ export function App() {
   const [sessionConfig, setSessionConfig] = useState<SessionConfigState | null>(null);
   const [messages, setMessages] = useState<TranscriptItem[]>([]);
   const [running, setRunning] = useState(false);
+  const [receipt, dispatchReceipt] = useReducer(reduceReceipt, null);
+  const receiptSeq = useRef(0);
   const [historyState, setHistoryState] = useState<{
     sessionId: string | null;
     hasMore: boolean;
@@ -1332,6 +1336,7 @@ export function App() {
     const nextSeq = ++sessionLoadSeqRef.current;
     const sessionChanged = activeSessionRef.current !== params.sessionId;
     contextEpochRef.current++;
+    dispatchReceipt({ type: "clear" });
     activeDeviceIdRef.current = params.deviceId;
     activeSessionRef.current = params.sessionId;
     setActiveCachedSessionKey(params.deviceId, params.sessionId);
@@ -2623,6 +2628,9 @@ export function App() {
     }
 
     const kind = String(rec.kind ?? "");
+    if (kind === "turn_start" || kind === "turn_done" || kind === "error" || kind === "run_state") {
+      dispatchReceipt({ type: "clear" });
+    }
     switch (kind) {
       case "user_message": {
         const origin = String(rec.originClientId ?? "");
@@ -2919,6 +2927,7 @@ export function App() {
     if (!preserveSeq) {
       sessionLoadSeqRef.current++;
       contextEpochRef.current++;
+      dispatchReceipt({ type: "clear" });
     }
     gitDiffReqSeq.current++;
     fileReqSeqMap.current = {};
@@ -3775,6 +3784,8 @@ export function App() {
         ? `${text}\n\n${attachmentTags}`
         : attachmentTags
       : text;
+    const request = ++receiptSeq.current;
+    dispatchReceipt({ type: "send", request });
     const sentSessionId = sid;
     const sentAt = Date.now();
     lastPromptSentRef.current = { sessionId: sid, at: sentAt };
@@ -3818,7 +3829,11 @@ export function App() {
         ...(validAttachments.length > 0 ? { attachments: validAttachments } : {}),
         cwd: sendTargetCwd
       });
+      if (typeof promptRes?.started !== "boolean") throw new Error("电脑未确认接收，请检查会话记录");
+      dispatchReceipt({ type: "ack", request, started: promptRes.started });
+      if (!promptRes.started) throw new Error("电脑未启动本轮任务");
     } catch (err) {
+      dispatchReceipt({ type: "reject", request });
       if (
         activeDeviceIdRef.current === devId &&
         contextEpochRef.current === reqEpoch &&
@@ -3972,6 +3987,7 @@ export function App() {
       }
       runningRef.current = false;
       setRunning(false);
+      dispatchReceipt({ type: "clear" });
       showToast("已发送中断指令");
     } catch (err) {
       if (
@@ -4530,6 +4546,13 @@ export function App() {
 
   // Auto-drain the head queued message when the current turn transitions running -> idle
   const effectiveRunningNow = running || Boolean(activeSession?.running);
+  // A missed turn_start (e.g. after reconnect) should not pin "accepted" forever.
+  useEffect(() => {
+    if (receipt && receipt.phase !== "sending" &&
+        (activeSession?.running || (receipt.phase === "accepted" && !effectiveRunningNow))) {
+      dispatchReceipt({ type: "clear" });
+    }
+  }, [receipt, effectiveRunningNow, activeSession?.running]);
   const currentQueueKey = activeDevice
     ? `${activeDevice.deviceId}::${activeSessionId ?? "__draft__"}`
     : null;
@@ -4624,6 +4647,7 @@ export function App() {
       resetWorkspaceAndInspector();
       setActiveDevId(null);
       setActiveDeviceId(null);
+      dispatchReceipt({ type: "clear" });
       setActiveSessionId(null);
       setMessages([]);
     }
@@ -5869,6 +5893,7 @@ export function App() {
             presence={presence}
             relayConnected={relayConnected}
             activeSession={activeSession}
+            readingSessionId={activeSessionId}
             customTitle={
               !activeSession && sideQuestionTitle?.sessionId === activeSessionId
                 ? sideQuestionTitle.title
@@ -5896,6 +5921,8 @@ export function App() {
                   })
                 : ""
             }
+            receipt={receipt?.phase}
+            turnCompleted={activeOutcome?.kind === "completed" && messages.at(-1)?.role === "assistant"}
             turnIssue={turnIssue}
             serverConfirmedEmpty={isConfirmedEmpty(sessionLoadState, activeDevice?.deviceId, activeSessionId, messages.length)}
             sessionLoadError={sessionLoadError || (loadMatchesChat && sessionLoadState.phase === "error" && messages.length

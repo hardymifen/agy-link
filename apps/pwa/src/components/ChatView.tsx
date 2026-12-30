@@ -1,3 +1,8 @@
+import { TurnResults } from "./TurnResults";
+import { ReadingMenu, type JumpTarget } from "./ReadingMenu";
+import {
+  buildTimeline, latestAnswer, previousQuestion, rememberPosition, type ReadingMark, type Receipt
+} from "../store/turn-workspace";
 import { LinkRoute } from "./LinkRoute";
 import { SessionStatusStrip } from "./SessionStatusStrip";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -84,14 +89,11 @@ import { acquireTopOverlay } from "../utils/top-surface";
 import {
   extractLiveTurnFileChanges,
   formatAgo,
-  formatToolSummary,
-  getFileBadge
+  formatToolSummary
 } from "../utils/diff-utils";
 import { parseBtwPrompt } from "../utils/btw-utils";
 import {
   computePaletteMaxHeight,
-  computeTurnArtifactResolutionMap,
-  extractActionableArtifacts,
   extractActiveComposerToken,
   replaceActiveComposerToken,
   resolveSupportedThoughtLevelsForModel
@@ -179,11 +181,9 @@ import {
 } from "./SkillBadge";
 import {
   ApprovalChip,
-  ArtifactChips,
-  ArtifactReviewCards,
   SubagentCalloutCards,
   TurnFocusLine,
-  TurnProcess,
+  TurnTimeline,
   TurnStepsCard,
   formatArtifactApprovalMessage,
   formatArtifactCommentMessage,
@@ -266,6 +266,7 @@ interface ChatViewProps {
   presence: Record<string, DevicePresence>;
   relayConnected: boolean;
   activeSession: SessionSummary | null;
+  readingSessionId?: string | null;
   customTitle?: string;
   parentSessionReturn?: { sessionId: string; title: string } | null;
   onReturnToParentSession?: () => void;
@@ -284,6 +285,8 @@ interface ChatViewProps {
   serverConfirmedEmpty?: boolean;
   sessionLoadError?: string | null;
   turnIssue?: string | null;
+  receipt?: Receipt["phase"];
+  turnCompleted?: boolean;
   onRetryLoadSession?: () => void;
   running: boolean;
   liveReveal?: { messageId: string; fromLen: number } | null;
@@ -560,6 +563,7 @@ export function ChatView({
   presence,
   relayConnected,
   activeSession,
+  readingSessionId,
   customTitle,
   parentSessionReturn,
   onReturnToParentSession,
@@ -578,6 +582,8 @@ export function ChatView({
   serverConfirmedEmpty = false,
   sessionLoadError = null,
   turnIssue = null,
+  receipt,
+  turnCompleted = false,
   onRetryLoadSession,
   running,
   liveReveal = null,
@@ -649,6 +655,7 @@ export function ChatView({
   const [slashOpen, setSlashOpen] = useState(false);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionEntries, setMentionEntries] = useState<WorkspaceSearchEntry[]>([]);
+  const [queueCollapsed, setQueueCollapsed] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
@@ -673,7 +680,6 @@ export function ChatView({
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [activeUserActionMsgId, setActiveUserActionMsgId] = useState<string | null>(null);
-  const [expandedFileCards, setExpandedFileCards] = useState<Record<string, boolean>>({});
   const [sending, setSending] = useState(false);
   const [respondingPerm, setRespondingPerm] = useState(false);
   const [, setNowTick] = useState(0);
@@ -684,6 +690,27 @@ export function ChatView({
   }, [zoomImg]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const readingMarks = useRef(new Map<string, ReadingMark>());
+  const readingTimer = useRef<number | null>(null);
+  const jumpId = useRef<string | null>(null);
+  const jumpTop = useRef<number | null>(null);
+  const readingId = readingSessionId || activeSession?.sessionId || sessionConfig?.sessionId;
+  const readingKey = `${activeDevice?.deviceId ?? ""}::${readingId ?? ""}`;
+
+  function cancelReadingTimer() {
+    if (readingTimer.current !== null) window.clearTimeout(readingTimer.current);
+    readingTimer.current = null;
+  }
+
+  useLayoutEffect(() => {
+    jumpId.current = null;
+    jumpTop.current = null;
+    return cancelReadingTimer;
+  }, [readingKey]);
+
+  useEffect(() => {
+    if (!queuedMessages.length || queuePaused) setQueueCollapsed(false);
+  }, [queuedMessages.length, queuePaused]);
   const isNearBottomRef = useRef(true);
   const prevFirstMsgIdRef = useRef<string | undefined>(undefined);
   const prevLastMsgIdRef = useRef<string | undefined>(undefined);
@@ -755,6 +782,7 @@ export function ChatView({
   const canSendNow = Boolean(
     activeDevice &&
       deviceOnline &&
+      relayConnected &&
       !sending &&
       !loadingSession &&
       (text.trim().length > 0 || images.length > 0 || attachments.length > 0)
@@ -873,7 +901,7 @@ export function ChatView({
     prevLastMsgIdRef.current = undefined;
     scrollAnchorRef.current = null;
     setShowScrollBtn(false);
-    setExpandedFileCards({});
+    lastScrollTopRef.current = 0;
     setMoreMenuAnchor(null);
     setDeviceMenuAnchor(null);
     setHeaderRenameOpen(false);
@@ -889,11 +917,12 @@ export function ChatView({
     setLocalAnswers({});
     setCopiedMsgId(null);
     setActiveUserActionMsgId(null);
+    setQueueCollapsed(false);
     setEditingQueueId(null);
     setEditingQueueText("");
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [activeSession?.sessionId]);
+  }, [readingKey]);
 
   const updatePaletteMaxH = useCallback(() => {
     const barEl = glassBarRef.current;
@@ -1081,9 +1110,72 @@ export function ChatView({
     onLoadMoreHistory();
   }
 
+  // Store message identity, never message text or absolute scroll heights. Read
+  // geometry only after scrolling settles, not on every touch or stream delta.
+  function readingRows(el: HTMLDivElement) {
+    return Array.from(el.querySelectorAll<HTMLElement>(".chat-rows > [data-turn-id]"));
+  }
+
+  function currentMark(el: HTMLDivElement): ReadingMark | null {
+    const top = el.getBoundingClientRect().top;
+    const row = readingRows(el).find(node => node.getBoundingClientRect().bottom > top + 2);
+    if (!row?.dataset.turnId) return null;
+    return { id: row.dataset.turnId, offset: top - row.getBoundingClientRect().top };
+  }
+
+  function jumpTo(target: JumpTarget) {
+    const el = scrollRef.current;
+    if (!el) return;
+    cancelReadingTimer();
+    if (target === "bottom") {
+      scrollToBottom();
+      return;
+    }
+    const current = currentMark(el);
+    const beforeId = jumpId.current ?? (!isNearBottomRef.current ? current?.id : undefined);
+    const before = beforeId ? messages.findIndex(m => m.id === beforeId) : -1;
+    const saved = readingMarks.current.get(readingKey);
+    const id = target === "bookmark" ? saved?.id : target === "answer" ? latestAnswer(messages)
+      : previousQuestion(messages, before < 0 ? messages.length : before);
+    const row = readingRows(el).find(node => node.dataset.turnId === id);
+    if (!row || !id) {
+      onToast(hasMoreHistory ? "当前记录里没找到，请先加载更早历史" : "没有可定位的记录");
+      return;
+    }
+    if (!jumpId.current && target !== "bookmark" && !isNearBottomRef.current && current) {
+      rememberPosition(readingMarks.current, readingKey, current);
+    }
+    const offset = target === "bookmark" ? saved?.offset ?? 0 : -12;
+    isNearBottomRef.current = false;
+    jumpId.current = id;
+    el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top + offset;
+    jumpTop.current = el.scrollTop;
+    lastScrollTopRef.current = el.scrollTop;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
+    setShowScrollBtn(!isNearBottomRef.current);
+  }
+
+  // Expanding a long timeline at the bottom must not scroll its first screen away.
+  function pauseFollowForDetails() {
+    if (!isNearBottomRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = false;
+    const key = activeContextKeyRef.current;
+    requestAnimationFrame(() => {
+      if (scrollRef.current !== el || activeContextKeyRef.current !== key) return;
+      isNearBottomRef.current = el.scrollHeight - el.clientHeight - el.scrollTop < 4;
+      setShowScrollBtn(!isNearBottomRef.current);
+    });
+  }
+
   function handleScroll() {
     const el = scrollRef.current;
     if (!el) return;
+    // A deliberate jump to the first loaded question must not trigger paging.
+    if (jumpTop.current !== null && Math.abs(el.scrollTop - jumpTop.current) < 2) return;
+    jumpId.current = null;
+    jumpTop.current = null;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     // Only an upward move takes the view off the bottom. A scroll event can arrive after the
     // content has grown again (a table or code block appearing in one step): the distance is
@@ -1092,7 +1184,14 @@ export function ChatView({
     lastScrollTopRef.current = el.scrollTop;
     const near = distance < 120 ? true : movedUp ? false : isNearBottomRef.current;
     isNearBottomRef.current = near;
-    setShowScrollBtn(!near && messages.length > 2);
+    setShowScrollBtn(!near && messages.length > 0);
+    cancelReadingTimer();
+    if (!near && readingId) {
+      readingTimer.current = window.setTimeout(() => {
+        const mark = currentMark(el);
+        if (mark) rememberPosition(readingMarks.current, readingKey, mark);
+      }, 180);
+    }
     if (
       el.scrollTop < 120 &&
       el.scrollHeight > el.clientHeight + 24 &&
@@ -1107,10 +1206,26 @@ export function ChatView({
   function scrollToBottom() {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    cancelReadingTimer();
+    jumpId.current = null;
+    jumpTop.current = null;
+    el.scrollTop = el.scrollHeight;
     isNearBottomRef.current = true;
     setShowScrollBtn(false);
   }
+
+  // Immutable message objects survive composer keystrokes and sibling deltas.
+  // Keep derived timelines only as long as their source messages remain reachable.
+  const timelineFor = useMemo(() => {
+    const cache = new WeakMap<TranscriptItem, ReturnType<typeof buildTimeline>>();
+    return (item: TranscriptItem, thinking: string) => {
+      const cached = cache.get(item);
+      if (cached) return cached;
+      const entries = buildTimeline(thinking, item.toolCalls ?? [], item.steps);
+      cache.set(item, entries);
+      return entries;
+    };
+  }, []);
 
   const allCommands = useMemo(() => {
     const raw =
@@ -1796,8 +1911,8 @@ export function ChatView({
     activeSession?.title ||
     customTitle ||
     (draftProjectName ? `新对话 · ${draftProjectName}` : "新对话");
-  const deviceOffline = !activeDevice || !deviceOnline;
-  const canOpenConfig = Boolean(activeDevice && deviceOnline && !loadingSession);
+  const deviceOffline = !activeDevice || !deviceOnline || !relayConnected;
+  const canOpenConfig = !deviceOffline && !loadingSession;
   const hasDraftContent =
     text.trim().length > 0 || images.length > 0 || attachments.length > 0;
   const lowestQuota = getLowestQuotaFraction(modelUsage);
@@ -1820,7 +1935,7 @@ export function ChatView({
       }),
     [lastMsgAskCalls, localAnswers, sessionScope]
   );
-  const showPendingAssistant = running && (!lastMsg || lastMsg.role === "user");
+  const showPendingAssistant = !receipt && running && (!lastMsg || lastMsg.role === "user");
   const subtitleModel = activeModelName;
 
   /** What the composer's one primary button does with the current draft (null: nothing to send). */
@@ -2190,7 +2305,7 @@ export function ChatView({
 
       {/* Offline/revoked and empty-load recovery already have their own actionable controls. */}
       {activeDevice && relayConnected && deviceOnline &&
-        (messages.length > 0 || turnIssue || (serverConfirmedEmpty && !sessionLoadError)) && (
+        (messages.length > 0 || receipt || turnIssue || (serverConfirmedEmpty && !sessionLoadError)) && (
           <SessionStatusStrip
             hasDevice
             relayConnected={relayConnected}
@@ -2202,6 +2317,8 @@ export function ChatView({
             running={running}
             waitingForApproval={Boolean(permissionRequest && permissionElsewhereTitle === null)}
             sessionLoadError={sessionLoadError}
+            receipt={receipt}
+            turnCompleted={turnCompleted}
             turnIssue={turnIssue}
             loadPhaseText={loadPhaseText}
             serverConfirmedEmpty={serverConfirmedEmpty}
@@ -2578,7 +2695,7 @@ export function ChatView({
               const bubbleText = feedbackMeta ? feedbackMeta.extraText.trim() : cleanContent;
               const parsedSkills = parsePromptSkills(bubbleText, commandMap);
               return (
-                <div key={m.id} className="group flex flex-col items-end gap-1.5">
+                <div key={m.id} data-turn-id={m.id} className="group flex flex-col items-end gap-1.5">
                   {m.images && m.images.length > 0 && (
                     <div className="flex flex-wrap justify-end gap-1.5 max-w-[80%]">
                       {m.images.map((img, i) => {
@@ -2756,7 +2873,7 @@ export function ChatView({
               const showRecoveryActions =
                 notice.isRecoverableFailure && idx === messages.length - 1 && !running;
               return (
-                <div key={m.id} className="flex flex-col items-center gap-2 my-1">
+                <div key={m.id} data-turn-id={m.id} className="flex flex-col items-center gap-2 my-1">
                   <div className="max-w-[90%] px-3.5 py-2 rounded-[16px] bg-[var(--fill-4)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[13px] leading-[19px] text-[var(--label-2)] text-center whitespace-pre-wrap break-words">
                     {notice.isRetrying ? (
                       <div className="inline-flex items-center justify-center gap-2">
@@ -2815,14 +2932,10 @@ export function ChatView({
             const turnChanges =
               m.fileChanges && m.fileChanges.length > 0
                 ? m.fileChanges
-                : extractLiveTurnFileChanges(m.toolCalls, projectDir);
-            const turnStats = turnChanges.reduce(
-              (acc, f) => ({ added: acc.added + f.added, removed: acc.removed + f.removed }),
-              { added: 0, removed: 0 }
-            );
+                : extractLiveTurnFileChanges(m.toolCalls?.filter(tc => tc.status === "completed"), projectDir);
+            const timeline = timelineFor(m, combinedThinking);
             const turnLabel = m.promptPreview || activeSession?.title || "本轮代码变更";
             const ago = formatAgo(m.createdAt);
-            const filesExpanded = Boolean(expandedFileCards[m.id]);
             const askCalls = toolCalls.length > 0 ? getAskQuestionCalls(toolCalls) : [];
             const askCardIds = askCalls.map(
               (call) => `${sessionScope}:${call.toolCallId}:${(call.questions[0]?.question ?? "").slice(0, 32)}`
@@ -2849,7 +2962,7 @@ export function ChatView({
               streamingPendingQuestion
             } = extractConversationalQuestions(cleanContent, isActivelyGenerating);
             const showThinkingPlaceholder =
-              isActivelyGenerating &&
+              !receipt && isActivelyGenerating &&
               !assistantProse &&
               !streamingPendingQuestion &&
               convQuestionSets.length === 0 &&
@@ -2857,7 +2970,12 @@ export function ChatView({
               !combinedThinking;
 
             return (
-              <div key={m.id} className="w-full min-w-0 flex flex-col gap-3">
+              <div key={m.id} data-turn-id={m.id} className="w-full min-w-0 flex flex-col gap-3"
+                onClickCapture={event => {
+                  if (event.target instanceof Element && event.target.closest("button[aria-expanded], [aria-label='执行时间线'] button")) {
+                    pauseFollowForDetails();
+                  }
+                }}>
                 {m.images && m.images.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {m.images.map((img, i) => {
@@ -2880,10 +2998,9 @@ export function ChatView({
                   </div>
                 )}
 
-                <TurnProcess
-                  thinking={combinedThinking}
-                  toolCalls={toolCalls}
-                  steps={m.steps}
+                <TurnTimeline
+                  key={`${activeContextKey}:${m.id}`}
+                  entries={timeline}
                   isStreaming={isActivelyGenerating}
                   onOpenFile={onOpenFile}
                 />
@@ -2934,35 +3051,20 @@ export function ChatView({
                   </div>
                 )}
 
-                {(() => {
-                  const actionablePaths = new Set(
-                    extractActionableArtifacts(toolCalls, projectDir).map((a) => a.path)
-                  );
-                  return (
-                    <>
-                      <ArtifactReviewCards
-                        toolCalls={toolCalls}
-                        baseCwd={projectDir}
-                        resolvedStates={computeTurnArtifactResolutionMap(
-                          messages,
-                          idx,
-                          projectDir
-                        )}
-                        disabled={deviceOffline || running}
-                        onOpenFile={onOpenFile}
-                        onApprove={submitArtifactApprove}
-                        onComment={submitArtifactComment}
-                      />
-
-                      <ArtifactChips
-                        toolCalls={toolCalls}
-                        baseCwd={projectDir}
-                        excludePaths={actionablePaths}
-                        onOpenFile={onOpenFile}
-                      />
-                    </>
-                  );
-                })()}
+                <TurnResults
+                  key={`results:${activeContextKey}:${m.id}`}
+                  entries={timeline}
+                  messages={messages}
+                  index={idx}
+                  projectDir={projectDir}
+                  turnChanges={turnChanges}
+                  turnLabel={turnLabel}
+                  disabled={deviceOffline || running}
+                  onOpenFile={onOpenFile}
+                  onOpenTurnReview={onOpenTurnReview}
+                  onApprove={submitArtifactApprove}
+                  onComment={submitArtifactComment}
+                />
 
                 <TurnStepsCard toolCalls={toolCalls} isStreaming={isActivelyGenerating} />
 
@@ -3017,88 +3119,6 @@ export function ChatView({
                     />
                   );
                 })}
-
-                {/* Per-turn files changed card */}
-                {turnChanges.length > 0 && onOpenTurnReview && (
-                  <div className="rounded-[14px] bg-[var(--fill-4)] overflow-hidden">
-                    <div className="pl-4 pr-2 min-h-[48px] flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        aria-expanded={filesExpanded}
-                        onClick={() =>
-                          setExpandedFileCards((prev) => ({
-                            ...prev,
-                            [m.id]: !filesExpanded
-                          }))
-                        }
-                        className="flex items-center gap-1.5 min-w-0 flex-1 text-left py-2"
-                      >
-                        <FileDiff className="w-[18px] h-[18px] text-[var(--label-2)] shrink-0" />
-                        <span className="ios-subhead font-medium text-[var(--label)] truncate">
-                          {turnChanges.length} 个文件变更
-                        </span>
-                        <span className="ios-subhead font-medium tabular-nums text-[var(--ios-green)] shrink-0">
-                          +{turnStats.added}
-                        </span>
-                        <span className="ios-subhead font-medium tabular-nums text-[var(--ios-red)] shrink-0">
-                          −{turnStats.removed}
-                        </span>
-                        <ChevronRight
-                          className={`w-4 h-4 text-[var(--label-3)] shrink-0 transition-transform duration-200 ${
-                            filesExpanded ? "rotate-90" : ""
-                          }`}
-                          strokeWidth={2.4}
-                        />
-                      </button>
-                      <IOSButton
-                        variant="tinted"
-                        size="sm"
-                        onClick={() => onOpenTurnReview(m.id, turnLabel, turnChanges)}
-                        className="shrink-0"
-                      >
-                        查看
-                      </IOSButton>
-                    </div>
-
-                    {filesExpanded && (
-                      <div className="pb-1">
-                        {turnChanges.map((fc) => {
-                          const badge = getFileBadge(fc.name);
-                          return (
-                            <div key={fc.path}>
-                              <div className="ios-sep ml-4" />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onOpenFile?.(
-                                    fc.path,
-                                    fc.hunks[0] ? `L${fc.hunks[0].newStart}` : undefined
-                                  )
-                                }
-                                className="ios-row-press w-full pl-4 pr-4 min-h-[44px] flex items-center justify-between gap-2 text-left"
-                              >
-                                <span className="flex items-center gap-2 min-w-0">
-                                  <span
-                                    className={`font-mono font-bold text-[10px] shrink-0 ${badge.colorClass}`}
-                                  >
-                                    {badge.label}
-                                  </span>
-                                  <span className="truncate ios-subhead text-[var(--label)]">
-                                    {fc.name}
-                                  </span>
-                                </span>
-                                <span className="ios-footnote tabular-nums shrink-0">
-                                  <span className="text-[var(--ios-green)]">+{fc.added}</span>{" "}
-                                  <span className="text-[var(--ios-red)]">−{fc.removed}</span>
-                                </span>
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
 
                 {/* Turn footer actions */}
                 {!isLastStreaming &&
@@ -3182,7 +3202,7 @@ export function ChatView({
           type="button"
           onClick={scrollToBottom}
           aria-label="回到底部"
-          className="ios-press ios-glass-strong absolute right-4 z-30 w-9 h-9 rounded-full flex items-center justify-center text-[var(--label)] shadow-[0_2px_12px_rgba(0,0,0,0.14)] ios-anim-pop"
+          className="ios-press ios-glass-strong absolute right-4 z-30 w-11 h-11 rounded-full flex items-center justify-center text-[var(--label)] shadow-[0_2px_12px_rgba(0,0,0,0.14)] ios-anim-pop"
           style={{ bottom: `${(drawerHalfOpen ? 0 : composerH) + 12}px` }}
         >
           <ArrowDown className="w-[18px] h-[18px]" strokeWidth={2.2} />
@@ -3319,20 +3339,25 @@ export function ChatView({
                 style={{ boxShadow: "0 4px 18px rgba(0,0,0,0.10)" }}
               >
                 <div className="pl-4 pr-2 min-h-[40px] flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 min-w-0">
+                  <button type="button" aria-expanded={!queueCollapsed}
+                    onClick={() => setQueueCollapsed(value => !value)}
+                    className="ios-press min-h-[44px] flex-1 flex items-center gap-1.5 min-w-0 text-left">
                     <Clock className="w-4 h-4 text-[var(--ios-blue)] shrink-0" />
                     <span className="ios-footnote font-semibold text-[var(--label)] shrink-0">
                       等待队列 · {queuedMessages.length}
                     </span>
                     <span className="ios-caption text-[var(--label-2)] truncate">
-                      {queuePaused
-                        ? "已暂停自动发送"
-                        : running
-                          ? "本轮完成后自动发送"
-                          : "当前空闲，可推入发送"}
+                      {deviceOffline
+                        ? "离线，等待连接"
+                        : queuePaused
+                          ? "已暂停自动发送"
+                          : running
+                            ? "本轮完成后自动发送"
+                            : "当前空闲，可推入发送"}
                     </span>
-                  </span>
-                  {onClearQueuedPrompts && (
+                    <ChevronDown size={15} className={`shrink-0 text-[var(--label-2)] ${queueCollapsed ? "" : "rotate-180"}`} />
+                  </button>
+                  {!queueCollapsed && onClearQueuedPrompts && (
                     <button
                       type="button"
                       onClick={onClearQueuedPrompts}
@@ -3342,12 +3367,12 @@ export function ChatView({
                     </button>
                   )}
                 </div>
-                {(queuePaused || !running) && onResumeQueueAutoDrain && (
+                {!queueCollapsed && (queuePaused || !running) && onResumeQueueAutoDrain && (
                   <>
                     <div className="ios-sep" />
                     <button
                       type="button"
-                      disabled={!deviceOnline && !running}
+                      disabled={deviceOffline}
                       onClick={onResumeQueueAutoDrain}
                       className="w-full min-h-[40px] px-4 flex items-center justify-center gap-1.5 ios-subhead font-semibold text-[var(--ios-blue)] active:bg-[var(--fill-2)] disabled:opacity-40"
                     >
@@ -3356,7 +3381,7 @@ export function ChatView({
                     </button>
                   </>
                 )}
-                <div className="max-h-40 overflow-y-auto overscroll-contain">
+                {!queueCollapsed && <div className="max-h-40 overflow-y-auto overscroll-contain">
                   {queuedMessages.map((qItem, qIdx) => {
                     const isPushing = pushingQueueId === qItem.id;
                     return (
@@ -3411,7 +3436,7 @@ export function ChatView({
                                 {onPushQueuedPrompt && (
                                   <button
                                     type="button"
-                                    disabled={!deviceOnline || isPushing}
+                                    disabled={deviceOffline || isPushing}
                                     onClick={() => void onPushQueuedPrompt(qItem.id)}
                                     title="立即手动推入当前对话"
                                     className="ios-press h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
@@ -3508,7 +3533,7 @@ export function ChatView({
                       </div>
                     );
                   })}
-                </div>
+                </div>}
               </div>
             )}
 
@@ -4154,7 +4179,7 @@ export function ChatView({
               )}
 
               {(activeDevice || draftParsedSkills.invoked.length > 0) && (
-                <div className="flex items-center gap-1.5 pb-2 overflow-x-auto no-scrollbar">
+                <div className="flex items-center gap-1.5 pb-1 overflow-x-auto no-scrollbar">
                   {activeDevice && (
                     <button
                       type="button"
@@ -4172,7 +4197,7 @@ export function ChatView({
                       }}
                       aria-expanded={modelPopoverOpen}
                       aria-label={`切换模型或执行权限，当前：${subtitleModel}`}
-                      className={`ios-press h-7 pl-2.5 pr-2 rounded-full text-[12.5px] font-medium text-[var(--label)] inline-flex items-center gap-1 shrink-0 max-w-[210px] disabled:opacity-45 transition-colors ${
+                      className={`ios-press min-h-[44px] pl-2.5 pr-2 rounded-full text-[12.5px] font-medium text-[var(--label)] inline-flex items-center gap-1 shrink-0 max-w-[210px] disabled:opacity-45 transition-colors ${
                         modelPopoverOpen ? "bg-[var(--fill-2)]" : "bg-[var(--fill-3)]"
                       }`}
                     >
@@ -4195,6 +4220,17 @@ export function ChatView({
                     </button>
                   )}
 
+                  {messages.length > 0 && (
+                    <ReadingMenu key={readingKey} onJump={jumpTo}
+                      hasBookmark={() => readingMarks.current.has(readingKey)}
+                      onOpen={() => {
+                        setAttachOpen(false);
+                        setSlashOpen(false);
+                        setMentionOpen(false);
+                        setSidePopoverOpen(false);
+                        setModelPopoverOpen(false);
+                      }} />
+                  )}
                   {activeDevice && !parentSessionReturn && mergedSideQuestions.length > 0 && (
                     <button
                       type="button"
@@ -4214,7 +4250,7 @@ export function ChatView({
                       }}
                       aria-expanded={sidePopoverOpen}
                       aria-label={`查看当前会话的 ${mergedSideQuestions.length} 条旁路对话`}
-                      className={`ios-press h-7 px-2.5 rounded-full text-[12px] font-semibold inline-flex items-center gap-1 shrink-0 ring-[0.5px] ring-inset transition-colors ${
+                      className={`ios-press min-h-[44px] px-2.5 rounded-full text-[12px] font-semibold inline-flex items-center gap-1 shrink-0 ring-[0.5px] ring-inset transition-colors ${
                         sidePopoverOpen
                           ? "bg-[rgba(234,88,12,0.18)] text-[var(--ios-orange)] ring-[rgba(234,88,12,0.35)]"
                           : "bg-[rgba(234,88,12,0.10)] dark:bg-[rgba(245,158,11,0.16)] text-[var(--ios-orange)] ring-[rgba(234,88,12,0.24)]"
@@ -4256,7 +4292,7 @@ export function ChatView({
                             }
                           });
                         }}
-                        className={`ios-press h-7 px-2.5 rounded-[9px] text-[12px] font-medium inline-flex items-center gap-1 shrink-0 ring-[0.5px] ring-inset disabled:opacity-45 transition-colors ${
+                        className={`ios-press min-h-[44px] px-2.5 rounded-[9px] text-[12px] font-medium inline-flex items-center gap-1 shrink-0 ring-[0.5px] ring-inset disabled:opacity-45 transition-colors ${
                           parseBtwPrompt(text).isBtw
                             ? "bg-[var(--accent-soft)] text-[var(--ios-blue)] ring-[rgba(37,99,235,0.28)] font-semibold"
                             : "bg-[var(--fill-4)] text-[var(--label-2)] ring-[var(--border-subtle)]"
@@ -4294,7 +4330,7 @@ export function ChatView({
                             }
                           });
                         }}
-                        className="ios-press h-7 px-2.5 rounded-[9px] bg-[var(--fill-4)] text-[var(--label-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[12px] font-medium inline-flex items-center gap-0.5 shrink-0 disabled:opacity-45"
+                        className="ios-press min-h-[44px] px-2.5 rounded-[9px] bg-[var(--fill-4)] text-[var(--label-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[12px] font-medium inline-flex items-center gap-0.5 shrink-0 disabled:opacity-45"
                       >
                         <AtSign className="w-3 h-3 shrink-0" strokeWidth={2.2} />
                         <span>引用文件</span>
@@ -4419,7 +4455,7 @@ export function ChatView({
                   }}
                   aria-label={attachOpen ? "收起附件面板" : "添加图片、引用文件或快捷指令"}
                   aria-expanded={attachOpen}
-                  className="ios-press w-10 h-10 rounded-full bg-[var(--fill-3)] text-[var(--label-2)] flex items-center justify-center shrink-0"
+                  className="ios-press w-11 h-11 rounded-full bg-[var(--fill-3)] text-[var(--label-2)] flex items-center justify-center shrink-0"
                 >
                   <Plus
                     className={`w-5 h-5 transition-transform duration-200 ${
@@ -4506,7 +4542,7 @@ export function ChatView({
                         title={primaryAction.label}
                         aria-label={primaryAction.label}
                         data-action={primaryAction.kind}
-                        className={`ios-press w-10 h-10 rounded-full text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop ${
+                        className={`ios-press w-11 h-11 rounded-full text-white flex items-center justify-center disabled:opacity-40 ios-anim-pop ${
                           primaryAction.kind === "side"
                             ? "bg-[var(--ios-indigo)]"
                             : "bg-[var(--ios-blue)]"
@@ -4527,7 +4563,7 @@ export function ChatView({
                         onClick={() => void onCancelTurn()}
                         title="中途打断"
                         aria-label="中途打断"
-                        className="ios-press w-10 h-10 rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
+                        className="ios-press w-11 h-11 rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
                       >
                         <Square className="w-3.5 h-3.5" fill="currentColor" strokeWidth={0} />
                       </button>
@@ -4544,7 +4580,7 @@ export function ChatView({
                               : "语音输入（本地离线转文字）"
                         }
                         aria-label="语音输入"
-                        className={`ios-press w-10 h-10 rounded-full flex items-center justify-center disabled:opacity-80 ${
+                        className={`ios-press w-11 h-11 rounded-full flex items-center justify-center disabled:opacity-80 ${
                           voiceState === "recording"
                             ? "bg-[var(--ios-red)] text-white animate-pulse"
                             : voiceState === "transcribing"
