@@ -100,7 +100,7 @@ export function SessionStatusStrip({
           <IOSButton
             variant="tinted"
             size="sm"
-            className="min-h-[30px] px-2.5 text-[12px] whitespace-nowrap"
+            className="min-h-[44px] px-2.5 text-[12px] whitespace-nowrap"
             onClick={onRetry}
           >
             <RefreshCw className="w-3.5 h-3.5 mr-1" strokeWidth={2.2} />

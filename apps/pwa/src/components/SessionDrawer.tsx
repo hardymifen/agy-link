@@ -47,7 +47,11 @@ import {
   type SwipeAction
 } from "./ios";
 import { acquireTopOverlay } from "../utils/top-surface";
+import { ActivityInbox } from "./ActivityInbox";
+import { groupActivity, type ActivityIndex, type ActivityRow } from "../store/session-activity";
 
+const emptyIds = new Set<string>();
+const emptyActivity: ActivityIndex = new Map();
 const DEFAULT_VISIBLE_SESSIONS = 3;
 const ARCHIVE_COLOR = "color-mix(in srgb, var(--ios-blue) 32%, var(--ios-gray))";
 
@@ -98,6 +102,8 @@ interface SessionDrawerProps {
   onOpenPair?: () => void;
   /** Conversations with an approval request that is waiting for an answer. */
   pendingApprovalSessionIds?: ReadonlySet<string>;
+  pausedSessionIds?: ReadonlySet<string>;
+  activityIndex?: ActivityIndex;
   /** Opens a child /btw side-question conversation directly. */
   onSelectSideQuestion?: (
     sideQuestionId: string,
@@ -179,6 +185,8 @@ interface SessionRowProps {
   /** The agent in this conversation is blocked until the user approves or rejects something. */
   needsApproval: boolean;
   searchSnippet?: string;
+  activity?: ActivityRow;
+  online: boolean;
   highlighted: boolean;
   showTopHairline?: boolean;
   onOpen: () => void;
@@ -195,6 +203,8 @@ function SessionRow({
   unread,
   needsApproval,
   searchSnippet,
+  activity,
+  online,
   highlighted,
   showTopHairline = false,
   onOpen,
@@ -265,6 +275,14 @@ function SessionRow({
     subtitleNode = (
       <span className="text-[var(--ios-blue)]">
         {searchSnippet}
+      </span>
+    );
+  } else if (!online && (s.running || hasBackgroundActivity)) {
+    subtitleNode = <span>离线 · 进度待确认</span>;
+  } else if (online && activity && activity.action !== "看进度") {
+    subtitleNode = (
+      <span className={activity.action === "看结果" ? "text-[var(--ios-green)]" : "text-[var(--ios-orange)]"}>
+        {activity.summary}
       </span>
     );
   } else if (subCount > 0) {
@@ -343,11 +361,11 @@ function SessionRow({
           <span className="w-[28px] shrink-0 flex items-center justify-center" aria-hidden>
             {needsApproval ? (
               <ShieldAlert className="w-[15px] h-[15px] text-[var(--ios-orange)]" strokeWidth={2.4} />
-            ) : s.running ? (
+            ) : online && s.running ? (
               <span className="w-2 h-2 rounded-full bg-[var(--ios-green)] animate-pulse" />
             ) : unread ? (
               <span className="w-2 h-2 rounded-full bg-[var(--ios-blue)]" />
-            ) : hasBackgroundActivity ? (
+            ) : online && hasBackgroundActivity ? (
               <span className="w-2 h-2 rounded-full bg-[var(--ios-indigo)] animate-pulse" />
             ) : highlighted ? (
               <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-blue)]" />
@@ -442,7 +460,7 @@ function SessionRow({
               key={sq.conversationId}
               type="button"
               onClick={() => onOpenSideQuestion?.(sq.conversationId, sq.title)}
-              className="ios-press w-full min-h-[34px] px-2.5 py-1 rounded-[9px] bg-[var(--fill-4)] flex items-center justify-between gap-2 text-left"
+              className="ios-press w-full min-h-[44px] px-2.5 py-1 rounded-[9px] bg-[var(--fill-4)] flex items-center justify-between gap-2 text-left"
             >
               <span className="flex items-center gap-1.5 min-w-0">
                 <GitBranch className="w-3.5 h-3.5 shrink-0 text-[var(--ios-indigo)]" strokeWidth={2.1} />
@@ -451,7 +469,7 @@ function SessionRow({
                 </span>
               </span>
               <span className="shrink-0 flex items-center gap-1 text-[11.5px] text-[var(--label-3)] tabular-nums">
-                {sq.running ? (
+                {online && sq.running ? (
                   <span className="inline-flex items-center gap-1 text-[var(--ios-green)] font-semibold">
                     <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-green)] animate-pulse" />
                     作答中
@@ -504,7 +522,9 @@ export function SessionDrawer({
   revokedDeviceIds,
   onSwitchDevice,
   onOpenPair,
-  pendingApprovalSessionIds,
+  pendingApprovalSessionIds = emptyIds,
+  pausedSessionIds = emptyIds,
+  activityIndex = emptyActivity,
   onSelectSideQuestion
 }: SessionDrawerProps) {
   const effectiveReadingId =
@@ -736,6 +756,16 @@ export function SessionDrawer({
     effectiveReadingId,
     remoteSearchState
   ]);
+
+  const activity = useMemo(() => {
+    const groups = groupActivity(filtered, activeDeviceId ?? "", activityIndex, pendingApprovalSessionIds, pausedSessionIds);
+    const byId = new Map<string, ActivityRow>();
+    for (const row of [...groups.attention, ...groups.running, ...groups.completed]) {
+      byId.set(row.session.sessionId, row);
+    }
+    const missingApprovals = Array.from(pendingApprovalSessionIds).filter(id => !byId.has(id)).length;
+    return { groups, byId, missingApprovals };
+  }, [filtered, activeDeviceId, activityIndex, pendingApprovalSessionIds, pausedSessionIds]);
 
   const unreadCount = useMemo(
     () =>
@@ -1480,7 +1510,7 @@ export function SessionDrawer({
             <span className="truncate text-[13px] leading-[18px] font-semibold text-[var(--label-2)]">
               {g.name}
             </span>
-            {g.hasRunning ? (
+            {online && g.hasRunning ? (
               <span
                 aria-label="有对话运行中"
                 className="w-[6px] h-[6px] rounded-full bg-[var(--ios-green)] animate-pulse shrink-0"
@@ -1527,6 +1557,8 @@ export function SessionDrawer({
                   unread={unread}
                   needsApproval={Boolean(pendingApprovalSessionIds?.has(s.sessionId))}
                   searchSnippet={activeSnippets[s.sessionId]}
+                  activity={activity.byId.get(s.sessionId)}
+                  online={online}
                   highlighted={isSelected}
                   showTopHairline={rowIdx > 0}
                   onOpen={() => openSession(s)}
@@ -1643,114 +1675,19 @@ export function SessionDrawer({
   const showSkeleton = (loading || relayConnected === false) && groups.length === 0 && !activeRevoked;
   const showEmpty = !showSkeleton && groups.length === 0;
 
-  // Direction C top triage zone: surfaces sessions waiting for approval or actively running right at the top
-  // while keeping project sections below in a stable, predictable spatial order.
-  const waitingSessions = pendingApprovalSessionIds?.size
-    ? sessions.filter((s) => pendingApprovalSessionIds.has(s.sessionId))
-    : [];
-  const waitingCount = pendingApprovalSessionIds?.size ?? 0;
-  const liveRunningSessions =
-    !hasQuery && tab === "all"
-      ? sessions.filter(
-          (s) =>
-            !s.meta.archived &&
-            !pendingApprovalSessionIds?.has(s.sessionId) &&
-            (Boolean(s.running) ||
-              (s.activeSubagentCount ?? 0) > 0 ||
-              (s.activeTaskCount ?? 0) > 0 ||
-              Boolean(s.sideQuestions?.some((sq) => sq.running)))
-        )
-      : [];
-
-  const triageZone =
-    waitingCount > 0 || liveRunningSessions.length > 0 ? (
-      <div className={cx(sectionMx, "mb-3 space-y-2")}>
-        {waitingCount > 0 && (
-          <div>
-            <div className="px-1.5 pb-1 flex items-center justify-between text-[12px] font-semibold text-[var(--ios-orange)]">
-              <span className="inline-flex items-center gap-1">
-                <ShieldAlert className="w-3.5 h-3.5" strokeWidth={2.3} />
-                <span>等你拍板 ({waitingCount})</span>
-              </span>
-              <span className="text-[var(--label-3)] font-normal">优先处理</span>
-            </div>
-            <div className="rounded-[13px] bg-[rgba(234,88,12,0.08)] dark:bg-[rgba(245,158,11,0.12)] ring-1 ring-inset ring-[rgba(234,88,12,0.28)] overflow-hidden">
-              {(waitingSessions.length > 0 ? waitingSessions.slice(0, 3) : [null]).map((ws, wi) => (
-                <button
-                  key={ws ? ws.sessionId : "waiting-fallback"}
-                  type="button"
-                  disabled={!ws}
-                  data-testid={wi === 0 ? "approval-banner" : undefined}
-                  onClick={() => {
-                    if (ws) openSession(ws);
-                  }}
-                  className={cx(
-                    "ios-row-press w-full min-h-[46px] px-3 py-2 flex items-center justify-between gap-2 text-left",
-                    wi > 0 && "border-t-[0.5px] border-[rgba(234,88,12,0.18)]"
-                  )}
-                >
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[14.5px] font-semibold text-[var(--label)]">
-                      {ws ? ws.title : `${waitingCount} 个会话在等你批准`}
-                    </span>
-                    {ws && (
-                      <span className="block truncate text-[12px] text-[var(--label-2)] mt-0.5">
-                        {ws.projectName || "当前项目"} · 等待核准操作
-                      </span>
-                    )}
-                  </span>
-                  <span className="shrink-0 inline-flex items-center gap-0.5 text-[12px] font-semibold text-[var(--ios-orange)]">
-                    <span>去处理</span>
-                    <ChevronRight className="w-3.5 h-3.5" strokeWidth={2.4} />
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {liveRunningSessions.length > 0 && (
-          <div>
-            <div className="px-1.5 pb-1 flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ios-green)]">
-              <span className="w-2 h-2 rounded-full bg-[var(--ios-green)] animate-pulse" />
-              <span>并行运行中 ({liveRunningSessions.length})</span>
-            </div>
-            <div className="rounded-[13px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-              {liveRunningSessions.slice(0, 3).map((rs, ri) => {
-                const subN = rs.activeSubagentCount ?? 0;
-                const sideRunN = (rs.sideQuestions ?? []).filter((sq) => sq.running).length;
-                return (
-                  <button
-                    key={rs.sessionId}
-                    type="button"
-                    onClick={() => openSession(rs)}
-                    className={cx(
-                      "ios-row-press w-full min-h-[44px] px-3 py-2 flex items-center justify-between gap-2 text-left",
-                      ri > 0 && "border-t-[0.5px] border-[var(--separator)]"
-                    )}
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[14.5px] font-semibold text-[var(--label)]">
-                        {rs.title}
-                      </span>
-                      <span className="block truncate text-[12px] text-[var(--label-2)] mt-0.5">
-                        {rs.projectName || "项目"}
-                        {subN > 0
-                          ? ` · ${subN} 个子助手协同中`
-                          : sideRunN > 0
-                            ? ` · ${sideRunN} 条旁路作答中`
-                            : " · 正在执行"}
-                      </span>
-                    </span>
-                    <ChevronRight className="w-4 h-4 text-[var(--label-3)] shrink-0" strokeWidth={2.2} />
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </div>
-    ) : null;
+  // The inbox is a shortcut; project order, search and filter results stay intact.
+  const triageZone = !hasQuery && tab === "all" && online && (
+    activity.byId.size > 0 || activity.missingApprovals > 0
+  ) ? (
+    <div className={cx(sectionMx, "mb-3")}>
+      <ActivityInbox groups={activity.groups} onOpen={openSession} />
+      {activity.missingApprovals > 0 && (
+        <p role="status" className="px-2 pt-2 text-[12px] text-[var(--ios-orange)]">
+          另有 {activity.missingApprovals} 个会话等待批准，请在对话页查看审批卡片
+        </p>
+      )}
+    </div>
+  ) : null;
 
   const panelBody = (
     <div

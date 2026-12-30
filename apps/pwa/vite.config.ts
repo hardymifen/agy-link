@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import path from "node:path";
 import crypto from "node:crypto";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
@@ -7,7 +6,7 @@ import tailwindcss from "@tailwindcss/vite";
 
 function readShellVersion(): string {
   try {
-    const swPath = path.resolve(__dirname, "public/sw.js");
+    const swPath = new URL("./public/sw.js", import.meta.url);
     const content = fs.readFileSync(swPath, "utf8");
     const match = content.match(/const\s+CACHE_NAME\s*=\s*["']([^"']+)["']/);
     if (match?.[1]) return match[1];

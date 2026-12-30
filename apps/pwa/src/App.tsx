@@ -130,6 +130,15 @@ import {
   type SessionLoadAction,
   type SessionLoadState
 } from "./store/session-load-state";
+import { isConfirmedEmpty } from "./store/session-status";
+import {
+  observeCodexReply,
+  observeSnapshot,
+  observeTurn,
+  reconcileActivity,
+  transcriptFailure,
+  type ActivityIndex
+} from "./store/session-activity";
 import {
   commitLoadMetric,
   estimateJsonUtf8Bytes,
@@ -339,6 +348,7 @@ export function App() {
   const [usageOpen, setUsageOpen] = useState(false);
   const [skills, setSkills] = useState<SlashCommandItem[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [activityIndex, setActivityIndex] = useState<ActivityIndex>(() => new Map());
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [hydratingCache, setHydratingCache] = useState(() => loadPairedDevices().length > 0);
   const [initialDeviceSynced, setInitialDeviceSynced] = useState(false);
@@ -718,6 +728,7 @@ export function App() {
         cli.setRevokedDevices(uiStore.get().revokedDeviceIds);
         cli.onRevoked((deviceId) => {
           markDeviceRevoked(deviceId);
+          setActivityIndex(prev => reconcileActivity(prev, deviceId, []));
           clearApprovals(deviceId);
         });
 
@@ -907,6 +918,18 @@ export function App() {
   const activeOnline = activeDevice
     ? Boolean(presence[activeDevice.deviceId]?.online) && !activeRevoked
     : false;
+
+  const pausedSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!activeDevice) return ids;
+    const prefix = `${activeDevice.deviceId}::`;
+    for (const [key, paused] of Object.entries(queuePausedByKey)) {
+      if (paused && key.startsWith(prefix) && queuedPromptsByKey[key]?.length) {
+        ids.add(key.slice(prefix.length));
+      }
+    }
+    return ids;
+  }, [activeDevice, queuePausedByKey, queuedPromptsByKey]);
 
   const deviceApprovals = activeDevice ? approvalsByDevice[activeDevice.deviceId] : undefined;
   const approvalPick = useMemo(
@@ -1416,6 +1439,14 @@ export function App() {
   }
   flushActiveSessionRef.current = flushActiveSessionToCache;
 
+  function recordIdleSnapshot(
+    deviceId: string, sessionId: string, items: TranscriptItem[], startedAt: number, isRunning: boolean
+  ) {
+    if (isRunning || (lastPromptSentRef.current?.sessionId === sessionId &&
+      lastPromptSentRef.current.at >= startedAt)) return;
+    setActivityIndex(prev => observeSnapshot(prev, deviceId, sessionId, items, startedAt));
+  }
+
   async function revalidateSessionInBackground(
     devId: string,
     sessionId: string,
@@ -1424,6 +1455,7 @@ export function App() {
   ) {
     const cli = clientRef.current;
     if (!cli) return;
+    const snapshotStartedAt = Date.now();
     const resyncKey = `${devId}::${sessionId}`;
     if (resyncInFlightByKeyRef.current.has(resyncKey)) {
       pendingResyncByKeyRef.current.add(resyncKey);
@@ -1576,6 +1608,9 @@ export function App() {
           return merged.messages;
         });
         if (committed) {
+          if (!hasNewerChunkThanSnapshot) {
+            recordIdleSnapshot(devId, sessionId, nextItems, snapshotStartedAt, Boolean(resolvedRunning));
+          }
           dispatchSessionLoad({
             type: "sync-succeeded",
             deviceId: devId,
@@ -2081,6 +2116,7 @@ export function App() {
 
     // 4. Only await session.list to reconcile list & discover restorable session when none is active
     try {
+      const listStartedAt = Date.now();
       const slValue = await cli.call<{ sessions: SessionSummary[] }>(devId, "session.list");
       if (
         deviceRefreshSeqRef.current !== reqSeq ||
@@ -2089,6 +2125,7 @@ export function App() {
         return;
       }
       if (sessionListReqSeqRef.current === slSeq) {
+        setActivityIndex(prev => reconcileActivity(prev, devId, slValue.sessions, listStartedAt));
         setSessions((prev) => {
           const curSid = activeSessionRef.current;
           if (!curSid || slValue.sessions.some((s) => s.sessionId === curSid)) {
@@ -2250,6 +2287,7 @@ export function App() {
     const flight = { dirty: false };
     sessionListInFlightRef.current.set(devId, flight);
     const slSeq = ++sessionListReqSeqRef.current;
+    const listStartedAt = Date.now();
     void cli
       .call<{ sessions: SessionSummary[] }>(devId, "session.list")
       .finally(() => {
@@ -2265,6 +2303,7 @@ export function App() {
           activeDeviceIdRef.current === devId &&
           sessionListReqSeqRef.current === slSeq
         ) {
+          setActivityIndex(prev => reconcileActivity(prev, devId, r.sessions, listStartedAt));
           setSessions((prev) => {
             const curSid = activeSessionRef.current;
             if (!curSid || r.sessions.some((s) => s.sessionId === curSid)) {
@@ -2531,9 +2570,15 @@ export function App() {
 
     if (event === "brain.transcript.chunk") {
       const sid = String(rec.sessionId ?? "");
+      const items = (rec.items ?? []) as TranscriptItem[];
+      const chunkRev = typeof rec.rev === "number" ? rec.rev : 0;
+      if (sid && rec.upsert && !rec.reset && items.length === 2 && items[0]?.id?.startsWith("codex-u-") &&
+          chunkRev > (latestChunkRevByKeyRef.current.get(`${devId}::${sid}`) ?? 0)) {
+        const at = Date.now();
+        setActivityIndex(prev => observeCodexReply(prev, devId, sid, items, at));
+      }
       if (!sid || sid !== activeSessionRef.current) return;
       setOverviewDirtyPulse((v) => v + 1);
-      const chunkRev = typeof rec.rev === "number" ? rec.rev : 0;
       if (chunkRev > 0) {
         const revKey = `${devId}::${sid}`;
         const prevRev = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
@@ -2541,7 +2586,6 @@ export function App() {
           latestChunkRevByKeyRef.current.set(revKey, chunkRev);
         }
       }
-      const items = (rec.items ?? []) as TranscriptItem[];
       const resetFlag = Boolean(rec.reset);
       if (items.length > 0 || resetFlag) {
         lastLiveChunkAtRef.current = Date.now();
@@ -2568,6 +2612,12 @@ export function App() {
 
     if (event !== "session.event") return;
     const sid = String(rec.sessionId ?? "");
+    // Keep outcomes for background conversations too, but never render per token.
+    if (sid && (rec.kind === "turn_done" || rec.kind === "error" || rec.kind === "turn_start" ||
+      rec.kind === "user_message" || (rec.kind === "run_state" && rec.running === true))) {
+      const at = Date.now();
+      setActivityIndex(prev => observeTurn(prev, devId, sid, rec, at));
+    }
     if (!sid || !activeSessionRef.current || sid !== activeSessionRef.current) {
       return;
     }
@@ -3205,6 +3255,7 @@ export function App() {
       activeDeviceIdRef.current === devId &&
       activeSessionRef.current === s.sessionId;
     const revKey = `${devId}::${s.sessionId}`;
+    const snapshotStartedAt = Date.now();
     const revBeforeCold = latestChunkRevByKeyRef.current.get(revKey) ?? 0;
     coldLoadInFlightByKeyRef.current.add(revKey);
 
@@ -3260,6 +3311,7 @@ export function App() {
         commitActiveMessages(devId, s.sessionId, (prevMsgs) =>
           preserveNewer ? upsertBrainTranscriptItems(prevMsgs, res.items) : res.items
         );
+        if (!preserveNewer) recordIdleSnapshot(devId, s.sessionId, res.items, snapshotStartedAt, isRun);
         dispatchSessionLoad({
           type: "sync-succeeded",
           deviceId: devId,
@@ -3331,6 +3383,7 @@ export function App() {
             ? upsertBrainTranscriptItems(prevMsgs, res.transcript)
             : res.transcript
         );
+        if (!preserveNewer) recordIdleSnapshot(devId, s.sessionId, res.transcript, snapshotStartedAt, isRun);
         dispatchSessionLoad({
           type: "sync-succeeded",
           deviceId: devId,
@@ -3387,6 +3440,7 @@ export function App() {
           loading: false
         });
         commitActiveMessages(devId, s.sessionId, () => res.items);
+        recordIdleSnapshot(devId, s.sessionId, res.items, snapshotStartedAt, Boolean(s.running));
         dispatchSessionLoad({
           type: "sync-succeeded",
           deviceId: devId,
@@ -3721,7 +3775,10 @@ export function App() {
         ? `${text}\n\n${attachmentTags}`
         : attachmentTags
       : text;
-    lastPromptSentRef.current = { sessionId: sid, at: Date.now() };
+    const sentSessionId = sid;
+    const sentAt = Date.now();
+    lastPromptSentRef.current = { sessionId: sid, at: sentAt };
+    setActivityIndex(prev => observeTurn(prev, devId, sentSessionId, { kind: "user_message" }, sentAt));
     commitActiveMessages(devId, sid, (prev) => [
       ...prev,
       {
@@ -4536,6 +4593,7 @@ export function App() {
   ]);
 
   function handleRemoveDevice(deviceId: string) {
+    setActivityIndex(prev => reconcileActivity(prev, deviceId, []));
     clearDeviceRevoked(deviceId);
     clearApprovals(deviceId);
     clearDeviceKeyCache(deviceId);
@@ -5560,6 +5618,12 @@ export function App() {
     loadingSessions ||
     hydratingCache ||
     (Boolean(activeDevice) && !initialDeviceSynced && !activeRevoked);
+  const loadMatchesChat = Boolean(activeSessionId && sessionLoadState.sessionId === activeSessionId &&
+    sessionLoadState.deviceId === activeDevice?.deviceId);
+  const activeOutcome = activeDevice && activeSessionId
+    ? activityIndex.get(`${activeDevice.deviceId}::${activeSessionId}`) : undefined;
+  const turnIssue = activeOutcome?.kind === "failed" || activeOutcome?.kind === "unknown"
+    ? activeOutcome.summary : transcriptFailure(messages, effectiveRunningNow);
   const chatBootHydrating = computeChatBootHydrating({
     hasActiveDevice: Boolean(activeDevice),
     activeSessionId,
@@ -5570,7 +5634,7 @@ export function App() {
     loadingSession,
     sessionLoadError,
     serverConfirmedForActive:
-      sessionLoadState.sessionId === activeSessionId && sessionLoadState.serverConfirmed
+      loadMatchesChat && sessionLoadState.serverConfirmed
   });
 
   return (
@@ -5627,6 +5691,8 @@ export function App() {
           }}
           onOpenPair={() => setPairOpen(true)}
           pendingApprovalSessionIds={pendingApprovalSessionIds}
+          pausedSessionIds={pausedSessionIds}
+          activityIndex={activityIndex}
           onOpenDevices={() => setDevicesOpen(true)}
           onQuickNewSession={() =>
             handleStartNewDraft(
@@ -5697,6 +5763,8 @@ export function App() {
             }}
             onOpenPair={() => setPairOpen(true)}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
+            pausedSessionIds={pausedSessionIds}
+            activityIndex={activityIndex}
             onOpenDevices={() => setDevicesOpen(true)}
             onQuickNewSession={() =>
               handleStartNewDraft(
@@ -5820,7 +5888,7 @@ export function App() {
             loadingSessions={loadingSessions}
             bootHydrating={chatBootHydrating}
             loadPhaseText={
-              sessionLoadState.sessionId === activeSessionId
+              loadMatchesChat
                 ? describeSessionLoadPhase(sessionLoadState, {
                     deviceName: activeDevice?.deviceName,
                     sessionTitle: activeSession?.title,
@@ -5828,14 +5896,19 @@ export function App() {
                   })
                 : ""
             }
-            serverConfirmedEmpty={
-              sessionLoadState.sessionId === activeSessionId &&
-              sessionLoadState.serverConfirmed
-            }
-            sessionLoadError={sessionLoadError}
+            turnIssue={turnIssue}
+            serverConfirmedEmpty={isConfirmedEmpty(sessionLoadState, activeDevice?.deviceId, activeSessionId, messages.length)}
+            sessionLoadError={sessionLoadError || (loadMatchesChat && sessionLoadState.phase === "error" && messages.length
+              ? "当前为本地记录，最新消息尚未同步" : null)}
             onRetryLoadSession={() => {
               setSessionLoadError(null);
-              if (activeSession) {
+              if (!activeOnline || !relayConnected) {
+                handleRetryLink();
+              } else if (activeDevice && activeSessionId && messages.length) {
+                void revalidateSessionInBackground(
+                  activeDevice.deviceId, activeSessionId, activeSession ?? undefined, sessionLoadSeqRef.current
+                );
+              } else if (activeSession) {
                 void handleSelectSession(activeSession);
               } else if (activeDevice && activeSessionId) {
                 updateLoadingSession(true);

@@ -1,3 +1,12 @@
+import type { SessionLoadState } from "./session-load-state";
+
+export function isConfirmedEmpty(
+  state: SessionLoadState, deviceId: string | undefined, sessionId: string | null, count: number
+): boolean {
+  return Boolean(deviceId && sessionId && state.deviceId === deviceId && state.sessionId === sessionId &&
+    state.phase === "ready" && state.serverConfirmed && !state.hasReadableMessages && count === 0);
+}
+
 export type SessionStatusKind =
   | "connecting"
   | "offline"
@@ -19,6 +28,7 @@ export interface SessionStatusInput {
   running: boolean;
   waitingForApproval: boolean;
   sessionLoadError?: string | null;
+  turnIssue?: string | null;
   loadPhaseText?: string;
   serverConfirmedEmpty?: boolean;
 }
@@ -150,10 +160,21 @@ export function deriveSessionStatus(input: SessionStatusInput): SessionStatusMod
     };
   }
 
+  if (input.turnIssue) {
+    return {
+      kind: "error",
+      label: input.turnIssue,
+      detail: "请先核对最后一条消息，再决定是否继续",
+      tone: "orange",
+      busy: false,
+      canRetry: false
+    };
+  }
+
   return {
     kind: "ready",
     label: input.serverConfirmedEmpty ? "会话已确认为空" : "会话已就绪",
-    detail: input.serverConfirmedEmpty ? "发送第一条消息即可开始" : "电脑在线 · 当前记录已同步",
+    detail: input.serverConfirmedEmpty ? "发送第一条消息即可开始" : "电脑在线 · 可继续对话",
     tone: "green",
     busy: false,
     canRetry: false

@@ -283,6 +283,7 @@ interface ChatViewProps {
   loadPhaseText?: string;
   serverConfirmedEmpty?: boolean;
   sessionLoadError?: string | null;
+  turnIssue?: string | null;
   onRetryLoadSession?: () => void;
   running: boolean;
   liveReveal?: { messageId: string; fromLen: number } | null;
@@ -576,6 +577,7 @@ export function ChatView({
   loadPhaseText = "",
   serverConfirmedEmpty = false,
   sessionLoadError = null,
+  turnIssue = null,
   onRetryLoadSession,
   running,
   liveReveal = null,
@@ -2186,30 +2188,35 @@ export function ChatView({
         align="right"
       />
 
-      <SessionStatusStrip
-        hasDevice={Boolean(activeDevice)}
-        relayConnected={relayConnected}
-        deviceOnline={deviceOnline}
-        linkRevoked={linkRevoked}
-        loadingSession={loadingSession}
-        syncingSession={syncingSession}
-        bootHydrating={bootHydrating}
-        running={running}
-        waitingForApproval={Boolean(permissionRequest)}
-        sessionLoadError={sessionLoadError}
-        loadPhaseText={loadPhaseText}
-        serverConfirmedEmpty={serverConfirmedEmpty}
-        deviceName={activeDevice?.deviceName}
-        queuedCount={queuedMessages.length}
-        onRetry={onRetryLoadSession}
-      />
+      {/* Offline/revoked and empty-load recovery already have their own actionable controls. */}
+      {activeDevice && relayConnected && deviceOnline &&
+        (messages.length > 0 || turnIssue || (serverConfirmedEmpty && !sessionLoadError)) && (
+          <SessionStatusStrip
+            hasDevice
+            relayConnected={relayConnected}
+            deviceOnline={deviceOnline}
+            linkRevoked={linkRevoked}
+            loadingSession={loadingSession}
+            syncingSession={syncingSession}
+            bootHydrating={bootHydrating}
+            running={running}
+            waitingForApproval={Boolean(permissionRequest && permissionElsewhereTitle === null)}
+            sessionLoadError={sessionLoadError}
+            turnIssue={turnIssue}
+            loadPhaseText={loadPhaseText}
+            serverConfirmedEmpty={serverConfirmedEmpty}
+            deviceName={activeDevice.deviceName}
+            queuedCount={queuedMessages.length}
+            onRetry={messages.length ? onRetryLoadSession : undefined}
+          />
+        )}
 
       {/* Side-question return banner */}
       {parentSessionReturn && onReturnToParentSession && (
         <div className="ios-hairline-b px-4 py-2 bg-[var(--bg-system)] flex items-center justify-between gap-3 shrink-0">
           <span className="flex items-center gap-1.5 ios-subhead text-[var(--label-2)] min-w-0">
             <GitBranch className="w-4 h-4 shrink-0 text-[var(--ios-orange)]" />
-            <span className="truncate">正在查看分支对话</span>
+            <span className="truncate">分支来自：{parentSessionReturn.title || "主对话"}</span>
           </span>
           <IOSButton
             variant="tinted"
@@ -2522,7 +2529,9 @@ export function ChatView({
                   </span>
                 </div>
                 <p className="ios-footnote text-[var(--label-2)] mt-1.5 leading-relaxed">
-                  {!activeSession && draftProjectName
+                  {serverConfirmedEmpty
+                    ? "当前会话还没有消息，可以直接开始对话"
+                    : !activeSession && draftProjectName
                     ? `目标项目：${draftProjectName} · 发送首条消息后才会创建并显示在对话列表`
                     : "发送首条消息后才会创建并显示在对话列表，或点击左上角「对话」按项目浏览历史与实时对话"}
                 </p>
@@ -2532,25 +2541,6 @@ export function ChatView({
         )}
 
         <div ref={attachRowsObserver} className="chat-rows max-w-3xl mx-auto flex flex-col gap-5">
-          {activeDevice &&
-            messages.length > 0 &&
-            !linkRevoked &&
-            (!relayConnected || syncingSession || Boolean(sessionLoadError)) && (
-              <div className="flex justify-center pt-0.5" aria-live="polite">
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--fill-4)] text-[12px] text-[var(--label-2)]">
-                  {!sessionLoadError && (
-                    <Loader2 className="w-3 h-3 text-[var(--ios-blue)] animate-spin shrink-0" />
-                  )}
-                  <span>
-                    {!relayConnected
-                      ? "当前为本地记录，恢复连接后将自动同步"
-                      : sessionLoadError
-                        ? "当前为本地记录，最新消息尚未同步"
-                        : loadPhaseText || "正在同步最新消息…"}
-                  </span>
-                </span>
-              </div>
-            )}
           {activeDevice && messages.length > 0 && (hasMoreHistory || loadingHistory) && (
             <div className="flex justify-center pt-1">
               <button
@@ -2780,6 +2770,7 @@ export function ChatView({
                       <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                         <button
                           type="button"
+                          disabled={!deviceOnline || !relayConnected || sending || loadingSession || syncingSession}
                           onClick={() => {
                             isNearBottomRef.current = true;
                             if (prevMsg?.role === "assistant") {
@@ -2796,18 +2787,19 @@ export function ChatView({
                               void onSendPrompt("请继续完成刚才中断的步骤", []);
                             }
                           }}
-                          className="ios-press h-7 px-3 rounded-full bg-[var(--ios-blue)] text-white text-[12px] font-medium inline-flex items-center gap-1 shadow-xs"
+                          className="ios-press min-h-[44px] disabled:opacity-50 px-3 rounded-full bg-[var(--ios-blue)] text-white text-[12px] font-medium inline-flex items-center gap-1 shadow-xs"
                         >
                           <span>继续执行</span>
                         </button>
                         <button
                           type="button"
+                          disabled={!deviceOnline || !relayConnected || sending || loadingSession || syncingSession}
                           onClick={() => {
                             setAttachOpen(false);
                             setSidePopoverOpen(false);
                             setModelPopoverOpen(true);
                           }}
-                          className="ios-press h-7 px-3 rounded-full bg-[var(--bg-elevated)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[var(--label)] text-[12px] font-medium inline-flex items-center gap-1"
+                          className="ios-press min-h-[44px] disabled:opacity-50 px-3 rounded-full bg-[var(--bg-elevated)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[var(--label)] text-[12px] font-medium inline-flex items-center gap-1"
                         >
                           <span>切换模型</span>
                         </button>
