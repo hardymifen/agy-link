@@ -7,6 +7,7 @@ import {
   type PointerEvent,
   type ReactNode
 } from "react";
+import { formatReviewAnnotationBundle } from "@agy-link/protocol";
 import type {
   ArtifactItem,
   ConversationOverview,
@@ -309,18 +310,64 @@ function FileTabBody({
   }, [activeSessionId, isSideQuestionSession, tab.file?.path, tab.path]);
   const [artifactCommentOpen, setArtifactCommentOpen] = useState(false);
   const [artifactCommentText, setArtifactCommentText] = useState("");
+  const [docAnnotations, setDocAnnotations] = useState<ReviewAnnotation[]>([]);
+  const [docSummary, setDocSummary] = useState("");
+  const [selectedExcerpt, setSelectedExcerpt] = useState("");
+  const [excerptComposerOpen, setExcerptComposerOpen] = useState(false);
+  const [excerptComment, setExcerptComment] = useState("");
   const [submittingArtifact, setSubmittingArtifact] = useState(false);
   const [autoTail, setAutoTail] = useState(true);
   const [followBottom, setFollowBottom] = useState(true);
   const targetLineRef = useRef<HTMLDivElement>(null);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
+  const markdownWrapRef = useRef<HTMLDivElement>(null);
   const prevLenRef = useRef(0);
   const tailInFlightRef = useRef(false);
 
   useEffect(() => {
     setArtifactCommentOpen(false);
     setArtifactCommentText("");
-  }, [tab.id]);
+    setDocAnnotations([]);
+    setDocSummary("");
+    setSelectedExcerpt("");
+    setExcerptComposerOpen(false);
+    setExcerptComment("");
+  }, [tab.id, tab.file?.path]);
+
+  useEffect(() => {
+    if (typeof document === "undefined" || !visible) return;
+    let timer: number | null = null;
+    const checkSelection = () => {
+      const container = markdownWrapRef.current;
+      if (!container) {
+        setSelectedExcerpt("");
+        return;
+      }
+      const sel = document.getSelection?.();
+      if (!sel || sel.isCollapsed) {
+        setSelectedExcerpt("");
+        return;
+      }
+      if (
+        !container.contains(sel.anchorNode) ||
+        !container.contains(sel.focusNode)
+      ) {
+        setSelectedExcerpt("");
+        return;
+      }
+      const text = sel.toString().replace(/\s+/g, " ").trim().slice(0, 400);
+      setSelectedExcerpt(text.length >= 2 ? text : "");
+    };
+    const onSelectionChange = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(checkSelection, 100);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  }, [visible, tab.file?.path, viewMode]);
 
   useEffect(() => {
     setPreviewFailed(false);
@@ -514,11 +561,60 @@ function FileTabBody({
         const normPath = normalizeArtifactFilePath(file.path);
         const resolvedState = resolvedArtifactStates?.get(normPath) ?? null;
         const feedbackBlocked = submittingArtifact || Boolean(parentRunning) || !deviceOnline;
+        const buildDocBundle = () => {
+          if (docAnnotations.length === 0) return "";
+          const formatted = formatReviewAnnotationBundle({
+            sessionId: activeSessionId ?? "",
+            annotations: docAnnotations,
+            summary: docSummary
+          });
+          return formatted;
+        };
+        const stageWholeDocNote = () => {
+          const text = artifactCommentText.trim();
+          if (!text) return;
+          setDocAnnotations((prev) =>
+            [
+              ...prev,
+              {
+                id: `doc-note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                filePath: file.name,
+                text,
+                createdAt: new Date().toISOString()
+              }
+            ].slice(-50)
+          );
+          setArtifactCommentText("");
+          setArtifactCommentOpen(false);
+        };
+        const stageExcerptNote = () => {
+          const text = excerptComment.trim();
+          if (!text || !selectedExcerpt) return;
+          setDocAnnotations((prev) =>
+            [
+              ...prev,
+              {
+                id: `doc-sel-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                filePath: file.name,
+                text: `「${selectedExcerpt}」— ${text}`,
+                createdAt: new Date().toISOString()
+              }
+            ].slice(-50)
+          );
+          setExcerptComment("");
+          setExcerptComposerOpen(false);
+          setSelectedExcerpt("");
+          document.getSelection?.()?.removeAllRanges();
+        };
         return (
           <div className="px-4 py-2 ios-hairline-b bg-[var(--fill-4)]/60 shrink-0 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 min-w-0 ios-footnote text-[var(--label-2)] truncate">
-                {resolvedState ? (
+                {docAnnotations.length > 0 ? (
+                  <span className="truncate font-semibold text-[var(--ios-blue)]">
+                    已暂存 {docAnnotations.length} 条批注
+                  </span>
+                ) : resolvedState ? (
                   <>
                     <CircleCheck className="w-3.5 h-3.5 shrink-0 text-[var(--ios-green)]" strokeWidth={2.2} />
                     <span className="truncate">
@@ -527,7 +623,11 @@ function FileTabBody({
                   </>
                 ) : (
                   <span className="truncate">
-                    {parentRunning ? "等待当前轮次完成后可提交审阅" : "方案 / 产物文档审阅"}
+                    {parentRunning
+                      ? "等待当前轮次完成后可提交审阅"
+                      : file.kind === "markdown" && viewMode === "rendered"
+                        ? "划选正文可逐段批注，或直接整篇反馈"
+                        : "方案 / 产物文档审阅"}
                   </span>
                 )}
               </span>
@@ -547,13 +647,21 @@ function FileTabBody({
                     size="sm"
                     disabled={feedbackBlocked}
                     onClick={async () => {
+                      const bundled = buildDocBundle();
                       setSubmittingArtifact(true);
                       try {
-                        await onSubmitArtifactFeedback(file.path, { approved: true });
+                        await onSubmitArtifactFeedback(file.path, {
+                          approved: true,
+                          ...(bundled ? { comment: bundled } : {})
+                        });
                         setArtifactCommentOpen(false);
                         setArtifactCommentText("");
+                        setDocAnnotations([]);
+                        setDocSummary("");
+                        setExcerptComposerOpen(false);
+                        setExcerptComment("");
                       } catch {
-                        // Error toast surfaced by caller
+                        // Error toast surfaced by caller; preserve staged annotations
                       } finally {
                         setSubmittingArtifact(false);
                       }
@@ -564,11 +672,122 @@ function FileTabBody({
                     ) : (
                       <Check className="w-3.5 h-3.5" strokeWidth={2.4} />
                     )}
-                    批准执行
+                    {docAnnotations.length > 0 ? `批准并附 ${docAnnotations.length} 条批注` : "批准执行"}
                   </IOSButton>
                 )}
               </div>
             </div>
+
+            {selectedExcerpt && !excerptComposerOpen && file.kind === "markdown" && viewMode === "rendered" && (
+              <div className="flex items-center gap-2 rounded-[10px] bg-[var(--accent-soft)] px-2.5 py-1.5">
+                <span className="flex-1 min-w-0 truncate ios-caption text-[var(--label-2)]">
+                  已选中：「{selectedExcerpt}」
+                </span>
+                <button
+                  type="button"
+                  disabled={feedbackBlocked}
+                  onClick={() => setExcerptComposerOpen(true)}
+                  className="ios-press shrink-0 px-2.5 min-h-[28px] rounded-full bg-[var(--ios-blue)] text-white ios-caption font-semibold disabled:opacity-40"
+                >
+                  + 批注所选段落
+                </button>
+              </div>
+            )}
+
+            {excerptComposerOpen && (
+              <div className="rounded-[10px] bg-[var(--bg-grouped-2)] p-2.5 ring-[0.5px] ring-inset ring-[var(--separator)] space-y-2">
+                <div className="ios-caption text-[var(--label-2)] line-clamp-2">
+                  引用段落：「{selectedExcerpt}」
+                </div>
+                <div className="flex items-end gap-2">
+                  <textarea
+                    rows={2}
+                    value={excerptComment}
+                    onChange={(e) => setExcerptComment(e.target.value)}
+                    placeholder="写下这段的修改意见…"
+                    className="flex-1 min-w-0 rounded-[10px] bg-[var(--fill-4)] px-3 py-1.5 text-[14px] leading-[19px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none focus:outline-none"
+                  />
+                  <div className="flex flex-col gap-1 shrink-0">
+                    <IOSButton
+                      variant="filled"
+                      size="sm"
+                      disabled={!excerptComment.trim() || !selectedExcerpt}
+                      onClick={stageExcerptNote}
+                    >
+                      暂存批注
+                    </IOSButton>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExcerptComposerOpen(false);
+                        setExcerptComment("");
+                      }}
+                      className="ios-caption text-[var(--label-2)] py-0.5"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {docAnnotations.length > 0 && (
+              <div className="rounded-[10px] bg-[var(--bg-grouped-2)] px-2.5 py-2 ring-[0.5px] ring-inset ring-[var(--separator)] space-y-1.5">
+                <div className="max-h-24 overflow-y-auto space-y-1">
+                  {docAnnotations.map((item, idx) => (
+                    <div key={item.id} className="flex items-start gap-2 ios-caption text-[var(--label)]">
+                      <span className="shrink-0 font-semibold text-[var(--ios-blue)] tabular-nums">
+                        {idx + 1}.
+                      </span>
+                      <span className="flex-1 min-w-0 break-words">{item.text}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDocAnnotations((prev) => prev.filter((x) => x.id !== item.id))
+                        }
+                        className="shrink-0 text-[var(--label-2)] px-1"
+                      >
+                        移除
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2 pt-1 border-t-[0.5px] border-[var(--separator)]">
+                  <input
+                    value={docSummary}
+                    onChange={(e) => setDocSummary(e.target.value)}
+                    placeholder="可选：补充一句总体要求"
+                    className="flex-1 min-w-0 h-8 rounded-[8px] bg-[var(--fill-4)] px-2.5 text-[12px] text-[var(--label)] placeholder:text-[var(--label-3)] outline-none"
+                  />
+                  <IOSButton
+                    variant="filled"
+                    size="sm"
+                    disabled={feedbackBlocked}
+                    onClick={async () => {
+                      const bundled = buildDocBundle();
+                      if (!bundled) return;
+                      setSubmittingArtifact(true);
+                      try {
+                        await onSubmitArtifactFeedback(file.path, {
+                          approved: false,
+                          comment: bundled
+                        });
+                        setDocAnnotations([]);
+                        setDocSummary("");
+                        setArtifactCommentOpen(false);
+                      } catch {
+                        // Keep staged annotations on error
+                      } finally {
+                        setSubmittingArtifact(false);
+                      }
+                    }}
+                  >
+                    发送全部批注
+                  </IOSButton>
+                </div>
+              </div>
+            )}
+
             {artifactCommentOpen && (
               <div className="flex items-end gap-2">
                 <textarea
@@ -578,29 +797,39 @@ function FileTabBody({
                   placeholder="输入对此文档的修改意见…"
                   className="flex-1 min-w-0 rounded-[10px] bg-[var(--bg-grouped-2)] px-3 py-1.5 text-[14px] leading-[19px] text-[var(--label)] placeholder:text-[var(--label-3)] resize-none focus:outline-none ring-[0.5px] ring-inset ring-[var(--separator)]"
                 />
-                <IOSButton
-                  variant="filled"
-                  size="sm"
-                  disabled={feedbackBlocked || !artifactCommentText.trim()}
-                  onClick={async () => {
-                    if (!artifactCommentText.trim()) return;
-                    setSubmittingArtifact(true);
-                    try {
-                      await onSubmitArtifactFeedback(file.path, {
-                        approved: false,
-                        comment: artifactCommentText.trim()
-                      });
-                      setArtifactCommentText("");
-                      setArtifactCommentOpen(false);
-                    } catch {
-                      // Error toast surfaced by caller; keep draft intact
-                    } finally {
-                      setSubmittingArtifact(false);
-                    }
-                  }}
-                >
-                  发送
-                </IOSButton>
+                <div className="flex flex-col gap-1 shrink-0">
+                  <IOSButton
+                    variant="gray"
+                    size="sm"
+                    disabled={!artifactCommentText.trim()}
+                    onClick={stageWholeDocNote}
+                  >
+                    暂存
+                  </IOSButton>
+                  <IOSButton
+                    variant="filled"
+                    size="sm"
+                    disabled={feedbackBlocked || !artifactCommentText.trim()}
+                    onClick={async () => {
+                      if (!artifactCommentText.trim()) return;
+                      setSubmittingArtifact(true);
+                      try {
+                        await onSubmitArtifactFeedback(file.path, {
+                          approved: false,
+                          comment: artifactCommentText.trim()
+                        });
+                        setArtifactCommentText("");
+                        setArtifactCommentOpen(false);
+                      } catch {
+                        // Error toast surfaced by caller; keep draft intact
+                      } finally {
+                        setSubmittingArtifact(false);
+                      }
+                    }}
+                  >
+                    发送
+                  </IOSButton>
+                </div>
               </div>
             )}
           </div>
@@ -632,7 +861,7 @@ function FileTabBody({
             />
           </div>
         ) : file.kind === "markdown" && viewMode === "rendered" ? (
-          <div className="px-4 py-3">
+          <div ref={markdownWrapRef} className="px-4 py-3">
             <MarkdownView
               content={file.content}
               baseFilePath={file.path}

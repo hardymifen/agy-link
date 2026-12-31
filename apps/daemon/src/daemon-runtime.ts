@@ -1133,8 +1133,7 @@ export class DaemonRuntime {
     const safe = redactNotification(msg.event);
     return this.webPush.send(
       {
-        // Web Push can appear on a locked screen. Keep project names, paths, prompts and
-        // model output out of the payload; webhook channels below retain the configured detail.
+        // Default lock-screen payload hides project names, paths, prompts and model output.
         title: safe.title,
         body: safe.body,
         sessionId: msg.sessionId,
@@ -1143,7 +1142,15 @@ export class DaemonRuntime {
       },
       {
         onlyClient,
-        skip: onlyClient ? undefined : (clientId) => this.isClientOnScreen(clientId)
+        event: msg.event,
+        skip: onlyClient ? undefined : (clientId) => this.isClientOnScreen(clientId),
+        resolvePayload: (_sub, prefs) => ({
+          title: prefs.showDetailsOnLockScreen ? msg.title : safe.title,
+          body: prefs.showDetailsOnLockScreen ? msg.body.slice(0, 180) : safe.body,
+          sessionId: msg.sessionId,
+          deviceId: this.identity.deviceId,
+          tag: `${msg.event}:${msg.sessionId ?? "general"}`
+        })
       }
     );
   }
@@ -5096,8 +5103,34 @@ export class DaemonRuntime {
       case "push.info":
         return {
           publicKey: this.webPush.publicKey(),
-          subscribed: Boolean(fromClientId) && this.webPush.has(fromClientId, params.endpoint)
+          subscribed: Boolean(fromClientId) && this.webPush.has(fromClientId, params.endpoint),
+          prefs: fromClientId
+            ? this.webPush.getPrefs(fromClientId, params.endpoint)
+            : undefined
         };
+
+      case "push.prefs": {
+        if (!fromClientId) throw new Error("无法识别发起设置的手机");
+        const prefs = this.webPush.setPrefs(
+          fromClientId,
+          {
+            notifyOnDone:
+              typeof params.notifyOnDone === "boolean" ? params.notifyOnDone : undefined,
+            notifyOnPermission:
+              typeof params.notifyOnPermission === "boolean"
+                ? params.notifyOnPermission
+                : undefined,
+            notifyOnError:
+              typeof params.notifyOnError === "boolean" ? params.notifyOnError : undefined,
+            showDetailsOnLockScreen:
+              typeof params.showDetailsOnLockScreen === "boolean"
+                ? params.showDetailsOnLockScreen
+                : undefined
+          },
+          typeof params.endpoint === "string" ? params.endpoint : undefined
+        );
+        return { ok: true, prefs };
+      }
 
       case "push.subscribe": {
         if (!fromClientId) throw new Error("无法识别发起订阅的手机");

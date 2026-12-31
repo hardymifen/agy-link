@@ -35,10 +35,12 @@ import {
 } from "../store/webauthn-lock";
 import type { AgyLinkClient, DevicePresence } from "../store/link-client";
 import {
+  DEFAULT_WEB_PUSH_PREFS,
   disablePush,
   enablePush,
-  pushStatus,
+  pushStatusWithPrefs,
   pushSupport,
+  updatePushPrefs,
   type PushState
 } from "../store/push-client";
 import { uiStore, useStore } from "../store/ui-store";
@@ -223,6 +225,8 @@ export function DevicesView({
     return support === "ok" ? null : support;
   });
   const [pushBusy, setPushBusy] = useState(false);
+  const [pushPrefs, setPushPrefs] = useState(() => ({ ...DEFAULT_WEB_PUSH_PREFS }));
+  const [savingPushPrefs, setSavingPushPrefs] = useState(false);
   const [testingPush, setTestingPush] = useState(false);
   /** The computer runs a version without system notifications: the section is left out. */
   const [pushMissingOnComputer, setPushMissingOnComputer] = useState(false);
@@ -241,9 +245,12 @@ export function DevicesView({
     let cancelled = false;
     setPushState(null);
     setPushMissingOnComputer(false);
-    void pushStatus(client, activeDevice.deviceId)
-      .then((s) => {
-        if (!cancelled) setPushState(s);
+    void pushStatusWithPrefs(client, activeDevice.deviceId)
+      .then(({ state, prefs }) => {
+        if (!cancelled) {
+          setPushState(state);
+          setPushPrefs(prefs);
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -288,6 +295,28 @@ export function DevicesView({
       );
     } finally {
       setPushBusy(false);
+    }
+  }
+
+  async function savePushPref(patch: Partial<typeof pushPrefs>) {
+    if (!activeDevice || savingPushPrefs) return;
+    const prev = pushPrefs;
+    const next = { ...prev, ...patch };
+    setPushPrefs(next);
+    setSavingPushPrefs(true);
+    try {
+      const saved = await updatePushPrefs(client, activeDevice.deviceId, patch);
+      setPushPrefs(saved);
+    } catch (err) {
+      setPushPrefs(prev);
+      const msg = err instanceof Error ? err.message : "";
+      onToast(
+        /unknown rpc method/i.test(msg)
+          ? "电脑端版本暂不支持单独设置手机通知选项，请先更新电脑端"
+          : msg || "保存通知偏好失败"
+      );
+    } finally {
+      setSavingPushPrefs(false);
     }
   }
 
@@ -879,9 +908,57 @@ export function DevicesView({
               />
             )}
             {pushState === "on" && (
-              <ActionRow disabled={!activeOnline || testingPush} onClick={() => void testPush()}>
-                {testingPush ? "正在发送…" : "发送测试通知"}
-              </ActionRow>
+              <>
+                <ListRow
+                  title="等待审批时提醒"
+                  accessory={
+                    <IOSSwitch
+                      label="等待审批时提醒"
+                      checked={pushPrefs.notifyOnPermission}
+                      disabled={!activeOnline || savingPushPrefs}
+                      onChange={(v) => void savePushPref({ notifyOnPermission: v })}
+                    />
+                  }
+                />
+                <ListRow
+                  title="任务完成时提醒"
+                  accessory={
+                    <IOSSwitch
+                      label="任务完成时提醒"
+                      checked={pushPrefs.notifyOnDone}
+                      disabled={!activeOnline || savingPushPrefs}
+                      onChange={(v) => void savePushPref({ notifyOnDone: v })}
+                    />
+                  }
+                />
+                <ListRow
+                  title="执行报错时提醒"
+                  accessory={
+                    <IOSSwitch
+                      label="执行报错时提醒"
+                      checked={pushPrefs.notifyOnError}
+                      disabled={!activeOnline || savingPushPrefs}
+                      onChange={(v) => void savePushPref({ notifyOnError: v })}
+                    />
+                  }
+                />
+                <ListRow
+                  title="锁屏显示内容详情"
+                  subtitle="关闭时锁屏仅显示事件类型，不暴露项目名和对话内容"
+                  multilineSubtitle
+                  accessory={
+                    <IOSSwitch
+                      label="锁屏显示内容详情"
+                      checked={pushPrefs.showDetailsOnLockScreen}
+                      disabled={!activeOnline || savingPushPrefs}
+                      onChange={(v) => void savePushPref({ showDetailsOnLockScreen: v })}
+                    />
+                  }
+                />
+                <ActionRow disabled={!activeOnline || testingPush} onClick={() => void testPush()}>
+                  {testingPush ? "正在发送…" : "发送测试通知"}
+                </ActionRow>
+              </>
             )}
           </ListSection>
         )}

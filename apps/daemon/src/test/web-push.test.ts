@@ -263,3 +263,112 @@ test("NotifierService sends system notifications independently of the webhook sw
     errors: ["webpush: boom"]
   });
 });
+
+test("WebPushService honors per-phone channel preferences and lock-screen privacy toggle", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-webpush-prefs-"));
+  const sent: Array<{ url: string; body: Uint8Array }> = [];
+  const fetchMock = (async (url: string, init: { body: Uint8Array }) => {
+    sent.push({ url, body: init.body });
+    return { ok: true, status: 201, text: async () => "" };
+  }) as unknown as typeof fetch;
+
+  try {
+    const push = new WebPushService({
+      homeDir: dir,
+      subject: () => "https://relay.example.net/app/",
+      isPaired: () => true,
+      fetch: fetchMock
+    });
+    const uaA = crypto.createECDH("prime256v1");
+    uaA.generateKeys();
+    const uaB = crypto.createECDH("prime256v1");
+    uaB.generateKeys();
+    const epA = "https://web.push.apple.com/PREFS-A";
+    const epB = "https://web.push.apple.com/PREFS-B";
+    push.subscribe("phone-a", {
+      endpoint: epA,
+      p256dh: uaA.getPublicKey().toString("base64url"),
+      auth: RFC.auth
+    });
+    push.subscribe("phone-b", {
+      endpoint: epB,
+      p256dh: uaB.getPublicKey().toString("base64url"),
+      auth: RFC.auth
+    });
+
+    // Defaults: all 3 event channels ON, lock-screen details OFF.
+    assert.deepEqual(push.getPrefs("phone-a", epA), {
+      notifyOnDone: true,
+      notifyOnPermission: true,
+      notifyOnError: true,
+      showDetailsOnLockScreen: false
+    });
+
+    // Mute "done" on phone-a; enable lock-screen details on phone-b.
+    push.setPrefs("phone-a", { notifyOnDone: false }, epA);
+    push.setPrefs("phone-b", { showDetailsOnLockScreen: true }, epB);
+
+    // Reload from disk to verify persistence.
+    const reloaded = new WebPushService({
+      homeDir: dir,
+      subject: () => "https://relay.example.net/app/",
+      isPaired: () => true,
+      fetch: fetchMock
+    });
+    assert.equal(reloaded.getPrefs("phone-a", epA).notifyOnDone, false);
+    assert.equal(reloaded.getPrefs("phone-b", epB).showDetailsOnLockScreen, true);
+
+    // Done event: phone-a muted, phone-b receives detailed payload.
+    const doneRes = await reloaded.send(
+      { title: "完成", body: "敏感项目", tag: "done:s1" },
+      {
+        event: "done",
+        resolvePayload: (_sub, prefs) => ({
+          title: prefs.showDetailsOnLockScreen ? "详细标题" : "脱敏标题",
+          body: prefs.showDetailsOnLockScreen ? "详细正文" : "脱敏正文",
+          tag: "done:s1"
+        })
+      }
+    );
+    assert.deepEqual(doneRes, { sent: 1, errors: [] });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.url, epB);
+    assert.deepEqual(
+      JSON.parse(decrypt(Buffer.from(sent[0]!.body), uaB.getPrivateKey(), RFC.auth).toString()),
+      { title: "详细标题", body: "详细正文", tag: "done:s1" }
+    );
+
+    // Permission event: both receive it, phone-a redacted, phone-b detailed.
+    sent.length = 0;
+    const permRes = await reloaded.send(
+      { title: "审批", body: "敏感命令", tag: "perm:s1" },
+      {
+        event: "permission",
+        resolvePayload: (_sub, prefs) => ({
+          title: prefs.showDetailsOnLockScreen ? "详细审批" : "脱敏审批",
+          body: prefs.showDetailsOnLockScreen ? "详细命令" : "脱敏提示",
+          tag: "perm:s1"
+        })
+      }
+    );
+    assert.deepEqual(permRes, { sent: 2, errors: [] });
+    const msgA = JSON.parse(
+      decrypt(Buffer.from(sent.find((x) => x.url === epA)!.body), uaA.getPrivateKey(), RFC.auth).toString()
+    );
+    const msgB = JSON.parse(
+      decrypt(Buffer.from(sent.find((x) => x.url === epB)!.body), uaB.getPrivateKey(), RFC.auth).toString()
+    );
+    assert.equal(msgA.title, "脱敏审批");
+    assert.equal(msgB.title, "详细审批");
+
+    // Re-subscribing same client/endpoint preserves saved prefs.
+    reloaded.subscribe("phone-a", {
+      endpoint: epA,
+      p256dh: uaA.getPublicKey().toString("base64url"),
+      auth: RFC.auth
+    });
+    assert.equal(reloaded.getPrefs("phone-a", epA).notifyOnDone, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

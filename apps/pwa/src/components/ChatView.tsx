@@ -688,6 +688,11 @@ export function ChatView({
   const [sending, setSending] = useState(false);
   const [respondingPerm, setRespondingPerm] = useState(false);
   const [permissionInstruction, setPermissionInstruction] = useState("");
+  const [confirmAlwaysOpt, setConfirmAlwaysOpt] = useState<{
+    optionId: string;
+    name: string;
+  } | null>(null);
+  const [selectedQuote, setSelectedQuote] = useState<string>("");
   const [slowEmptyLoad, setSlowEmptyLoad] = useState(false);
   const [, setNowTick] = useState(0);
 
@@ -715,7 +720,46 @@ export function ChatView({
 
   useEffect(() => {
     setPermissionInstruction("");
+    setConfirmAlwaysOpt(null);
   }, [permissionRequest?.requestId]);
+
+  useEffect(() => {
+    setSelectedQuote("");
+  }, [readingKey]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    let timer: number | null = null;
+    const readSelection = () => {
+      const sel = document.getSelection?.();
+      if (!sel || sel.isCollapsed) {
+        setSelectedQuote("");
+        return;
+      }
+      const anchorEl =
+        sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
+      const focusEl =
+        sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode?.parentElement;
+      if (
+        !anchorEl?.closest('[data-assistant-prose="1"]') ||
+        !focusEl?.closest('[data-assistant-prose="1"]')
+      ) {
+        setSelectedQuote("");
+        return;
+      }
+      const text = sel.toString().replace(/\s+/g, " ").trim().slice(0, 500);
+      setSelectedQuote(text.length >= 2 ? text : "");
+    };
+    const onSelectionChange = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(readSelection, 100);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  }, []);
 
   function cancelReadingTimer() {
     if (readingTimer.current !== null) window.clearTimeout(readingTimer.current);
@@ -2434,6 +2478,20 @@ export function ChatView({
         );
       })()}
 
+      {/* Desktop concurrent run awareness banner (non-blocking) */}
+      {activeSession?.source === "brain" &&
+        desktopBridgeConnected &&
+        Boolean(activeSession.running) &&
+        !receipt &&
+        !(permissionRequest && permissionElsewhereTitle === null) && (
+          <div className="ios-hairline-b px-4 py-1.5 bg-[rgba(37,99,235,0.06)] dark:bg-[rgba(59,130,246,0.14)] flex items-center gap-2 shrink-0">
+            <Laptop className="w-3.5 h-3.5 shrink-0 text-[var(--ios-blue)]" />
+            <span className="ios-caption text-[var(--label-2)] truncate">
+              电脑端任务运行中 · 发送前留意避免与电脑端重复发指令
+            </span>
+          </div>
+        )}
+
       {/* Side-question return banner */}
       {parentSessionReturn && onReturnToParentSession && (
         <div className="ios-hairline-b px-4 py-2 bg-[var(--bg-system)] flex items-center justify-between gap-3 shrink-0">
@@ -3131,29 +3189,31 @@ export function ChatView({
                 />
 
                 {assistantProse ? (
-                  (liveReveal && liveReveal.messageId === m.id) || isActivelyGenerating ? (
-                    <StreamingMarkdownView
-                      messageId={m.id}
-                      content={assistantProse}
-                      animateFromLen={
-                        liveReveal && liveReveal.messageId === m.id
-                          ? liveReveal.fromLen
-                          : isActivelyGenerating
-                            ? 0
-                            : null
-                      }
-                      isStreaming={isActivelyGenerating}
-                      onOpenFile={onOpenFile}
-                      onRevealProgress={() => {
-                        const el = scrollRef.current;
-                        if (el && isNearBottomRef.current) {
-                          el.scrollTop = el.scrollHeight;
+                  <div data-assistant-prose="1" className="min-w-0">
+                    {(liveReveal && liveReveal.messageId === m.id) || isActivelyGenerating ? (
+                      <StreamingMarkdownView
+                        messageId={m.id}
+                        content={assistantProse}
+                        animateFromLen={
+                          liveReveal && liveReveal.messageId === m.id
+                            ? liveReveal.fromLen
+                            : isActivelyGenerating
+                              ? 0
+                              : null
                         }
-                      }}
-                    />
-                  ) : (
-                    <MarkdownView content={assistantProse} onOpenFile={onOpenFile} />
-                  )
+                        isStreaming={isActivelyGenerating}
+                        onOpenFile={onOpenFile}
+                        onRevealProgress={() => {
+                          const el = scrollRef.current;
+                          if (el && isNearBottomRef.current) {
+                            el.scrollTop = el.scrollHeight;
+                          }
+                        }}
+                      />
+                    ) : (
+                      <MarkdownView content={assistantProse} onOpenFile={onOpenFile} />
+                    )}
+                  </div>
                 ) : showThinkingPlaceholder ? (
                   <div className="flex items-center gap-2 ios-subhead text-[var(--label-2)] py-0.5">
                     <ThinkingDots className="text-[var(--ios-blue)]" size={6} />
@@ -3392,6 +3452,10 @@ export function ChatView({
                 {(() => {
                   const isRejectOpt = (o: { optionId: string; kind?: string }) =>
                     o.optionId.includes("reject") || Boolean(o.kind?.includes("reject"));
+                  const isAlwaysAllowOpt = (o: { optionId: string; kind?: string; name?: string }) =>
+                    !isRejectOpt(o) &&
+                    (/always|global/i.test(`${o.optionId} ${o.kind ?? ""}`) ||
+                      /始终允许|永久允许|总是允许|全局允许/.test(o.name ?? ""));
                   const allowOpts = permissionRequest.options.filter((o) => !isRejectOpt(o));
                   const rejectOpts = permissionRequest.options.filter((o) => isRejectOpt(o));
                   const primary = allowOpts[0];
@@ -3400,6 +3464,7 @@ export function ChatView({
                   const respond = async (optionId: string, withInstruction = false) => {
                     if (respondingPerm) return;
                     const instruction = withInstruction ? permissionInstruction.trim() : "";
+                    setConfirmAlwaysOpt(null);
                     setRespondingPerm(true);
                     try {
                       await onRespondPermission(permissionRequest.requestId, optionId);
@@ -3414,8 +3479,56 @@ export function ChatView({
                       setRespondingPerm(false);
                     }
                   };
+                  const requestAllowOrConfirm = (opt: {
+                    optionId: string;
+                    kind?: string;
+                    name?: string;
+                  }) => {
+                    if (isAlwaysAllowOpt(opt)) {
+                      setConfirmAlwaysOpt({
+                        optionId: opt.optionId,
+                        name: opt.name || "始终允许"
+                      });
+                      return;
+                    }
+                    void respond(opt.optionId);
+                  };
                   return (
                     <div className="space-y-1">
+                      {confirmAlwaysOpt && (
+                        <div
+                          role="alertdialog"
+                          aria-label="确认长期允许"
+                          className="mb-2 rounded-[12px] bg-[rgba(255,149,0,0.12)] ring-[0.5px] ring-inset ring-[rgba(255,149,0,0.32)] p-3 space-y-2"
+                        >
+                          <div className="ios-footnote font-semibold text-[var(--ios-orange)]">
+                            确认启用「{confirmAlwaysOpt.name}」？
+                          </div>
+                          <p className="ios-caption text-[var(--label-2)] leading-relaxed">
+                            开启后，今后同类操作将不再弹窗询问，请确认该操作安全可信。
+                          </p>
+                          <div className="grid grid-cols-2 gap-2">
+                            <IOSButton
+                              variant="gray"
+                              size="sm"
+                              disabled={respondingPerm}
+                              onClick={() => setConfirmAlwaysOpt(null)}
+                              className="w-full"
+                            >
+                              取消
+                            </IOSButton>
+                            <IOSButton
+                              variant="filled"
+                              size="sm"
+                              disabled={respondingPerm}
+                              onClick={() => void respond(confirmAlwaysOpt.optionId)}
+                              className="w-full"
+                            >
+                              确认长期允许
+                            </IOSButton>
+                          </div>
+                        </div>
+                      )}
                       {rejectOpts.length > 0 && (
                         <div className="space-y-1.5 mb-2">
                           <label className="ios-caption text-[var(--label-2)]" htmlFor="permission-replacement-instruction">
@@ -3458,7 +3571,7 @@ export function ChatView({
                             variant="filled"
                             size="md"
                             disabled={respondingPerm}
-                            onClick={() => respond(primary.optionId)}
+                            onClick={() => requestAllowOrConfirm(primary)}
                             className="w-full"
                           >
                             {respondingPerm && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -3471,7 +3584,11 @@ export function ChatView({
                           key={opt.optionId}
                           type="button"
                           disabled={respondingPerm}
-                          onClick={() => respond(opt.optionId)}
+                          onClick={() =>
+                            isRejectOpt(opt)
+                              ? void respond(opt.optionId)
+                              : requestAllowOrConfirm(opt)
+                          }
                           className={`ios-press w-full min-h-[44px] ios-body disabled:opacity-40 ${
                             isRejectOpt(opt) ? "text-[var(--ios-red)]" : "text-[var(--ios-blue)]"
                           }`}
@@ -3482,6 +3599,46 @@ export function ChatView({
                     </div>
                   );
                 })()}
+              </div>
+            )}
+
+            {/* Floating selection quote chip */}
+            {selectedQuote && (
+              <div
+                aria-label="引用选中段落"
+                className="pointer-events-auto rounded-[14px] ios-menu-glass px-3 py-2 flex items-center gap-2"
+                style={{ boxShadow: "0 4px 18px rgba(0,0,0,0.10)" }}
+              >
+                <CornerUpLeft className="w-4 h-4 shrink-0 text-[var(--ios-blue)]" strokeWidth={2.2} />
+                <span className="flex-1 min-w-0 truncate ios-footnote text-[var(--label-2)]">
+                  「{selectedQuote}」
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const snippet = selectedQuote;
+                    setText((prev) =>
+                      prev ? `${prev}\n> ${snippet}\n` : `关于「${snippet}」：\n`
+                    );
+                    setSelectedQuote("");
+                    document.getSelection?.()?.removeAllRanges();
+                    textareaRef.current?.focus();
+                  }}
+                  className="ios-press shrink-0 min-h-[32px] px-2.5 rounded-full bg-[var(--ios-blue)] text-white ios-caption font-semibold"
+                >
+                  引用这段
+                </button>
+                <button
+                  type="button"
+                  aria-label="取消引用"
+                  onClick={() => {
+                    setSelectedQuote("");
+                    document.getSelection?.()?.removeAllRanges();
+                  }}
+                  className="ios-press shrink-0 w-7 h-7 rounded-full flex items-center justify-center text-[var(--label-2)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             )}
 

@@ -11,6 +11,35 @@
 import crypto, { type KeyObject } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { WebPushPrefs } from "@agy-link/protocol";
+
+export const DEFAULT_WEB_PUSH_PREFS: WebPushPrefs = {
+  notifyOnDone: true,
+  notifyOnPermission: true,
+  notifyOnError: true,
+  showDetailsOnLockScreen: false
+};
+
+export function normalizeWebPushPrefs(input?: Partial<WebPushPrefs>): WebPushPrefs {
+  return {
+    notifyOnDone:
+      typeof input?.notifyOnDone === "boolean"
+        ? input.notifyOnDone
+        : DEFAULT_WEB_PUSH_PREFS.notifyOnDone,
+    notifyOnPermission:
+      typeof input?.notifyOnPermission === "boolean"
+        ? input.notifyOnPermission
+        : DEFAULT_WEB_PUSH_PREFS.notifyOnPermission,
+    notifyOnError:
+      typeof input?.notifyOnError === "boolean"
+        ? input.notifyOnError
+        : DEFAULT_WEB_PUSH_PREFS.notifyOnError,
+    showDetailsOnLockScreen:
+      typeof input?.showDetailsOnLockScreen === "boolean"
+        ? input.showDetailsOnLockScreen
+        : DEFAULT_WEB_PUSH_PREFS.showDetailsOnLockScreen
+  };
+}
 
 const b64u = (b: Buffer | Uint8Array): string => Buffer.from(b).toString("base64url");
 const unb64u = (s: string): Buffer => Buffer.from(s, "base64url");
@@ -48,6 +77,7 @@ export interface WebPushSubscriptionRecord {
   /** The browser's auth secret (16 bytes, base64url). */
   auth: string;
   createdAt: number;
+  prefs?: WebPushPrefs;
 }
 
 /** RFC 8291 message encryption: returns the request body (header + one record). */
@@ -188,7 +218,10 @@ export class WebPushService {
     return this.subs.filter((s) => !clientId || s.clientId === clientId).length;
   }
 
-  subscribe(clientId: string, sub: { endpoint: unknown; p256dh: unknown; auth: unknown }): void {
+  subscribe(
+    clientId: string,
+    sub: { endpoint: unknown; p256dh: unknown; auth: unknown; prefs?: Partial<WebPushPrefs> }
+  ): void {
     if (!isAllowedPushEndpoint(sub.endpoint)) {
       throw new Error("不是已知的浏览器推送服务地址");
     }
@@ -197,11 +230,51 @@ export class WebPushService {
     if (unb64u(p256dh).length !== 65 || unb64u(auth).length !== 16) {
       throw new Error("推送订阅的密钥格式不正确");
     }
+    const existing = this.subs.find((s) => s.endpoint === sub.endpoint && s.clientId === clientId);
+    const prefs = normalizeWebPushPrefs({ ...existing?.prefs, ...sub.prefs });
     // One browser has one endpoint: replace whatever this endpoint was before.
     this.subs = this.subs.filter((s) => s.endpoint !== sub.endpoint);
-    this.subs.push({ clientId, endpoint: sub.endpoint, p256dh, auth, createdAt: Date.now() });
+    this.subs.push({
+      clientId,
+      endpoint: sub.endpoint,
+      p256dh,
+      auth,
+      createdAt: Date.now(),
+      prefs
+    });
     while (this.subs.length > MAX_SUBSCRIPTIONS) this.subs.shift();
     this.save();
+  }
+
+  getPrefs(clientId: string, endpoint?: unknown): WebPushPrefs {
+    const match =
+      this.subs.find(
+        (s) =>
+          s.clientId === clientId &&
+          (typeof endpoint === "string" && endpoint ? s.endpoint === endpoint : true)
+      ) ?? null;
+    return normalizeWebPushPrefs(match?.prefs);
+  }
+
+  setPrefs(clientId: string, patch: Partial<WebPushPrefs>, endpoint?: unknown): WebPushPrefs {
+    let updated: WebPushPrefs | null = null;
+    let changed = false;
+    for (const s of this.subs) {
+      if (s.clientId !== clientId) continue;
+      if (typeof endpoint === "string" && endpoint && s.endpoint !== endpoint) continue;
+      const prev = normalizeWebPushPrefs(s.prefs);
+      const next = normalizeWebPushPrefs({
+        notifyOnDone: patch.notifyOnDone ?? prev.notifyOnDone,
+        notifyOnPermission: patch.notifyOnPermission ?? prev.notifyOnPermission,
+        notifyOnError: patch.notifyOnError ?? prev.notifyOnError,
+        showDetailsOnLockScreen: patch.showDetailsOnLockScreen ?? prev.showDetailsOnLockScreen
+      });
+      s.prefs = next;
+      updated = next;
+      changed = true;
+    }
+    if (changed) this.save();
+    return updated ?? normalizeWebPushPrefs(patch);
   }
 
   unsubscribe(clientId: string, endpoint?: unknown): void {
@@ -218,16 +291,30 @@ export class WebPushService {
    */
   async send(
     alert: WebPushAlert,
-    opts: { onlyClient?: string; skip?: (clientId: string) => boolean } = {}
+    opts: {
+      onlyClient?: string;
+      event?: "done" | "error" | "permission" | "test";
+      skip?: (clientId: string) => boolean;
+      resolvePayload?: (sub: WebPushSubscriptionRecord, prefs: WebPushPrefs) => WebPushAlert;
+    } = {}
   ): Promise<{ sent: number; errors: string[] }> {
-    const targets = this.subs.filter(
-      (s) =>
-        this.deps.isPaired(s.clientId) &&
-        (!opts.onlyClient || s.clientId === opts.onlyClient) &&
-        !opts.skip?.(s.clientId)
+    const targets = this.subs.filter((s) => {
+      if (!this.deps.isPaired(s.clientId)) return false;
+      if (opts.onlyClient && s.clientId !== opts.onlyClient) return false;
+      if (opts.skip?.(s.clientId)) return false;
+      const prefs = normalizeWebPushPrefs(s.prefs);
+      if (opts.event === "done" && !prefs.notifyOnDone) return false;
+      if (opts.event === "permission" && !prefs.notifyOnPermission) return false;
+      if (opts.event === "error" && !prefs.notifyOnError) return false;
+      return true;
+    });
+    const results = await Promise.all(
+      targets.map((s) => {
+        const prefs = normalizeWebPushPrefs(s.prefs);
+        const targetAlert = opts.resolvePayload ? opts.resolvePayload(s, prefs) : alert;
+        return this.deliver(s, Buffer.from(JSON.stringify(targetAlert)));
+      })
     );
-    const payload = Buffer.from(JSON.stringify(alert));
-    const results = await Promise.all(targets.map((s) => this.deliver(s, payload)));
     return {
       sent: results.filter((r) => r === null).length,
       errors: results.filter((r): r is string => typeof r === "string")

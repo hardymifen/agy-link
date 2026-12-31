@@ -5,8 +5,15 @@
  * A browser holds one subscription, and it is signed for one computer's key: turning
  * notifications on for another computer moves them there.
  */
-import type { WebPushInfo } from "@agy-link/protocol";
+import type { WebPushInfo, WebPushPrefs } from "@agy-link/protocol";
 import type { AgyLinkClient } from "./link-client";
+
+export const DEFAULT_WEB_PUSH_PREFS: WebPushPrefs = {
+  notifyOnDone: true,
+  notifyOnPermission: true,
+  notifyOnError: true,
+  showDetailsOnLockScreen: false
+};
 
 export type PushState =
   /** This browser cannot show system notifications. */
@@ -78,17 +85,76 @@ function subscriptionParams(sub: PushSubscription): {
   };
 }
 
-export async function pushStatus(client: AgyLinkClient, deviceId: string): Promise<PushState> {
+export async function pushStatusWithPrefs(
+  client: AgyLinkClient,
+  deviceId: string
+): Promise<{ state: PushState; prefs: WebPushPrefs }> {
   const support = pushSupport();
-  if (support !== "ok") return support;
-  if (Notification.permission === "denied") return "denied";
-  const sub = await currentSubscription();
-  if (!sub || Notification.permission !== "granted") return "off";
-  const info = await client.call<WebPushInfo>(deviceId, "push.info", { endpoint: sub.endpoint });
-  if (!sameBytes(sub.options.applicationServerKey, decodeBase64Url(info.publicKey))) {
-    return "elsewhere";
+  if (support !== "ok") return { state: support, prefs: { ...DEFAULT_WEB_PUSH_PREFS } };
+  if (Notification.permission === "denied") {
+    return { state: "denied", prefs: { ...DEFAULT_WEB_PUSH_PREFS } };
   }
-  return info.subscribed ? "on" : "off";
+  const sub = await currentSubscription();
+  if (!sub || Notification.permission !== "granted") {
+    return { state: "off", prefs: { ...DEFAULT_WEB_PUSH_PREFS } };
+  }
+  const info = await client.call<WebPushInfo>(deviceId, "push.info", { endpoint: sub.endpoint });
+  const prefs: WebPushPrefs = {
+    notifyOnDone:
+      typeof info.prefs?.notifyOnDone === "boolean"
+        ? info.prefs.notifyOnDone
+        : DEFAULT_WEB_PUSH_PREFS.notifyOnDone,
+    notifyOnPermission:
+      typeof info.prefs?.notifyOnPermission === "boolean"
+        ? info.prefs.notifyOnPermission
+        : DEFAULT_WEB_PUSH_PREFS.notifyOnPermission,
+    notifyOnError:
+      typeof info.prefs?.notifyOnError === "boolean"
+        ? info.prefs.notifyOnError
+        : DEFAULT_WEB_PUSH_PREFS.notifyOnError,
+    showDetailsOnLockScreen:
+      typeof info.prefs?.showDetailsOnLockScreen === "boolean"
+        ? info.prefs.showDetailsOnLockScreen
+        : DEFAULT_WEB_PUSH_PREFS.showDetailsOnLockScreen
+  };
+  if (!sameBytes(sub.options.applicationServerKey, decodeBase64Url(info.publicKey))) {
+    return { state: "elsewhere", prefs };
+  }
+  return { state: info.subscribed ? "on" : "off", prefs };
+}
+
+export async function pushStatus(client: AgyLinkClient, deviceId: string): Promise<PushState> {
+  return (await pushStatusWithPrefs(client, deviceId)).state;
+}
+
+export async function updatePushPrefs(
+  client: AgyLinkClient,
+  deviceId: string,
+  patch: Partial<WebPushPrefs>
+): Promise<WebPushPrefs> {
+  const sub = await currentSubscription();
+  const res = await client.call<{ ok?: boolean; prefs?: WebPushPrefs }>(deviceId, "push.prefs", {
+    endpoint: sub?.endpoint ?? undefined,
+    ...patch
+  });
+  return {
+    notifyOnDone:
+      typeof res.prefs?.notifyOnDone === "boolean"
+        ? res.prefs.notifyOnDone
+        : patch.notifyOnDone ?? DEFAULT_WEB_PUSH_PREFS.notifyOnDone,
+    notifyOnPermission:
+      typeof res.prefs?.notifyOnPermission === "boolean"
+        ? res.prefs.notifyOnPermission
+        : patch.notifyOnPermission ?? DEFAULT_WEB_PUSH_PREFS.notifyOnPermission,
+    notifyOnError:
+      typeof res.prefs?.notifyOnError === "boolean"
+        ? res.prefs.notifyOnError
+        : patch.notifyOnError ?? DEFAULT_WEB_PUSH_PREFS.notifyOnError,
+    showDetailsOnLockScreen:
+      typeof res.prefs?.showDetailsOnLockScreen === "boolean"
+        ? res.prefs.showDetailsOnLockScreen
+        : patch.showDetailsOnLockScreen ?? DEFAULT_WEB_PUSH_PREFS.showDetailsOnLockScreen
+  };
 }
 
 /** Call straight from a tap: iOS only asks for permission in response to one. */

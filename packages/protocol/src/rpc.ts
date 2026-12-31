@@ -251,12 +251,22 @@ export interface PermissionResolvedEvent {
   outcome: "selected" | "cancelled" | "expired";
 }
 
+/** Per-phone system notification preferences stored alongside a Web Push subscription. */
+export interface WebPushPrefs {
+  notifyOnDone: boolean;
+  notifyOnPermission: boolean;
+  notifyOnError: boolean;
+  showDetailsOnLockScreen: boolean;
+}
+
 /** What `push.info` tells a phone about system notifications (Web Push) from this computer. */
 export interface WebPushInfo {
   /** The computer's VAPID public key (base64url), used as `applicationServerKey`. */
   publicKey: string;
   /** Whether the endpoint the phone asked about is registered for this phone. */
   subscribed: boolean;
+  /** Per-phone notification channel & lock-screen privacy preferences. */
+  prefs?: WebPushPrefs;
 }
 
 export interface NotifierConfig {

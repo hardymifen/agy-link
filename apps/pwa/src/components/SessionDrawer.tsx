@@ -535,6 +535,16 @@ export function SessionDrawer({
   const [query, setQuery] = useState("");
   const [searchFocused, setSearchFocused] = useState(false);
   const [tab, setTab] = useState<FilterTab>("all");
+  const [viewMode, setViewMode] = useState<"project" | "status">(() => {
+    try {
+      return window.localStorage.getItem("agy_link_drawer_view_mode_v1") === "status"
+        ? "status"
+        : "project";
+    } catch {
+      return "project";
+    }
+  });
+  const [onlyAttention, setOnlyAttention] = useState(false);
   const [showCliTemp, setShowCliTemp] = useState(false);
   const [creatingProject, setCreatingProject] = useState<string | null>(null);
   const [selectedCwd, setSelectedCwd] = useState(defaultCwd);
@@ -769,6 +779,93 @@ export function SessionDrawer({
     return { groups, byId, missingApprovals };
   }, [filtered, activeDeviceId, activityIndex, pendingApprovalSessionIds, pausedSessionIds]);
 
+  const attentionCount = activity.groups.attention.length + activity.missingApprovals;
+
+  useEffect(() => {
+    if (attentionCount === 0 && onlyAttention) {
+      setOnlyAttention(false);
+    }
+  }, [attentionCount, onlyAttention]);
+
+  useEffect(() => {
+    if (tab !== "all" && onlyAttention) {
+      setOnlyAttention(false);
+    }
+  }, [tab, onlyAttention]);
+
+  const switchViewMode = (next: "project" | "status") => {
+    setViewMode(next);
+    try {
+      window.localStorage.setItem("agy_link_drawer_view_mode_v1", next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const attentionSessionIds = useMemo(
+    () => new Set(activity.groups.attention.map((r) => r.session.sessionId)),
+    [activity.groups.attention]
+  );
+
+  const visibleSessionsForGrouping = useMemo(() => {
+    if (onlyAttention && tab === "all" && !query.trim()) {
+      return filtered.filter((s) => attentionSessionIds.has(s.sessionId));
+    }
+    return filtered;
+  }, [filtered, onlyAttention, tab, query, attentionSessionIds]);
+
+  const statusGroups = useMemo(() => {
+    const isCurrentRevoked = Boolean(
+      activeDeviceId && revokedDeviceIds && revokedDeviceIds.includes(activeDeviceId)
+    );
+    const onlineNow = Boolean(deviceOnline) && relayConnected !== false && !isCurrentRevoked;
+    const pinned: SessionSummary[] = [];
+    const attention: SessionSummary[] = [];
+    const running: SessionSummary[] = [];
+    const unread: SessionSummary[] = [];
+    const idle: SessionSummary[] = [];
+    for (const s of visibleSessionsForGrouping) {
+      if (s.meta.pinned) {
+        pinned.push(s);
+        continue;
+      }
+      if (attentionSessionIds.has(s.sessionId)) {
+        attention.push(s);
+        continue;
+      }
+      const hasBg =
+        Boolean(s.running) ||
+        (s.activeSubagentCount ?? 0) > 0 ||
+        (s.activeTaskCount ?? 0) > 0 ||
+        (s.sideQuestions?.some((sq) => sq.running) ?? false);
+      if (onlineNow && hasBg) {
+        running.push(s);
+        continue;
+      }
+      if (isSessionUnread(s, effectiveReadingId)) {
+        unread.push(s);
+        continue;
+      }
+      idle.push(s);
+    }
+    const byRecent = (a: SessionSummary, b: SessionSummary) => b.updatedAt.localeCompare(a.updatedAt);
+    return [
+      { key: "status:pinned", label: "置顶", dot: "bg-[var(--ios-orange)]", sessions: pinned.sort(byRecent) },
+      { key: "status:attention", label: "需你处理", dot: "bg-[var(--ios-orange)]", sessions: attention.sort(byRecent) },
+      { key: "status:running", label: "运行中", dot: "bg-[var(--ios-green)]", sessions: running.sort(byRecent) },
+      { key: "status:unread", label: "未读", dot: "bg-[var(--ios-blue)]", sessions: unread.sort(byRecent) },
+      { key: "status:idle", label: "空闲", dot: "bg-[var(--ios-gray)]", sessions: idle.sort(byRecent) }
+    ].filter((g) => g.sessions.length > 0);
+  }, [
+    visibleSessionsForGrouping,
+    attentionSessionIds,
+    activeDeviceId,
+    revokedDeviceIds,
+    deviceOnline,
+    relayConnected,
+    effectiveReadingId
+  ]);
+
   const unreadCount = useMemo(
     () =>
       sessions.filter(
@@ -786,7 +883,7 @@ export function SessionDrawer({
   const groups = useMemo<ProjectGroup[]>(() => {
     const normPath = (p: string) => p.replace(/[\\/]+$/, "");
     const pidByNormCwd = new Map<string, string>();
-    for (const s of filtered) {
+    for (const s of visibleSessionsForGrouping) {
       const pid =
         s.projectId && s.projectId !== "default-cli-project" ? s.projectId : undefined;
       const cwd = normPath(s.projectPath || s.cwd || "");
@@ -796,7 +893,7 @@ export function SessionDrawer({
     }
 
     const map = new Map<string, ProjectGroup>();
-    for (const s of filtered) {
+    for (const s of visibleSessionsForGrouping) {
       const name = s.projectName || "未分类项目";
       const cwd = s.projectPath || s.cwd || defaultCwd;
       const explicitPid =
@@ -880,11 +977,11 @@ export function SessionDrawer({
       defaultExpandedKeysRef.current = new Set(list.slice(0, 3).map((g) => g.key));
     }
     return list;
-  }, [filtered, defaultCwd, effectiveReadingId, query]);
+  }, [visibleSessionsForGrouping, defaultCwd, effectiveReadingId, query]);
 
   // Auto-expand active project, projects with running sessions, + initial top-3 projects stably
   const isGroupExpanded = (g: ProjectGroup, idx: number): boolean => {
-    if (query.trim()) return true;
+    if (query.trim() || onlyAttention) return true;
     if (g.key in expandedGroups) return expandedGroups[g.key];
     const containsActive = g.sessions.some((s) => s.sessionId === activeSessionId);
     if (containsActive || g.hasRunning) return true;
@@ -1388,13 +1485,65 @@ export function SessionDrawer({
     { value: "archived", label: "归档" }
   ];
   const filterControl = (
-    <div className={cx("pb-2.5", px)}>
+    <div className={cx("pb-2 space-y-2", px)}>
       <SegmentedControl<FilterTab>
         size="sm"
         options={filterOptions}
         value={tab}
         onChange={setTab}
       />
+      {!hasQuery && tab === "all" && (
+        <div className="flex items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="分组方式"
+            className="inline-flex rounded-full bg-[var(--fill-3)] p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={viewMode === "project"}
+              onClick={() => switchViewMode("project")}
+              className={cx(
+                "ios-press min-h-[28px] px-2.5 rounded-full text-[12px] font-medium transition-colors",
+                viewMode === "project"
+                  ? "bg-[var(--bg-grouped-2)] text-[var(--label)] shadow-xs"
+                  : "text-[var(--label-2)]"
+              )}
+            >
+              按项目
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "status"}
+              onClick={() => switchViewMode("status")}
+              className={cx(
+                "ios-press min-h-[28px] px-2.5 rounded-full text-[12px] font-medium transition-colors",
+                viewMode === "status"
+                  ? "bg-[var(--bg-grouped-2)] text-[var(--label)] shadow-xs"
+                  : "text-[var(--label-2)]"
+              )}
+            >
+              按状态
+            </button>
+          </div>
+          {(attentionCount > 0 || onlyAttention) && (
+            <button
+              type="button"
+              aria-pressed={onlyAttention}
+              onClick={() => setOnlyAttention((v) => !v)}
+              className={cx(
+                "ios-press min-h-[28px] px-2.5 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold transition-colors",
+                onlyAttention
+                  ? "bg-[var(--ios-orange)] text-white"
+                  : "bg-[rgba(255,149,0,0.14)] text-[var(--ios-orange)]"
+              )}
+            >
+              <span>需你处理</span>
+              <span className="tabular-nums">{attentionCount}</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 
@@ -1696,7 +1845,7 @@ export function SessionDrawer({
   const showEmpty = !showSkeleton && groups.length === 0;
 
   // The inbox is a shortcut; project order, search and filter results stay intact.
-  const triageZone = !hasQuery && tab === "all" && online && (
+  const triageZone = !hasQuery && tab === "all" && online && viewMode === "project" && !onlyAttention && (
     activity.byId.size > 0 || activity.missingApprovals > 0
   ) ? (
     <div className={cx(sectionMx, "mb-3")}>
@@ -1708,6 +1857,54 @@ export function SessionDrawer({
       )}
     </div>
   ) : null;
+
+  const statusSections =
+    !hasQuery && tab === "all" && viewMode === "status"
+      ? statusGroups.map((sg, sgIdx) => (
+          <section key={sg.key} className={cx(sectionMx, sgIdx === 0 ? "mt-0.5" : "mt-3.5")}>
+            <div className="flex items-center gap-1.5 h-7 px-1.5 mb-1">
+              <span className={cx("w-[7px] h-[7px] rounded-full shrink-0", sg.dot)} aria-hidden />
+              <span className="text-[13px] leading-[18px] font-semibold text-[var(--label-2)]">
+                {sg.label}
+              </span>
+              <span className="text-[12px] text-[var(--label-3)] tabular-nums shrink-0">
+                {sg.sessions.length}
+              </span>
+            </div>
+            <div className="rounded-[14px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+              {sg.sessions.map((s, rowIdx) => {
+                const unread = isSessionUnread(s, effectiveReadingId);
+                const isSelected = Boolean(activeSessionId) && s.sessionId === activeSessionId;
+                return (
+                  <SessionRow
+                    key={s.sessionId}
+                    session={s}
+                    unread={unread}
+                    needsApproval={Boolean(pendingApprovalSessionIds?.has(s.sessionId))}
+                    searchSnippet={activeSnippets[s.sessionId]}
+                    activity={activity.byId.get(s.sessionId)}
+                    online={online}
+                    highlighted={isSelected}
+                    showTopHairline={rowIdx > 0}
+                    onOpen={() => openSession(s)}
+                    onOpenSideQuestion={(sqId, sqTitle) => {
+                      onSelectSideQuestion?.(sqId, sqTitle, s);
+                      if (isOverlay) onClose();
+                    }}
+                    onToggleUnread={() => toggleUnread(s)}
+                    onTogglePin={() => togglePin(s)}
+                    onToggleArchive={() => toggleArchive(s)}
+                    onRequestDelete={() => setConfirmDeleteId(s.sessionId)}
+                    onOpenMenu={(anchor, align) =>
+                      setMenu({ sessionId: s.sessionId, anchor, align })
+                    }
+                  />
+                );
+              })}
+            </div>
+          </section>
+        ))
+      : null;
 
   const panelBody = (
     <div
@@ -1741,7 +1938,7 @@ export function SessionDrawer({
 
         {showSkeleton && skeleton}
         {showEmpty && emptyState}
-        {groupSections}
+        {statusSections ?? groupSections}
         {cliToggle}
       </div>
 
