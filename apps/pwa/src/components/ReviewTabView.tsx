@@ -101,6 +101,14 @@ export function ReviewTabView({
   onSubmitAnnotations
 }: ReviewTabViewProps) {
   const files = turnFilter ? turnFilter.files : gitDiffFiles;
+  const uniqueAnnotationFiles = useMemo(() => {
+    const seen = new Set<string>();
+    return files.filter((file) => {
+      if (seen.has(file.path)) return false;
+      seen.add(file.path);
+      return true;
+    });
+  }, [files]);
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
@@ -383,6 +391,8 @@ export function ReviewTabView({
       await onSubmitAnnotations(annotations, annotationSummary);
       setAnnotations([]);
       setAnnotationSummary("");
+    } catch {
+      // Toast is already displayed by the caller; keep staged annotations for retry.
     } finally {
       setSubmittingAnnotations(false);
     }
@@ -718,7 +728,7 @@ export function ReviewTabView({
               className="h-10 max-w-[42%] rounded-[10px] bg-[var(--fill-3)] px-2 text-[12px] text-[var(--label)] outline-none"
             >
               <option value="">总体</option>
-              {files.map((file) => <option key={file.path} value={file.path}>{file.name}</option>)}
+              {uniqueAnnotationFiles.map((file) => <option key={file.path} value={file.path}>{file.name}</option>)}
             </select>
             <textarea
               value={annotationText}

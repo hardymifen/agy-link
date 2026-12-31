@@ -3409,9 +3409,9 @@ export function ChatView({
                       if (instruction) {
                         await onSendPrompt(`我拒绝刚才的操作。请改为：${instruction}`, []);
                       }
+                      setPermissionInstruction("");
                     } finally {
                       setRespondingPerm(false);
-                      setPermissionInstruction("");
                     }
                   };
                   return (

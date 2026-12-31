@@ -97,7 +97,7 @@ test('an explicit negative receipt is a send failure, not an invitation to rerun
 
 test('sw.js v84 reuses immutable cached assets and avoids aborting uncached cold navigations', () => {
   const sw = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
-  assert.match(sw, /const CACHE_NAME = "agy-link-shell-v85"/);
+  assert.match(sw, /const CACHE_NAME = "agy-link-shell-v86"/);
   assert.match(sw, /caches\.match\(url\)/);
   assert.match(sw, /cache:\s*"default"/);
   assert.doesNotMatch(sw, /fetch\(u,\s*\{\s*cache:\s*"no-store"\s*\}\)/);
