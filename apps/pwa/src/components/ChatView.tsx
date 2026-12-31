@@ -687,6 +687,7 @@ export function ChatView({
   const [activeUserActionMsgId, setActiveUserActionMsgId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [respondingPerm, setRespondingPerm] = useState(false);
+  const [permissionInstruction, setPermissionInstruction] = useState("");
   const [slowEmptyLoad, setSlowEmptyLoad] = useState(false);
   const [, setNowTick] = useState(0);
 
@@ -711,6 +712,10 @@ export function ChatView({
     const timer = window.setTimeout(() => setSlowEmptyLoad(true), 8_000);
     return () => window.clearTimeout(timer);
   }, [isEmptyLoading, readingKey]);
+
+  useEffect(() => {
+    setPermissionInstruction("");
+  }, [permissionRequest?.requestId]);
 
   function cancelReadingTimer() {
     if (readingTimer.current !== null) window.clearTimeout(readingTimer.current);
@@ -3392,22 +3397,57 @@ export function ChatView({
                   const primary = allowOpts[0];
                   const reject = rejectOpts[0];
                   const others = [...allowOpts.slice(1), ...rejectOpts.slice(1)];
-                  const respond = (optionId: string) => {
+                  const respond = async (optionId: string, withInstruction = false) => {
                     if (respondingPerm) return;
+                    const instruction = withInstruction ? permissionInstruction.trim() : "";
                     setRespondingPerm(true);
-                    void Promise.resolve(
-                      onRespondPermission(permissionRequest.requestId, optionId)
-                    ).finally(() => setRespondingPerm(false));
+                    try {
+                      await onRespondPermission(permissionRequest.requestId, optionId);
+                      // ACP currently accepts only the selected allow/reject option. When the
+                      // user adds a replacement instruction, send it as a normal follow-up prompt
+                      // after the rejection instead of pretending it was part of the ACP decision.
+                      if (instruction) {
+                        await onSendPrompt(`我拒绝刚才的操作。请改为：${instruction}`, []);
+                      }
+                    } finally {
+                      setRespondingPerm(false);
+                      setPermissionInstruction("");
+                    }
                   };
                   return (
                     <div className="space-y-1">
+                      {rejectOpts.length > 0 && (
+                        <div className="space-y-1.5 mb-2">
+                          <label className="ios-caption text-[var(--label-2)]" htmlFor="permission-replacement-instruction">
+                            可选：拒绝后告诉代理怎么改（会作为下一条指令发送）
+                          </label>
+                          <textarea
+                            id="permission-replacement-instruction"
+                            value={permissionInstruction}
+                            onChange={(e) => setPermissionInstruction(e.target.value)}
+                            rows={2}
+                            placeholder="例如：不要修改生产配置，只检查并给出建议"
+                            className="w-full resize-y rounded-[10px] bg-[var(--fill-4)] px-3 py-2 ios-footnote text-[var(--label)] placeholder:text-[var(--label-3)] outline-none"
+                          />
+                          {permissionInstruction.trim() && (
+                            <button
+                              type="button"
+                              disabled={respondingPerm}
+                              onClick={() => void respond(rejectOpts[0].optionId, true)}
+                              className="ios-press min-h-[40px] w-full rounded-[10px] bg-[rgba(255,59,48,0.10)] ios-footnote font-semibold text-[var(--ios-red)] disabled:opacity-40"
+                            >
+                              拒绝并发送替代指令
+                            </button>
+                          )}
+                        </div>
+                      )}
                       <div className={`grid gap-2 ${primary && reject ? "grid-cols-2" : "grid-cols-1"}`}>
                         {reject && (
                           <IOSButton
                             variant="gray"
                             size="md"
                             disabled={respondingPerm}
-                            onClick={() => respond(reject.optionId)}
+                            onClick={() => void respond(reject.optionId)}
                             className="w-full"
                           >
                             {reject.name || "拒绝"}

@@ -90,6 +90,7 @@ import {
   mergeChronologicalTranscripts
 } from "./codex-bridge.js";
 import { NotifierService, type NotifyMessage } from "./notifier.js";
+import { redactNotification } from "@agy-link/protocol";
 import { WebPushService } from "./web-push.js";
 import { captureDesktopScreen } from "./screen-capture.js";
 import { scanInstalledSkills } from "./skills-scanner.js";
@@ -1129,10 +1130,13 @@ export class DaemonRuntime {
     onlyClient?: string
   ): Promise<{ sent: number; errors: string[] }> {
     if (this.webPush.count() === 0) return { sent: 0, errors: [] };
+    const safe = redactNotification(msg.event);
     return this.webPush.send(
       {
-        title: msg.title,
-        body: msg.body.slice(0, 180),
+        // Web Push can appear on a locked screen. Keep project names, paths, prompts and
+        // model output out of the payload; webhook channels below retain the configured detail.
+        title: safe.title,
+        body: safe.body,
         sessionId: msg.sessionId,
         deviceId: this.identity.deviceId,
         tag: `${msg.event}:${msg.sessionId ?? "general"}`

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import type { TurnDiffHunk, TurnFileChange } from "@agy-link/protocol";
+import type { ReviewAnnotation, TurnDiffHunk, TurnFileChange } from "@agy-link/protocol";
 import {
   Check,
   ChevronDown,
@@ -39,6 +39,7 @@ interface ReviewTabViewProps {
   onFetchFileLines: (
     filePath: string
   ) => Promise<{ lines: string[]; truncated: boolean } | null>;
+  onSubmitAnnotations?: (annotations: ReviewAnnotation[], summary: string) => Promise<void>;
 }
 
 interface GapWindow {
@@ -96,7 +97,8 @@ export function ReviewTabView({
   loadingGitDiff,
   onRefreshGitDiff,
   onOpenFileTab,
-  onFetchFileLines
+  onFetchFileLines,
+  onSubmitAnnotations
 }: ReviewTabViewProps) {
   const files = turnFilter ? turnFilter.files : gitDiffFiles;
 
@@ -108,6 +110,11 @@ export function ReviewTabView({
   const [lineErrors, setLineErrors] = useState<Record<string, boolean>>({});
   const [loadingLines, setLoadingLines] = useState<Record<string, boolean>>({});
   const [gapWindows, setGapWindows] = useState<Record<string, GapWindow>>({});
+  const [annotationText, setAnnotationText] = useState("");
+  const [annotationSummary, setAnnotationSummary] = useState("");
+  const [annotationFile, setAnnotationFile] = useState("");
+  const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
+  const [submittingAnnotations, setSubmittingAnnotations] = useState(false);
 
   const toolbarRef = useRef<HTMLDivElement>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -121,6 +128,10 @@ export function ReviewTabView({
     setMenuOpen(false);
     setJumpOpen(false);
     setTurnMenuOpen(false);
+    setAnnotationText("");
+    setAnnotationSummary("");
+    setAnnotationFile("");
+    setAnnotations([]);
   }, [reviewKey]);
 
   // Outside click & Escape dismissal for all popovers
@@ -351,6 +362,31 @@ export function ReviewTabView({
 
   const menuRow =
     "w-full min-h-[44px] px-4 flex items-center justify-between gap-3 text-left active:bg-[var(--fill-2)] transition-colors";
+
+  function stageAnnotation() {
+    const text = annotationText.trim();
+    if (!text) return;
+    const next: ReviewAnnotation = {
+      id: `annotation-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ...(annotationFile ? { filePath: annotationFile } : {}),
+      text,
+      createdAt: new Date().toISOString()
+    };
+    setAnnotations((prev) => [...prev, next].slice(-50));
+    setAnnotationText("");
+  }
+
+  async function submitAnnotations() {
+    if (!onSubmitAnnotations || annotations.length === 0 || submittingAnnotations) return;
+    setSubmittingAnnotations(true);
+    try {
+      await onSubmitAnnotations(annotations, annotationSummary);
+      setAnnotations([]);
+      setAnnotationSummary("");
+    } finally {
+      setSubmittingAnnotations(false);
+    }
+  }
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-grouped-2)]">
@@ -644,6 +680,88 @@ export function ReviewTabView({
           </div>
         )}
       </div>
+
+      {onSubmitAnnotations && (
+        <section
+          aria-label="审阅批注"
+          className="shrink-0 px-3 py-2 bg-[var(--bg-grouped-2)] ios-hairline-b space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="ios-footnote font-semibold text-[var(--label)]">批注篮</span>
+            <span className="ios-caption text-[var(--label-2)]">{annotations.length}/50 条</span>
+          </div>
+          {annotations.length > 0 && (
+            <div className="max-h-24 overflow-y-auto rounded-[10px] bg-[var(--fill-4)] px-2">
+              {annotations.map((item) => (
+                <div key={item.id} className="flex items-start gap-2 py-1.5 ios-footnote text-[var(--label)]">
+                  <span className="min-w-0 flex-1 break-words">
+                    {item.filePath ? <b className="text-[var(--ios-blue)]">{item.filePath}: </b> : null}
+                    {item.text}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="移除批注"
+                    className="ios-press shrink-0 text-[var(--label-2)] min-h-[28px] px-1"
+                    onClick={() => setAnnotations((prev) => prev.filter((x) => x.id !== item.id))}
+                  >
+                    移除
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex gap-2 items-end">
+            <select
+              aria-label="批注文件"
+              value={annotationFile}
+              onChange={(e) => setAnnotationFile(e.target.value)}
+              className="h-10 max-w-[42%] rounded-[10px] bg-[var(--fill-3)] px-2 text-[12px] text-[var(--label)] outline-none"
+            >
+              <option value="">总体</option>
+              {files.map((file) => <option key={file.path} value={file.path}>{file.name}</option>)}
+            </select>
+            <textarea
+              value={annotationText}
+              onChange={(e) => setAnnotationText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  stageAnnotation();
+                }
+              }}
+              placeholder="写下修改意见，⌘/Ctrl+Enter 暂存"
+              rows={1}
+              className="flex-1 min-w-0 min-h-10 max-h-20 resize-y rounded-[10px] bg-[var(--fill-3)] px-2.5 py-2 text-[13px] text-[var(--label)] placeholder:text-[var(--label-3)] outline-none"
+            />
+            <button
+              type="button"
+              disabled={!annotationText.trim()}
+              onClick={stageAnnotation}
+              className="ios-press min-h-10 px-2.5 rounded-[10px] bg-[var(--fill-3)] text-[var(--ios-blue)] text-[12px] font-semibold disabled:opacity-40"
+            >
+              暂存
+            </button>
+          </div>
+          {annotations.length > 0 && (
+            <div className="flex gap-2 items-center">
+              <input
+                value={annotationSummary}
+                onChange={(e) => setAnnotationSummary(e.target.value)}
+                placeholder="可选：总体要求"
+                className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--fill-3)] px-2.5 text-[12px] text-[var(--label)] placeholder:text-[var(--label-3)] outline-none"
+              />
+              <button
+                type="button"
+                disabled={submittingAnnotations}
+                onClick={() => void submitAnnotations()}
+                className="ios-press min-h-10 px-3 rounded-[10px] bg-[var(--ios-blue)] text-white text-[12px] font-semibold disabled:opacity-50"
+              >
+                {submittingAnnotations ? "发送中…" : "打包发送"}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Diff list scroll area */}
       <div className="flex-1 min-h-0 overflow-y-auto drawer-scroll-body">

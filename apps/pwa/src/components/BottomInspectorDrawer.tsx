@@ -11,6 +11,7 @@ import type {
   ArtifactItem,
   ConversationOverview,
   FilePreviewResult,
+  ReviewAnnotation,
   TranscriptItem,
   TurnFileChange,
   WorkspaceEntry
@@ -117,6 +118,7 @@ interface BottomInspectorDrawerProps {
     artifactPath: string,
     action: { approved: boolean; comment?: string }
   ) => Promise<void>;
+  onSubmitAnnotations?: (annotations: ReviewAnnotation[], summary: string) => Promise<void>;
   isSideQuestionSession?: boolean;
   resolvedArtifactStates?: ReadonlyMap<string, "approved" | "commented">;
   onOpenWorkspaceReview: () => void;
@@ -291,6 +293,7 @@ function FileTabBody({
   const effectiveLineRange = tab.file?.lineRange || tab.lineRange;
   const parsedRange = useMemo(() => parseRange(effectiveLineRange), [effectiveLineRange]);
   const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
+  const [previewFailed, setPreviewFailed] = useState(false);
   const isTaskLog = useMemo(() => {
     const p = (tab.file?.path || tab.path || "").replace(/\\/g, "/");
     return /\/\.system_generated\/tasks\/[^/]+$/i.test(p);
@@ -320,6 +323,7 @@ function FileTabBody({
   }, [tab.id]);
 
   useEffect(() => {
+    setPreviewFailed(false);
     if (tab.file?.kind === "markdown" || tab.file?.kind === "html") {
       setViewMode(effectiveLineRange ? "source" : "rendered");
     } else {
@@ -636,13 +640,20 @@ function FileTabBody({
             />
           </div>
         ) : file.kind === "html" && viewMode === "rendered" ? (
-          <div className="p-3">
+          <div className="p-3 space-y-2">
             <iframe
               sandbox="allow-scripts"
               srcDoc={file.content}
               title={file.name}
+              onLoad={() => setPreviewFailed(false)}
+              onError={() => setPreviewFailed(true)}
               className="w-full h-[65vh] rounded-[12px] bg-white shadow-[0_0_0_0.5px_var(--separator)]"
             />
+            {previewFailed && (
+              <div role="status" className="rounded-[10px] bg-[rgba(255,149,0,0.12)] px-3 py-2 ios-footnote text-[var(--ios-orange)]">
+                预览没有完成加载。请切换到“源码”查看，或确认电脑端本地服务仍在运行。
+              </div>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto py-2">
@@ -1700,6 +1711,7 @@ export function BottomInspectorDrawer({
   onOpenFileTab,
   onRefreshFileTab,
   onSubmitArtifactFeedback,
+  onSubmitAnnotations,
   isSideQuestionSession,
   resolvedArtifactStates,
   onOpenWorkspaceReview,
@@ -2253,6 +2265,7 @@ export function BottomInspectorDrawer({
             onRefreshGitDiff={onRefreshGitDiff}
             onOpenFileTab={onOpenFileTab}
             onFetchFileLines={onFetchFileLines}
+            onSubmitAnnotations={onSubmitAnnotations}
           />
         </div>
       )}

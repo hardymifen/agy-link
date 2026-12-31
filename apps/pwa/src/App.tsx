@@ -25,8 +25,10 @@ import type {
   SlashCommandItem,
   ThoughtLevel,
   TranscriptItem,
-  TurnFileChange
+  TurnFileChange,
+  ReviewAnnotation
 } from "@agy-link/protocol";
+import { formatReviewAnnotationBundle } from "@agy-link/protocol";
 import { Lock, ScanFace } from "lucide-react";
 import { detectKeyboardViewport } from "./utils/artifact-utils";
 import { IOSButton } from "./components/ios";
@@ -6077,6 +6079,25 @@ export function App() {
               }
             } catch (err) {
               showToast(err instanceof Error ? err.message : "提交文档审阅反馈失败");
+              throw err;
+            }
+          }}
+          onSubmitAnnotations={async (annotations: ReviewAnnotation[], summary: string) => {
+            if (running || Boolean(activeSession?.running)) {
+              showToast("当前会话正在执行中，请等待本轮结束后再提交批注");
+              throw new Error("会话正在执行中");
+            }
+            const msg = formatReviewAnnotationBundle({
+              sessionId: activeSessionId ?? "",
+              annotations,
+              summary
+            });
+            if (!msg) return;
+            try {
+              const sent = await handleSendPrompt(msg, []);
+              if (sent !== false) showToast(`已打包发送 ${annotations.length} 条审阅批注`);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : "提交审阅批注失败");
               throw err;
             }
           }}
