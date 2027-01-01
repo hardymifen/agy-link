@@ -509,3 +509,66 @@ export interface TranscriptHistoryResult {
   oldestLineIdx: number;
   totalTurns?: number;
 }
+
+export interface WorkspaceGitCloneResult {
+  path: string;
+  repoName: string;
+  branch: string;
+}
+
+export type AutomationScheduleKind = "interval" | "daily";
+
+export interface AutomationTask {
+  id: string;
+  name: string;
+  prompt: string;
+  cwd: string;
+  scheduleKind: AutomationScheduleKind;
+  intervalMinutes?: number;
+  dailyTime?: string;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastRunAt?: number;
+  nextRunAt?: number;
+  lastStatus?: "idle" | "running" | "success" | "error";
+}
+
+export interface AutomationRunRecord {
+  id: string;
+  automationId: string;
+  automationName: string;
+  cwd: string;
+  prompt: string;
+  sessionId?: string;
+  startedAt: number;
+  finishedAt?: number;
+  status: "running" | "success" | "error";
+  summary: string;
+  read: boolean;
+  accepted?: boolean;
+}
+
+export interface AutomationListResult {
+  tasks: AutomationTask[];
+  runs: AutomationRunRecord[];
+  unreadCount: number;
+}
+
+export interface InstalledPluginItem {
+  id: string;
+  name: string;
+  description: string;
+  source: "gemini";
+  enabled: boolean;
+  canToggle: boolean;
+  skillCount: number;
+  agentCount: number;
+  version?: string;
+}
+
+export interface SessionSteerResult {
+  steered: boolean;
+  via?: "codex" | "acp" | "desktop";
+  reason?: string;
+}

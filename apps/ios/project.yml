@@ -9,8 +9,8 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "52"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "53"
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 targets:
   AgyLink:
@@ -27,6 +27,7 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSRequiresIPhoneOS: true
+        LSSupportsOpeningDocumentsInPlace: false
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UILaunchScreen:
@@ -45,6 +46,25 @@ targets:
           - CFBundleURLName: com.agylink.ios.deeplink
             CFBundleURLSchemes:
               - agylink
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Shared Document or Image
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.image
+              - com.adobe.pdf
+              - public.plain-text
+              - public.source-code
+              - public.data
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: com.agylink.shortcut.new_chat
+            UIApplicationShortcutItemTitle: 新建对话
+            UIApplicationShortcutItemIconType: Compose
+          - UIApplicationShortcutItemType: com.agylink.shortcut.voice_task
+            UIApplicationShortcutItemTitle: 语音下发任务
+            UIApplicationShortcutItemIconType: Audio
+          - UIApplicationShortcutItemType: com.agylink.shortcut.automations
+            UIApplicationShortcutItemTitle: 自动化收件箱
+            UIApplicationShortcutItemIconType: Time
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSFaceIDUsageDescription: "使用面容 ID 通过顶部灵动岛直接无感解锁 AgyLink，完全跳过底部确认抽屉。"

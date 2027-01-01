@@ -129,6 +129,7 @@ interface BottomInspectorDrawerProps {
     action: { approved: boolean; comment?: string }
   ) => Promise<void>;
   onSubmitAnnotations?: (annotations: ReviewAnnotation[], summary: string) => Promise<void>;
+  onAcceptAndCommit?: (commitMessage: string, push: boolean) => Promise<void>;
   isSideQuestionSession?: boolean;
   resolvedArtifactStates?: ReadonlyMap<string, "approved" | "commented">;
   onOpenWorkspaceReview: () => void;
@@ -1381,7 +1382,8 @@ function OverviewTabBody({
   onOpenPickerTab,
   onOpenScreenTab,
   onOpenFileTab,
-  onOpenSubsessionTab
+  onOpenSubsessionTab,
+  onToast
 }: {
   client: AgyLinkClient | null;
   activeDeviceId: string | null;
@@ -1402,6 +1404,7 @@ function OverviewTabBody({
     sessionKind: "subagent" | "side_question",
     subtitle?: string
   ) => void;
+  onToast?: (msg: string) => void;
 }) {
   const [overview, setOverview] = useState<ConversationOverview | null>(() =>
     liveOverview && liveOverview.sessionId === activeSessionId ? liveOverview : null
@@ -1411,6 +1414,8 @@ function OverviewTabBody({
   const [showAllTasks, setShowAllTasks] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(true);
   const [subagentsOpen, setSubagentsOpen] = useState(true);
+  const [subagentFilter, setSubagentFilter] = useState<"all" | "active" | "done">("all");
+  const [stoppingSubId, setStoppingSubId] = useState<string | null>(null);
   const [sideQuestionsOpen, setSideQuestionsOpen] = useState(true);
   const [goalsOpen, setGoalsOpen] = useState(true);
   const tasksAnchorRef = useRef<HTMLDivElement>(null);
@@ -1576,94 +1581,163 @@ function OverviewTabBody({
         </ListSection>
       )}
 
-      {/* Subagents */}
-      <ListSection header="会话内容">
+      {/* Subagents / Swarm collaboration board */}
+      <ListSection header="协作看板">
         <DisclosureRow
           icon={<Bot className="w-[18px] h-[18px]" strokeWidth={2.1} />}
           iconBg="bg-[var(--ios-indigo)]"
-          title="子代理"
+          title="子代理与协作"
           count={overview?.subagents.length ?? 0}
           open={subagentsOpen}
           onToggle={() => setSubagentsOpen((v) => !v)}
         />
-        {subagentsOpen &&
-          ((overview?.subagents ?? []).length === 0 ? (
-            <EmptyRow>当前会话暂无子代理记录</EmptyRow>
-          ) : (
-            overview!.subagents.map((sa) => {
-              const running = Boolean(sa.running || sa.state.toUpperCase().includes("RUNNING"));
-              const statusLabel = formatSubagentStateLabel(sa);
-              return (
-                <ListRow
-                  key={sa.conversationId}
-                  icon={
-                    running ? (
-                      <Loader2
-                        className="w-[18px] h-[18px] text-[var(--ios-green)] animate-spin"
-                        strokeWidth={2.2}
-                      />
-                    ) : (
-                      <Bot className={ITEM_ICON} strokeWidth={2} />
-                    )
-                  }
-                  iconBg="bg-transparent"
-                  title={
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <span className="truncate">{sa.role}</span>
-                      {running && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-green)] animate-pulse shrink-0" />
+        {subagentsOpen && (() => {
+          const allSubs = overview?.subagents ?? [];
+          const activeSubs = allSubs.filter((s) =>
+            Boolean(s.running || s.state.toUpperCase().includes("RUNNING"))
+          );
+          const doneSubs = allSubs.filter(
+            (s) => !Boolean(s.running || s.state.toUpperCase().includes("RUNNING"))
+          );
+          const shownSubs =
+            subagentFilter === "active"
+              ? activeSubs
+              : subagentFilter === "done"
+                ? doneSubs
+                : allSubs;
+          if (allSubs.length === 0) {
+            return <EmptyRow>当前会话暂无子代理记录</EmptyRow>;
+          }
+          return (
+            <>
+              <div className="ios-list-row px-4 py-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 overflow-x-auto">
+                  {(
+                    [
+                      { id: "all", label: `全部 ${allSubs.length}` },
+                      { id: "active", label: `活跃 ${activeSubs.length}` },
+                      { id: "done", label: `已结束 ${doneSubs.length}` }
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => setSubagentFilter(chip.id)}
+                      className={cx(
+                        "ios-press h-6 px-2.5 rounded-full text-[11.5px] font-medium shrink-0",
+                        subagentFilter === chip.id
+                          ? "bg-[var(--ios-indigo)] text-white"
+                          : "bg-[var(--fill-3)] text-[var(--label-2)]"
                       )}
-                    </span>
-                  }
-                  subtitle={
-                    <span className="flex flex-col gap-0.5 min-w-0">
-                      <span className="font-mono truncate">
-                        {sa.typeName} · {sa.conversationId.slice(0, 8)}
-                      </span>
-                      {sa.latestActivity && (
-                        <span
-                          className={cx(
-                            "truncate",
-                            running ? "text-[var(--ios-indigo)] font-medium" : "text-[var(--label-2)]"
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {shownSubs.length === 0 ? (
+                <EmptyRow>当前筛选下暂无子代理</EmptyRow>
+              ) : (
+                shownSubs.map((sa) => {
+                  const running = Boolean(sa.running || sa.state.toUpperCase().includes("RUNNING"));
+                  const statusLabel = formatSubagentStateLabel(sa);
+                  return (
+                    <ListRow
+                      key={sa.conversationId}
+                      icon={
+                        running ? (
+                          <Loader2
+                            className="w-[18px] h-[18px] text-[var(--ios-green)] animate-spin"
+                            strokeWidth={2.2}
+                          />
+                        ) : (
+                          <Bot className={ITEM_ICON} strokeWidth={2} />
+                        )
+                      }
+                      iconBg="bg-transparent"
+                      title={
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="truncate">{sa.role}</span>
+                          {running && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--ios-green)] animate-pulse shrink-0" />
                           )}
-                        >
-                          {sa.latestActivity}
                         </span>
-                      )}
-                    </span>
-                  }
-                  accessory={
-                    <span className="flex items-center gap-1.5 shrink-0">
-                      <span
-                        className={cx(
-                          "h-[22px] px-2 inline-flex items-center rounded-full text-[11px] font-semibold",
-                          running
-                            ? "bg-[rgba(52,199,89,0.16)] text-[var(--ios-green)]"
-                            : "bg-[var(--fill-3)] text-[var(--label-2)]"
-                        )}
-                      >
-                        {statusLabel}
-                      </span>
-                      {sa.updatedAt && (
-                        <span className="ios-footnote text-[var(--label-2)] tabular-nums">
-                          {formatShortTime(sa.updatedAt)}
+                      }
+                      subtitle={
+                        <span className="flex flex-col gap-0.5 min-w-0">
+                          <span className="font-mono truncate">
+                            {sa.typeName} · {sa.conversationId.slice(0, 8)}
+                          </span>
+                          {sa.latestActivity && (
+                            <span
+                              className={cx(
+                                "truncate",
+                                running ? "text-[var(--ios-indigo)] font-medium" : "text-[var(--label-2)]"
+                              )}
+                            >
+                              {sa.latestActivity}
+                            </span>
+                          )}
                         </span>
-                      )}
-                    </span>
-                  }
-                  chevron
-                  onClick={() =>
-                    onOpenSubsessionTab?.(
-                      sa.conversationId,
-                      sa.role,
-                      "subagent",
-                      sa.typeName
-                    )
-                  }
-                />
-              );
-            })
-          ))}
+                      }
+                      accessory={
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          {running && client && activeDeviceId && deviceOnline && (
+                            <button
+                              type="button"
+                              disabled={stoppingSubId === sa.conversationId}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setStoppingSubId(sa.conversationId);
+                                void client
+                                  .call(
+                                    activeDeviceId,
+                                    "session.cancel",
+                                    { sessionId: sa.conversationId },
+                                    8_000
+                                  )
+                                  .then(() => {
+                                    onToast?.(`已发送停止指令：${sa.role}`);
+                                    void loadOverview(true);
+                                  })
+                                  .catch((err) => {
+                                    onToast?.(err instanceof Error ? err.message : "停止失败");
+                                  })
+                                  .finally(() => setStoppingSubId(null));
+                              }}
+                              className="ios-press h-[22px] px-2 rounded-full bg-[rgba(255,59,48,0.14)] text-[var(--ios-red)] text-[11px] font-semibold"
+                            >
+                              {stoppingSubId === sa.conversationId ? "停止中" : "停止"}
+                            </button>
+                          )}
+                          <span
+                            className={cx(
+                              "h-[22px] px-2 inline-flex items-center rounded-full text-[11px] font-semibold",
+                              running
+                                ? "bg-[rgba(52,199,89,0.16)] text-[var(--ios-green)]"
+                                : "bg-[var(--fill-3)] text-[var(--label-2)]"
+                            )}
+                          >
+                            {statusLabel}
+                          </span>
+                        </span>
+                      }
+                      chevron
+                      onClick={() =>
+                        onOpenSubsessionTab?.(
+                          sa.conversationId,
+                          sa.role,
+                          "subagent",
+                          sa.typeName
+                        )
+                      }
+                    />
+                  );
+                })
+              )}
+            </>
+          );
+        })()}
       </ListSection>
 
       {/* Side Questions */}
@@ -2147,6 +2221,7 @@ export function BottomInspectorDrawer({
   onRefreshFileTab,
   onSubmitArtifactFeedback,
   onSubmitAnnotations,
+  onAcceptAndCommit,
   isSideQuestionSession,
   resolvedArtifactStates,
   onOpenWorkspaceReview,
@@ -2675,6 +2750,7 @@ export function BottomInspectorDrawer({
           onOpenScreenTab={onOpenScreenTab}
           onOpenFileTab={onOpenFileTab}
           onOpenSubsessionTab={onOpenSubsessionTab}
+          onToast={onToast}
         />
       )}
 
@@ -2711,6 +2787,7 @@ export function BottomInspectorDrawer({
             onOpenFileTab={onOpenFileTab}
             onFetchFileLines={onFetchFileLines}
             onSubmitAnnotations={onSubmitAnnotations}
+            onAcceptAndCommit={onAcceptAndCommit}
           />
         </div>
       )}

@@ -79,13 +79,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="ios-latest"
-          TITLE="AgyLink iOS 原生灵动岛直刷版 (Latest IPA)"
+          TITLE="AgyLink iOS 原生灵动岛直刷版 v2.0 (Latest IPA)"
           cat <<'EOF' > /tmp/release-notes.md
-          ### AgyLink iOS 原生灵动岛直刷外壳
+          ### AgyLink iOS 原生外壳 v2.0
 
-          - **零底部确认抽屉**：直接调用苹果系统原生灵动岛面容识别，点开图标直接顶栏扫脸秒进，彻底跳过网页版通行密钥底部确认抽屉。
-          - **免重复重装更新**：内部画面实时加载您自建中继的最新线上界面，日常界面与功能迭代无需重新安装。
-          - **安装方式**：下载下方 `AgyLink-iOS.ipa`，使用 Windows / Mac 上的 **Sideloadly** 或手机端 **AltStore / SideStore** 用自己的 Apple ID 签名安装即可；如使用 Mac Xcode，也可下载 `AgyLink-iOS-Source.zip` 解压后打开工程直接连接手机运行。
+          - **灵动岛直刷秒进**：继续保留零底部确认抽屉的面容解锁体验。
+          - **通知栏直接批准 / 拒绝 / 回复**：支持在系统通知栏直接「允许一次」「拒绝」或输入替代指令回复，并同步锁屏隐私脱敏与角标数。
+          - **系统分享与文件打开**：支持从相册、文件、浏览器把图片、PDF 与文本直接投喂给 AgyLink 发起任务。
+          - **桌面长按快捷方式**：长按图标直达「新建对话」「语音下发任务」「自动化收件箱」。
+          - **免签侧载友好**：单应用目标架构，无额外扩展证书限制，继续支持免费 Apple ID（Sideloadly / AltStore / SideStore）一键签名安装。
           EOF
           sed -i '' 's/^          //' /tmp/release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then

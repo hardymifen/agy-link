@@ -1,6 +1,11 @@
 import { LinkRoute } from "./LinkRoute";
 import { useEffect, useState, type ReactNode } from "react";
-import type { DeviceInfo, ModelUsageReport, NotifierConfig } from "@agy-link/protocol";
+import type {
+  DeviceInfo,
+  InstalledPluginItem,
+  ModelUsageReport,
+  NotifierConfig
+} from "@agy-link/protocol";
 import {
   Activity,
   BarChart3,
@@ -72,6 +77,7 @@ import {
 } from "../utils/native-bridge";
 import {
   IOSNavBar,
+  IOSSheet,
   IOSSwitch,
   ListRow,
   ListSection,
@@ -233,6 +239,52 @@ export function DevicesView({
   const [testingPush, setTestingPush] = useState(false);
   /** The computer runs a version without system notifications: the section is left out. */
   const [pushMissingOnComputer, setPushMissingOnComputer] = useState(false);
+  const [pluginsOpen, setPluginsOpen] = useState(false);
+  const [plugins, setPlugins] = useState<InstalledPluginItem[]>([]);
+  const [loadingPlugins, setLoadingPlugins] = useState(false);
+  const [togglingPluginId, setTogglingPluginId] = useState<string | null>(null);
+
+  async function loadPlugins() {
+    if (!activeDevice || !activeOnline) return;
+    setLoadingPlugins(true);
+    try {
+      const res = await client.call<{ plugins: InstalledPluginItem[] }>(
+        activeDevice.deviceId,
+        "plugins.list",
+        {},
+        8_000
+      );
+      setPlugins(res.plugins ?? []);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      onToast(
+        /unknown rpc method/i.test(msg)
+          ? "电脑端版本过旧，请先更新电脑端后再管理插件"
+          : msg || "读取插件列表失败"
+      );
+    } finally {
+      setLoadingPlugins(false);
+    }
+  }
+
+  async function handleTogglePlugin(plugin: InstalledPluginItem) {
+    if (!activeDevice || !activeOnline) return;
+    setTogglingPluginId(plugin.id);
+    try {
+      const res = await client.call<{ plugins: InstalledPluginItem[] }>(
+        activeDevice.deviceId,
+        "plugins.toggle",
+        { pluginId: plugin.id, enabled: !plugin.enabled },
+        8_000
+      );
+      setPlugins(res.plugins ?? []);
+      onToast(plugin.enabled ? `已停用「${plugin.name}」` : `已启用「${plugin.name}」`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "切换插件状态失败");
+    } finally {
+      setTogglingPluginId(null);
+    }
+  }
 
   const activeOnline = activeDevice
     ? Boolean(presence[activeDevice.deviceId]?.online) &&
@@ -1343,6 +1395,24 @@ export function DevicesView({
         )}
 
         {/* ------------ App Version, Diagnostics & Update ------------ */}
+        {activeDevice && activeOnline && (
+          <ListSection
+            header="电脑端扩展"
+            footer="停用或启用插件前会二次确认，仅修改启停状态，不暴露任何密钥。"
+          >
+            <ListRow
+              icon={<ShieldCheck className={iconCls} strokeWidth={2} />}
+              iconBg="bg-[var(--ios-indigo)]"
+              title="电脑端插件与技能"
+              subtitle="查看已安装插件数量并按需启停"
+              chevron
+              onClick={() => {
+                setPluginsOpen(true);
+                void loadPlugins();
+              }}
+            />
+          </ListSection>
+        )}
         <ListSection header="应用更新与诊断">
           {pwaUpdate && (onApplyPwaUpdate || onCheckPwaUpdate) && (
             pwaUpdate.available ? (
@@ -1437,6 +1507,87 @@ export function DevicesView({
           )}
         </div>
       </div>
+
+      <IOSSheet
+        open={pluginsOpen}
+        onClose={() => setPluginsOpen(false)}
+        title="电脑端插件与技能"
+        grouped
+        maxHeight="80dvh"
+        left={<SheetTextButton onClick={() => setPluginsOpen(false)}>关闭</SheetTextButton>}
+      >
+        <div className="pt-2 pb-4">
+          {loadingPlugins && plugins.length === 0 ? (
+            <div className="py-10 text-center ios-footnote text-[var(--label-2)]">
+              正在读取电脑端插件…
+            </div>
+          ) : plugins.length === 0 ? (
+            <div className="py-10 text-center ios-footnote text-[var(--label-2)]">
+              当前电脑未发现已安装插件
+            </div>
+          ) : (
+            <ListSection
+              header={`已安装插件（${plugins.length}）`}
+              footer="启停后将在电脑端新会话中生效。"
+            >
+              {plugins.map((p) => {
+                const armed = confirm.isArmed(`plugin:${p.id}`);
+                return (
+                  <div key={p.id} className="ios-list-row px-4 py-3">
+                    <div className="ios-list-row-body flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="ios-callout font-semibold text-[var(--label)] truncate">
+                          {p.name}
+                          {p.version ? (
+                            <span className="ml-1.5 text-[11px] font-normal text-[var(--label-3)]">
+                              v{p.version}
+                            </span>
+                          ) : null}
+                        </div>
+                        {p.description && (
+                          <div className="ios-caption text-[var(--label-2)] line-clamp-2 mt-0.5">
+                            {p.description}
+                          </div>
+                        )}
+                        <div className="ios-caption text-[var(--label-3)] mt-0.5 tabular-nums">
+                          {p.skillCount} 项技能 · {p.agentCount} 个代理角色
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={togglingPluginId === p.id || !activeOnline}
+                        onClick={() =>
+                          confirm.trigger(`plugin:${p.id}`, () => {
+                            void handleTogglePlugin(p);
+                          })
+                        }
+                        className={cx(
+                          "ios-press shrink-0 h-8 px-3 rounded-full text-[12px] font-semibold transition-colors disabled:opacity-45",
+                          armed
+                            ? "bg-[var(--ios-orange)] text-white"
+                            : p.enabled
+                              ? "bg-[rgba(52,199,89,0.14)] text-[var(--ios-green)]"
+                              : "bg-[var(--fill-3)] text-[var(--label-2)]"
+                        )}
+                      >
+                        {togglingPluginId === p.id
+                          ? "处理中"
+                          : armed
+                            ? p.enabled
+                              ? "确认停用"
+                              : "确认启用"
+                            : p.enabled
+                              ? "已启用"
+                              : "已停用"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </ListSection>
+          )}
+        </div>
+      </IOSSheet>
     </div>
   );
 }

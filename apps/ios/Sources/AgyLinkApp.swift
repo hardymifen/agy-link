@@ -1,8 +1,68 @@
 import SwiftUI
 import UIKit
 
+@MainActor
+final class AgyLinkSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        AgyLinkAppDelegate.handleShortcutItem(shortcutItem)
+        completionHandler(true)
+    }
+}
+
+final class AgyLinkAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        Task { @MainActor in
+            NativeNotificationManager.shared.configure()
+            if let shortcut = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
+                Self.handleShortcutItem(shortcut)
+            }
+        }
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if let shortcut = options.shortcutItem {
+            Task { @MainActor in
+                Self.handleShortcutItem(shortcut)
+            }
+        }
+        let cfg = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        cfg.delegateClass = AgyLinkSceneDelegate.self
+        return cfg
+    }
+
+    @MainActor
+    static func handleShortcutItem(_ item: UIApplicationShortcutItem) {
+        let mapped: String
+        switch item.type {
+        case "com.agylink.shortcut.voice_task":
+            mapped = "voice_task"
+        case "com.agylink.shortcut.automations":
+            mapped = "automations"
+        default:
+            mapped = "new_chat"
+        }
+        NativeNotificationManager.shared.enqueueOrDispatch(
+            eventName: "agy:native-shortcut",
+            payload: ["type": "shortcut", "shortcut": mapped]
+        )
+    }
+}
+
 @main
 struct AgyLinkApp: App {
+    @UIApplicationDelegateAdaptor(AgyLinkAppDelegate.self) private var appDelegate
     @StateObject private var configStore = ServerConfigStore()
     @StateObject private var lockManager = NativeLockManager()
     @Environment(\.scenePhase) private var scenePhase

@@ -198,3 +198,82 @@ export function notifyNativeTopColor(hex: string): void {
     // ignore
   }
 }
+
+export interface NativeShortcutEvent {
+  type: "shortcut";
+  shortcut: "new_chat" | "voice_task" | "automations";
+}
+
+export interface NativeSharedPayloadEvent {
+  type: "shared";
+  text?: string;
+  url?: string;
+  fileName?: string;
+  mimeType?: string;
+  dataBase64?: string;
+}
+
+export interface NativeNotificationActionEvent {
+  type: "notification_action";
+  action: "APPROVE_ONCE" | "DENY" | "REPLY_TEXT" | "OPEN";
+  sessionId?: string;
+  deviceId?: string;
+  requestId?: string;
+  replyText?: string;
+}
+
+export type NativePendingEvent =
+  | NativeShortcutEvent
+  | NativeSharedPayloadEvent
+  | NativeNotificationActionEvent;
+
+export function syncNativeBadgeCount(count: number): void {
+  const safe = Math.max(0, Math.min(999, Math.floor(count)));
+  void callNativeBridge("setBadgeCount", { count: safe }, 3_000);
+}
+
+export function requestNativeNotificationPermission(): Promise<boolean> {
+  return callNativeBridge<{ ok?: boolean; granted?: boolean }>(
+    "requestNativeNotificationPermission",
+    {},
+    15_000
+  ).then((res) => Boolean(res?.granted));
+}
+
+export function postNativeNotification(input: {
+  title: string;
+  body: string;
+  sessionId?: string;
+  deviceId?: string;
+  requestId?: string;
+  category?: "AGY_APPROVAL" | "AGY_DONE";
+}): void {
+  void callNativeBridge("postNativeNotification", input, 4_000);
+}
+
+export async function consumePendingNativeEvents(): Promise<NativePendingEvent[]> {
+  if (!isNativeIOSApp()) return [];
+  const res = await callNativeBridge<{ events?: NativePendingEvent[] }>(
+    "consumePendingNativeEvents",
+    {},
+    4_000
+  );
+  return Array.isArray(res?.events) ? res.events : [];
+}
+
+export function subscribeNativeEvent<T>(
+  eventName:
+    | "agy:native-shortcut"
+    | "agy:native-shared-payload"
+    | "agy:native-notification-action",
+  listener: (detail: T) => void
+): () => void {
+  const w = getNativeWin();
+  if (!w || typeof w.addEventListener !== "function") return () => undefined;
+  const handler = (ev: Event) => {
+    const ce = ev as CustomEvent<T>;
+    if (ce?.detail) listener(ce.detail);
+  };
+  w.addEventListener(eventName, handler);
+  return () => w.removeEventListener(eventName, handler);
+}

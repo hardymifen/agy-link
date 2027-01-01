@@ -8,6 +8,7 @@ import type {
   WorkspaceDirBrowseResult,
   WorkspaceDirEntry,
   WorkspaceEntry,
+  WorkspaceGitCloneResult,
   WorkspaceRuleItem,
   WorkspaceSearchEntry,
   WorkspaceWorktreeItem
@@ -1248,5 +1249,90 @@ export class WorkspaceService {
       const msg = err instanceof Error ? err.message : String(err ?? "");
       throw new Error(`创建隔离工作区失败：${msg.slice(0, 160)}`);
     }
+  }
+
+  async gitCloneRepo(
+    parentDir: string,
+    repoUrl: string,
+    options?: { branch?: string; folderName?: string }
+  ): Promise<WorkspaceGitCloneResult> {
+    const allowedRoots = this.getAllowedRoots();
+    const safeParent = assertSafePath(parentDir, allowedRoots);
+    const url = repoUrl.trim();
+    if (!url || url.startsWith("-") || /\s/.test(url)) {
+      throw new Error("仓库地址格式不合法");
+    }
+    const isHttps = /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?\/[A-Za-z0-9._/@~-]+(?:\.git)?\/?$/.test(url);
+    const isSsh = /^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+(?:\.git)?$/.test(url);
+    if (!isHttps && !isSsh) {
+      throw new Error("出于安全限制，仅支持 HTTPS 或 SSH（git@...）格式的代码仓库地址");
+    }
+
+    let derivedName = (options?.folderName ?? "").trim();
+    if (!derivedName) {
+      const cleaned = url.replace(/\/+$/, "").replace(/\.git$/i, "");
+      const sepIdx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf(":"));
+      derivedName = sepIdx >= 0 ? cleaned.slice(sepIdx + 1) : "";
+    }
+    if (
+      !derivedName ||
+      derivedName === "." ||
+      derivedName === ".." ||
+      !/^[A-Za-z0-9._-]+$/.test(derivedName)
+    ) {
+      throw new Error("目标文件夹名称不合法（仅允许字母、数字、点、短横线与下划线）");
+    }
+
+    const branch = (options?.branch ?? "").trim();
+    if (
+      branch &&
+      (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch.startsWith("-") || branch.includes(".."))
+    ) {
+      throw new Error("分支名称格式不合法");
+    }
+
+    const targetPath = path.join(safeParent, derivedName);
+    assertSafePath(targetPath, allowedRoots);
+    if (fs.existsSync(targetPath)) {
+      throw new Error(`目标文件夹已存在：${derivedName}`);
+    }
+
+    const args = ["clone", "--depth", "1"];
+    if (branch) {
+      args.push("--branch", branch);
+    }
+    args.push("--", url, targetPath);
+
+    try {
+      await execFileAsync("git", args, {
+        cwd: safeParent,
+        timeout: 90_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/Authentication failed|Permission denied|could not read Username/i.test(msg)) {
+        throw new Error("仓库鉴权失败：请先在电脑端配置好访问权限或改用公开仓库地址");
+      }
+      throw new Error(`克隆仓库失败：${msg.slice(0, 180)}`);
+    }
+
+    let checkedOutBranch = branch || "main";
+    try {
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd: targetPath,
+        timeout: 5_000
+      });
+      const b = stdout.trim();
+      if (b) checkedOutBranch = b;
+    } catch {
+      // keep fallback
+    }
+
+    return {
+      path: fs.realpathSync(targetPath),
+      repoName: derivedName,
+      branch: checkedOutBranch
+    };
   }
 }

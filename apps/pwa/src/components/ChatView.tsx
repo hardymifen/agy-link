@@ -334,6 +334,12 @@ interface ChatViewProps {
     images: PromptImage[],
     attachments?: PromptFileAttachment[]
   ) => void;
+  onSteerPrompt?: (
+    text: string,
+    images: PromptImage[],
+    attachments?: PromptFileAttachment[]
+  ) => Promise<boolean | void>;
+  onSteerQueuedPrompt?: (id: string) => Promise<void>;
   onUpdateQueuedPrompt?: (id: string, text: string) => void;
   onPushQueuedPrompt?: (id: string) => Promise<void>;
   onRemoveQueuedPrompt?: (id: string) => void;
@@ -351,6 +357,15 @@ interface ChatViewProps {
   onResumeBrainSession: () => Promise<void>;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
   onOpenLocalPreview?: (url: string) => void;
+  onOpenHistorySession?: (sessionIdPrefix: string) => void;
+  onOpenBestOfN?: () => void;
+  bestOfNGroup?: {
+    id: string;
+    prompt: string;
+    variants: Array<{ sessionId: string; label: string; branch: string; hint?: string }>;
+  } | null;
+  onSelectBestOfNVariant?: (sessionId: string) => void;
+  onAdoptBestOfNVariant?: (sessionId: string, label: string, branch: string) => void;
   onOpenTurnReview?: (
     messageId: string,
     label: string,
@@ -617,6 +632,8 @@ export function ChatView({
   queuePaused = false,
   pushingQueueId = null,
   onEnqueuePrompt,
+  onSteerPrompt,
+  onSteerQueuedPrompt,
   onUpdateQueuedPrompt,
   onPushQueuedPrompt,
   onRemoveQueuedPrompt,
@@ -630,6 +647,11 @@ export function ChatView({
   onResumeBrainSession,
   onOpenFile,
   onOpenLocalPreview,
+  onOpenHistorySession,
+  onOpenBestOfN,
+  bestOfNGroup = null,
+  onSelectBestOfNVariant,
+  onAdoptBestOfNVariant,
   onOpenTurnReview,
   onOpenOverviewTab,
   onOpenSubsessionTab,
@@ -2554,6 +2576,45 @@ export function ChatView({
           </div>
         )}
 
+      {/* Best-of-N parallel variant switcher */}
+      {bestOfNGroup && bestOfNGroup.variants.length > 1 && (
+        <div className="ios-hairline-b px-3 py-1.5 bg-[var(--bg-grouped-2)] flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
+          <span className="ios-caption font-semibold text-[var(--ios-indigo)] shrink-0 mr-0.5">
+            多方案
+          </span>
+          {bestOfNGroup.variants.map((v) => {
+            const isCur = v.sessionId === activeSession?.sessionId;
+            return (
+              <button
+                key={v.sessionId}
+                type="button"
+                onClick={() => onSelectBestOfNVariant?.(v.sessionId)}
+                className={`ios-press shrink-0 h-7 px-2.5 rounded-full text-[12px] font-medium transition-colors ${
+                  isCur
+                    ? "bg-[var(--ios-indigo)] text-white"
+                    : "bg-[var(--fill-3)] text-[var(--label)]"
+                }`}
+              >
+                {v.label}
+              </button>
+            );
+          })}
+          {activeSession && onAdoptBestOfNVariant && (() => {
+            const cur = bestOfNGroup.variants.find((v) => v.sessionId === activeSession.sessionId);
+            if (!cur) return null;
+            return (
+              <button
+                type="button"
+                onClick={() => onAdoptBestOfNVariant(cur.sessionId, cur.label, cur.branch)}
+                className="ios-press ml-auto shrink-0 h-7 px-2.5 rounded-full bg-[rgba(52,199,89,0.16)] text-[var(--ios-green)] text-[12px] font-semibold"
+              >
+                采纳此方案
+              </button>
+            );
+          })()}
+        </div>
+      )}
+
       {/* Side-question return banner */}
       {parentSessionReturn && onReturnToParentSession && (
         <div className="ios-hairline-b px-4 py-2 bg-[var(--bg-system)] flex items-center justify-between gap-3 shrink-0">
@@ -3266,6 +3327,7 @@ export function ChatView({
                         isStreaming={isActivelyGenerating}
                         onOpenFile={onOpenFile}
                         onOpenLocalPreview={onOpenLocalPreview}
+                        onOpenHistorySession={onOpenHistorySession}
                         onRevealProgress={() => {
                           const el = scrollRef.current;
                           if (el && isNearBottomRef.current) {
@@ -3278,6 +3340,7 @@ export function ChatView({
                         content={assistantProse}
                         onOpenFile={onOpenFile}
                         onOpenLocalPreview={onOpenLocalPreview}
+                        onOpenHistorySession={onOpenHistorySession}
                       />
                     )}
                   </div>
@@ -3810,6 +3873,17 @@ export function ChatView({
                                 )}
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
+                                {running && onSteerQueuedPrompt && (
+                                  <button
+                                    type="button"
+                                    disabled={deviceOffline || isPushing}
+                                    onClick={() => void onSteerQueuedPrompt(qItem.id)}
+                                    title="中断当前方向并立刻按此消息纠偏"
+                                    className="ios-press h-7 px-2.5 rounded-full bg-[rgba(255,149,0,0.16)] text-[var(--ios-orange)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                                  >
+                                    纠偏
+                                  </button>
+                                )}
                                 {onPushQueuedPrompt && (
                                   <button
                                     type="button"
@@ -4342,7 +4416,7 @@ export function ChatView({
                   }}
                   className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[18px] ios-menu-glass p-3 overflow-y-auto overscroll-contain ring-[0.5px] ring-inset ring-[var(--separator)]"
                 >
-                  <div className="grid grid-cols-5 gap-1.5">
+                  <div className={`grid gap-1.5 ${onOpenBestOfN ? "grid-cols-6" : "grid-cols-5"}`}>
                     {(
                       [
                         {
@@ -4383,6 +4457,18 @@ export function ChatView({
                             setMentionOpen(false);
                           }
                         },
+                        ...(onOpenBestOfN
+                          ? [
+                              {
+                                key: "bestofn",
+                                label: "多方案",
+                                icon: <GitBranch className="w-[22px] h-[22px]" strokeWidth={1.9} />,
+                                bg: "#5856d6",
+                                disabled: deviceOffline,
+                                run: () => onOpenBestOfN()
+                              }
+                            ]
+                          : []),
                         {
                           key: "voice",
                           label: voiceState === "recording" ? "完成录音" : "语音输入",
@@ -5106,15 +5192,40 @@ export function ChatView({
                       </button>
                     )}
                     {running ? (
-                      <button
-                        type="button"
-                        onClick={() => void onCancelTurn()}
-                        title="中途打断"
-                        aria-label="中途打断"
-                        className="ios-press w-11 h-11 rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
-                      >
-                        <Square className="w-3.5 h-3.5" fill="currentColor" strokeWidth={0} />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {onSteerPrompt && (text.trim() || images.length > 0 || attachments.length > 0) && (
+                          <button
+                            type="button"
+                            disabled={deviceOffline}
+                            onClick={() => {
+                              const draftText = text;
+                              const draftImgs = images;
+                              const draftAtts = attachments.length > 0 ? attachments : undefined;
+                              void onSteerPrompt(draftText, draftImgs, draftAtts).then((ok) => {
+                                if (ok !== false) {
+                                  setText("");
+                                  setImages([]);
+                                  setAttachments([]);
+                                  clearComposerDraft(activeContextKey);
+                                }
+                              });
+                            }}
+                            title="不中断思路，立刻按当前输入纠偏"
+                            className="ios-press h-11 px-3 rounded-full bg-[rgba(255,149,0,0.18)] text-[var(--ios-orange)] text-[12.5px] font-semibold inline-flex items-center whitespace-nowrap disabled:opacity-45"
+                          >
+                            立刻纠偏
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void onCancelTurn()}
+                          title="中途打断"
+                          aria-label="中途打断"
+                          className="ios-press w-11 h-11 rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
+                        >
+                          <Square className="w-3.5 h-3.5" fill="currentColor" strokeWidth={0} />
+                        </button>
+                      </div>
                     ) : primaryAction ? null : (
                       <button
                         type="button"

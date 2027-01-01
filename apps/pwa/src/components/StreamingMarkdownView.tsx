@@ -9,6 +9,7 @@ interface StreamingMarkdownViewProps {
   isStreaming: boolean;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
   onOpenLocalPreview?: (url: string) => void;
+  onOpenHistorySession?: (sessionIdPrefix: string) => void;
   onRevealProgress?: () => void;
 }
 
@@ -28,6 +29,7 @@ export function StreamingMarkdownView({
   isStreaming,
   onOpenFile,
   onOpenLocalPreview,
+  onOpenHistorySession,
   onRevealProgress
 }: StreamingMarkdownViewProps) {
   const shouldAnimate = animateFromLen !== null && animateFromLen !== undefined;
@@ -129,6 +131,7 @@ export function StreamingMarkdownView({
               isStreaming={(isStreaming || isAnimating) && i === pieces.length - 1}
               onOpenFile={onOpenFile}
               onOpenLocalPreview={onOpenLocalPreview}
+              onOpenHistorySession={onOpenHistorySession}
             />
           ))}
         </div>

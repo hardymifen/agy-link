@@ -181,11 +181,17 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
   });
 
   const rawHtml = md.parse(content || "") as string;
-  return DOMPurify.sanitize(rawHtml, {
+  const linkedHistoryHtml = rawHtml.replace(
+    /\[历史对话:\s*([^\]()]+?)\s*\(([A-Za-z0-9_-]{6,16})\)\]/g,
+    (_m, title: string, idPrefix: string) =>
+      `<button type="button" data-history-session="${escapeAttr(idPrefix)}" class="inline-flex items-center gap-1 px-1.5 py-0.5 mx-0.5 rounded-[6px] bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[12.5px] font-medium align-baseline cursor-pointer">💬 ${escapeAttr(title.trim())}</button>`
+  );
+  return DOMPurify.sanitize(linkedHistoryHtml, {
     ADD_TAGS: ["button"],
     ADD_ATTR: [
       "data-local-file",
       "data-local-preview-url",
+      "data-history-session",
       "data-line-range",
       "data-copy-code",
       "data-mermaid-block",
@@ -207,6 +213,7 @@ interface MarkdownViewProps {
   isStreaming?: boolean;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
   onOpenLocalPreview?: (url: string) => void;
+  onOpenHistorySession?: (sessionIdPrefix: string) => void;
 }
 
 interface MermaidDialogState {
@@ -363,7 +370,8 @@ function MarkdownViewImpl({
   baseFilePath,
   isStreaming = false,
   onOpenFile,
-  onOpenLocalPreview
+  onOpenLocalPreview,
+  onOpenHistorySession
 }: MarkdownViewProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [isDark, setIsDark] = useState<boolean>(() =>
@@ -503,6 +511,14 @@ function MarkdownViewImpl({
           copyBtn.textContent = "复制";
         }, 1200);
       })();
+      return;
+    }
+    const historyBtn = target?.closest("button[data-history-session]") as HTMLButtonElement | null;
+    if (historyBtn && onOpenHistorySession) {
+      e.preventDefault();
+      e.stopPropagation();
+      const sidPrefix = historyBtn.dataset.historySession;
+      if (sidPrefix) onOpenHistorySession(sidPrefix);
       return;
     }
     const previewAnchor = target?.closest("a[data-local-preview-url]") as HTMLAnchorElement | null;

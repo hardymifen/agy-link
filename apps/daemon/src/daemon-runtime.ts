@@ -94,6 +94,8 @@ import { redactNotification } from "@agy-link/protocol";
 import { WebPushService } from "./web-push.js";
 import { captureDesktopScreen, interactDesktopScreen } from "./screen-capture.js";
 import { fetchLocalPreview } from "./local-preview.js";
+import { AutomationManager } from "./automations.js";
+import { listInstalledPlugins, toggleInstalledPlugin } from "./plugins-manager.js";
 import { scanInstalledSkills } from "./skills-scanner.js";
 import { WorkspaceService, normalizeLocalFilePath } from "./workspace.js";
 import { AudioTranscriber } from "./audio-transcriber.js";
@@ -104,6 +106,7 @@ const execFileAsync = promisify(execFile);
 const DAEMON_RECONNECT_DELAYS_MS = [250, 600, 1400, 3000];
 const RPC_DEDUP_METHODS = new Set([
   "session.prompt",
+  "session.steer",
   "session.btw",
   "session.create",
   "session.delete",
@@ -985,6 +988,7 @@ export class DaemonRuntime {
   >();
   private warnedLegacyClients = new Set<string>();
   private webPush!: WebPushService;
+  private automations!: AutomationManager;
   /** When each phone last said its app is on screen (absent: in the background or unknown). */
   private clientForegroundAt = new Map<string, number>();
   /** Pairing keys of removed phones, only ever used to seal the "you were removed" notice. */
@@ -1021,6 +1025,70 @@ export class DaemonRuntime {
       () => this.config.notifier,
       (msg) => this.sendWebPushAlert(msg)
     );
+    this.automations = new AutomationManager({
+      filePath: path.join(this.homeDir, "automations.json"),
+      executor: async ({ cwd, prompt, automationName }) => {
+        const safeCwd = cwd || this.config.defaultCwd;
+        const codexStatus = this.codexBridge.detectStatus(false);
+        if (codexStatus.available) {
+          const sid = `auto-${crypto.randomUUID().slice(0, 12)}`;
+          const res = await this.codexBridge.runTurn({
+            sessionId: sid,
+            cwd: safeCwd,
+            prompt,
+            thoughtLevel: "medium",
+            execPolicy: "ask",
+            hooks: {
+              onSessionEvent: () => undefined
+            }
+          });
+          return {
+            sessionId: sid,
+            summary: res.assistantText || `${automationName} 已执行完成`
+          };
+        }
+        if (this.disableAcp) {
+          throw new Error("当前后台未启用可执行代理通道");
+        }
+        const bridge = this.getAcpBridge("antigravity");
+        const created = await bridge.createSession(safeCwd);
+        this.metaStore.update(created.sessionId, {
+          customTitle: `[巡检] ${automationName}`,
+          projectName: path.basename(safeCwd),
+          projectPath: safeCwd,
+          lastViewedAt: new Date().toISOString()
+        });
+        await bridge.sendPrompt(created.sessionId, { text: prompt, cwd: safeCwd });
+        let summary = `${automationName} 已完成，可点击会话查看详细结果。`;
+        try {
+          const items = this.brainWatcher.readTranscript(created.sessionId, 5).items;
+          const lastAssistant = [...items]
+            .reverse()
+            .find((it) => it.role === "assistant" && it.content.trim());
+          if (lastAssistant) summary = lastAssistant.content.trim();
+        } catch {
+          // keep default summary
+        }
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        return { sessionId: created.sessionId, summary };
+      },
+      onRunFinished: (run) => {
+        void this.broadcastEvent("automation.updated", {
+          runId: run.id,
+          automationId: run.automationId,
+          status: run.status
+        });
+        void this.sendWebPushAlert({
+          event: run.status === "error" ? "error" : "done",
+          title: run.status === "error" ? `巡检失败：${run.automationName}` : `巡检完成：${run.automationName}`,
+          body: run.summary.slice(0, 120),
+          sessionId: run.sessionId
+        });
+      }
+    });
+    if (!options.disableAcp) {
+      this.automations.start();
+    }
     this.brainWatcher = new BrainWatcher();
     this.desktopBridge = new DesktopBridgeClient(this.homeDir);
     this.workspace = new WorkspaceService(() => {
@@ -1525,6 +1593,7 @@ export class DaemonRuntime {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.automations?.stop();
     if (this.desktopSyncTimer) {
       clearInterval(this.desktopSyncTimer);
       this.desktopSyncTimer = null;
@@ -5689,6 +5758,158 @@ export class DaemonRuntime {
           projectId: proj.projectId,
           projectName: proj.projectName
         };
+      }
+
+      case "workspace.gitClone": {
+        const parentDir = decodeCwd(String(params.parentDir ?? this.config.defaultCwd));
+        const repoUrl = String(params.repoUrl ?? "").trim();
+        const branch = typeof params.branch === "string" ? params.branch.trim() : undefined;
+        const folderName =
+          typeof params.folderName === "string" ? params.folderName.trim() : undefined;
+        const cloned = await this.workspace.gitCloneRepo(parentDir, repoUrl, {
+          branch,
+          folderName
+        });
+        const proj = this.brainWatcher.registerProjectConfig(cloned.path, cloned.repoName);
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        return {
+          ...cloned,
+          projectId: proj.projectId,
+          projectName: proj.projectName
+        };
+      }
+
+      case "automation.list":
+        return this.automations.list();
+
+      case "automation.save": {
+        const saved = this.automations.save({
+          id: typeof params.id === "string" ? params.id : undefined,
+          name: String(params.name ?? ""),
+          prompt: String(params.prompt ?? ""),
+          cwd: decodeCwd(String(params.cwd ?? this.config.defaultCwd)),
+          scheduleKind: params.scheduleKind === "daily" ? "daily" : "interval",
+          intervalMinutes:
+            typeof params.intervalMinutes === "number" ? params.intervalMinutes : undefined,
+          dailyTime: typeof params.dailyTime === "string" ? params.dailyTime : undefined,
+          enabled: typeof params.enabled === "boolean" ? params.enabled : true
+        });
+        void this.broadcastEvent("automation.updated", { automationId: saved.id });
+        return { task: saved, ...this.automations.list() };
+      }
+
+      case "automation.toggle": {
+        const task = this.automations.toggle(String(params.id ?? ""), Boolean(params.enabled));
+        void this.broadcastEvent("automation.updated", { automationId: task.id });
+        return { task, ...this.automations.list() };
+      }
+
+      case "automation.delete": {
+        const deleted = this.automations.remove(String(params.id ?? ""));
+        void this.broadcastEvent("automation.updated", {});
+        return { deleted, ...this.automations.list() };
+      }
+
+      case "automation.runNow": {
+        const run = await this.automations.runNow(String(params.id ?? ""));
+        return { run, ...this.automations.list() };
+      }
+
+      case "automation.markRun": {
+        const run = this.automations.markRun(String(params.runId ?? ""), {
+          read: typeof params.read === "boolean" ? params.read : undefined,
+          accepted: typeof params.accepted === "boolean" ? params.accepted : undefined
+        });
+        return { run, ...this.automations.list() };
+      }
+
+      case "automation.markAllRead": {
+        this.automations.markAllRead();
+        return this.automations.list();
+      }
+
+      case "plugins.list":
+        return { plugins: listInstalledPlugins() };
+
+      case "plugins.toggle": {
+        const plugin = toggleInstalledPlugin(
+          String(params.pluginId ?? ""),
+          Boolean(params.enabled)
+        );
+        return { plugin, plugins: listInstalledPlugins() };
+      }
+
+      case "session.steer": {
+        const sessionId = String(params.sessionId ?? "");
+        const rawText = String(params.text ?? "");
+        const images = (params.images ?? []) as PromptImage[];
+        const attachments = (params.attachments ?? []) as PromptFileAttachment[];
+        const cwd = typeof params.cwd === "string" ? params.cwd : this.config.defaultCwd;
+        if (!sessionId || (!rawText.trim() && images.length === 0 && attachments.length === 0)) {
+          return { steered: false, reason: "缺少纠偏指令内容" };
+        }
+        if (this.desktopRunningSessions.has(sessionId)) {
+          return {
+            steered: false,
+            via: "desktop",
+            reason: "桌面客户端运行中，请先在电脑端停止后再纠偏"
+          };
+        }
+        if (
+          UUID_RE.test(sessionId) &&
+          this.resolveSessionAppDataDir(sessionId) === "antigravity" &&
+          (await this.desktopBridge.isAvailable())
+        ) {
+          try {
+            const st = await this.desktopBridge.getConversationState(sessionId);
+            const upper = (st.runState ?? "").toUpperCase();
+            if (st.exists && (upper.includes("RUNNING") || upper.includes("CANCELLING"))) {
+              return {
+                steered: false,
+                via: "desktop",
+                reason: "桌面客户端运行中，请先在电脑端停止后再纠偏"
+              };
+            }
+          } catch {
+            // proceed
+          }
+        }
+        let via: "codex" | "acp" = "acp";
+        if (this.codexBridge.cancelSession(sessionId)) {
+          via = "codex";
+        } else {
+          await this.resolveSessionBridge(sessionId).cancelSession(sessionId).catch(() => undefined);
+        }
+        const deadline = Date.now() + 1500;
+        while (this.isSessionActivelyRunning(sessionId) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        this.inFlightPrompts.delete(sessionId);
+        const docUploadDir = path.join(
+          this.brainWatcher.getBrainDir(),
+          UUID_RE.test(sessionId) ? path.basename(sessionId) : "shared-uploads",
+          ".user_uploaded"
+        );
+        const { promptText: text, displayText } = formatPromptWithAttachments(
+          rawText,
+          attachments,
+          { uploadDir: docUploadDir }
+        );
+        this.inFlightPrompts.add(sessionId);
+        try {
+          void this.sendPromptSmart(sessionId, {
+            text,
+            displayText,
+            images,
+            cwd
+          }).finally(() => {
+            this.inFlightPrompts.delete(sessionId);
+          });
+          return { steered: true, via };
+        } catch (err) {
+          this.inFlightPrompts.delete(sessionId);
+          throw err;
+        }
       }
 
       case "local.preview.fetch": {

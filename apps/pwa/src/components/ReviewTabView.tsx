@@ -40,6 +40,7 @@ interface ReviewTabViewProps {
     filePath: string
   ) => Promise<{ lines: string[]; truncated: boolean } | null>;
   onSubmitAnnotations?: (annotations: ReviewAnnotation[], summary: string) => Promise<void>;
+  onAcceptAndCommit?: (commitMessage: string, push: boolean) => Promise<void>;
 }
 
 interface GapWindow {
@@ -98,7 +99,8 @@ export function ReviewTabView({
   onRefreshGitDiff,
   onOpenFileTab,
   onFetchFileLines,
-  onSubmitAnnotations
+  onSubmitAnnotations,
+  onAcceptAndCommit
 }: ReviewTabViewProps) {
   const files = turnFilter ? turnFilter.files : gitDiffFiles;
   const uniqueAnnotationFiles = useMemo(() => {
@@ -123,6 +125,10 @@ export function ReviewTabView({
   const [annotationFile, setAnnotationFile] = useState("");
   const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
   const [submittingAnnotations, setSubmittingAnnotations] = useState(false);
+  const [commitOpen, setCommitOpen] = useState(false);
+  const [commitMessage, setCommitMessage] = useState("");
+  const [commitPush, setCommitPush] = useState(true);
+  const [submittingCommit, setSubmittingCommit] = useState(false);
 
   const toolbarRef = useRef<HTMLDivElement>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -464,6 +470,20 @@ export function ReviewTabView({
         </div>
 
         <div className="flex items-center shrink-0">
+          {onAcceptAndCommit && files.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setCommitOpen((v) => !v);
+                setMenuOpen(false);
+                setJumpOpen(false);
+              }}
+              className="ios-press h-8 px-2.5 mr-1 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[12px] font-semibold inline-flex items-center gap-1"
+            >
+              <Check className="w-3.5 h-3.5" strokeWidth={2.5} />
+              验收提交
+            </button>
+          )}
           {!turnFilter && (
             <button
               type="button"
@@ -624,6 +644,61 @@ export function ReviewTabView({
               <span className="ios-body text-[var(--label)]">全部折叠</span>
               <ChevronsDownUp className="w-[18px] h-[18px] text-[var(--label)]" />
             </button>
+          </div>
+        )}
+
+        {commitOpen && onAcceptAndCommit && (
+          <div
+            style={{ transformOrigin: "top right" }}
+            className="ios-menu-glass ios-anim-pop absolute right-2 top-[46px] z-30 w-[300px] max-w-[calc(100vw-16px)] rounded-[14px] p-3 space-y-2.5 shadow-xl"
+          >
+            <div className="text-[13.5px] font-semibold text-[var(--label)]">
+              验收当前改动并让代理提交
+            </div>
+            <input
+              type="text"
+              value={commitMessage}
+              onChange={(e) => setCommitMessage(e.target.value)}
+              placeholder="提交说明（可选，留空由代理概括）"
+              className="w-full h-9 px-3 rounded-[9px] bg-[var(--fill-3)] text-[13px] text-[var(--label)] outline-none"
+            />
+            <label className="flex items-center justify-between text-[12.5px] text-[var(--label-2)] cursor-pointer">
+              <span>同时推送到远程仓库</span>
+              <input
+                type="checkbox"
+                checked={commitPush}
+                onChange={(e) => setCommitPush(e.target.checked)}
+                className="w-4 h-4 accent-[var(--ios-blue)]"
+              />
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={submittingCommit}
+                onClick={() => setCommitOpen(false)}
+                className="ios-press h-8 px-3 rounded-full bg-[var(--fill-3)] text-[var(--label)] text-[12.5px]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={submittingCommit}
+                onClick={() => {
+                  setSubmittingCommit(true);
+                  void onAcceptAndCommit(commitMessage.trim(), commitPush)
+                    .then(() => {
+                      setCommitOpen(false);
+                      setCommitMessage("");
+                    })
+                    .catch(() => undefined)
+                    .finally(() => setSubmittingCommit(false));
+                }}
+                className="ios-press h-8 px-3.5 rounded-full bg-[var(--ios-blue)] text-white text-[12.5px] font-semibold inline-flex items-center gap-1 disabled:opacity-45"
+              >
+                {submittingCommit && <RefreshCw className="w-3 h-3 animate-spin" />}
+                确认发送
+              </button>
+            </div>
           </div>
         )}
 

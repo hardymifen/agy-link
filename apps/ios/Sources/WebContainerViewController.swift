@@ -127,6 +127,9 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
 
         setupErrorOverlay()
         installBootstrapUserScript()
+        NativeNotificationManager.shared.setEventListener { [weak self] eventName, payload in
+            self?.dispatchNativeEvent(eventName: eventName, payload: payload)
+        }
         loadTargetURL(launchURL)
     }
 
@@ -180,10 +183,13 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
             var key = loc.protocol.toLowerCase() + '//' + loc.hostname.toLowerCase() + ':' + port;
             if (key !== \(Self.jsStringLiteral(trustedKey))) return;
             window.__AGY_NATIVE_IOS__ = {
-              version: "1.0",
+              version: "2.0",
               biometricSupported: \(supported),
               biometricEnabled: \(enabled),
-              relockMinutes: \(relock)
+              relockMinutes: \(relock),
+              supportsNativeNotifications: true,
+              supportsShareIntake: true,
+              supportsQuickActions: true
             };
           } catch (e) {}
         })();
@@ -281,11 +287,46 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
                 }
                 resolveBridgeCall(reqId: reqId, payload: payload)
             }
+        case "setBadgeCount":
+            let count = (dict["count"] as? Int) ?? (dict["count"] as? NSNumber)?.intValue ?? 0
+            NativeNotificationManager.shared.setBadgeCount(count)
+            resolveBridgeCall(reqId: reqId, payload: ["ok": true, "count": count])
+        case "requestNativeNotificationPermission":
+            Task { @MainActor in
+                let granted = await NativeNotificationManager.shared.requestPermission()
+                resolveBridgeCall(reqId: reqId, payload: ["ok": true, "granted": granted])
+            }
+        case "postNativeNotification":
+            let title = (dict["title"] as? String) ?? "AgyLink"
+            let body = (dict["body"] as? String) ?? ""
+            let category = (dict["category"] as? String) ?? NativeNotificationManager.doneCategoryId
+            NativeNotificationManager.shared.postNotification(
+                title: title,
+                body: body,
+                category: category,
+                sessionId: dict["sessionId"] as? String,
+                deviceId: dict["deviceId"] as? String,
+                requestId: dict["requestId"] as? String
+            )
+            resolveBridgeCall(reqId: reqId, payload: ["ok": true])
+        case "consumePendingNativeEvents":
+            let events = NativeNotificationManager.shared.drainPendingEvents()
+            resolveBridgeCall(reqId: reqId, payload: ["ok": true, "events": events])
         default:
             if let reqId {
                 resolveBridgeCall(reqId: reqId, payload: ["ok": false, "error": "Unsupported action"])
             }
         }
+    }
+
+    private func dispatchNativeEvent(eventName: String, payload: [String: Any]) {
+        guard isCurrentWebViewOnTrustedOrigin(),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let js = "window.dispatchEvent(new CustomEvent(\(Self.jsStringLiteral(eventName)), { detail: \(jsonStr) }));"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func resolveBridgeCall(reqId: String?, payload: [String: Any]) {

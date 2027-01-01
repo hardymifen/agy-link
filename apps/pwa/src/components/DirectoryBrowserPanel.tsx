@@ -44,6 +44,12 @@ export function DirectoryBrowserPanel({
   const [creatingWt, setCreatingWt] = useState(false);
   const [switchingBranch, setSwitchingBranch] = useState(false);
 
+  const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneUrl, setCloneUrl] = useState("");
+  const [cloneBranch, setCloneBranch] = useState("");
+  const [cloneFolder, setCloneFolder] = useState("");
+  const [cloningRepo, setCloningRepo] = useState(false);
+
   async function loadDir(target: string, hidden = showHidden) {
     if (!client || !activeDeviceId || !deviceOnline) return;
     setLoading(true);
@@ -143,6 +149,41 @@ export function DirectoryBrowserPanel({
     }
   }
 
+  async function handleCloneRepo() {
+    if (!client || !activeDeviceId || !cloneUrl.trim() || cloningRepo) return;
+    setCloningRepo(true);
+    setError(null);
+    try {
+      const res = await client.call<{
+        path: string;
+        repoName: string;
+        branch: string;
+        projectId?: string;
+        projectName?: string;
+      }>(
+        activeDeviceId,
+        "workspace.gitClone",
+        {
+          parentDir: curPath,
+          repoUrl: cloneUrl.trim(),
+          branch: cloneBranch.trim() || undefined,
+          folderName: cloneFolder.trim() || undefined
+        },
+        95_000
+      );
+      onToast?.(`已克隆仓库：${res.repoName}`);
+      setCloneOpen(false);
+      setCloneUrl("");
+      setCloneBranch("");
+      setCloneFolder("");
+      await onSelectDirectory(res.path, res.projectId, res.projectName);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "克隆仓库失败");
+    } finally {
+      setCloningRepo(false);
+    }
+  }
+
   return (
     <div className="space-y-3 pb-2">
       {/* Path + Quick Actions */}
@@ -173,12 +214,70 @@ export function DirectoryBrowserPanel({
             size="sm"
             variant="gray"
             disabled={loading}
-            onClick={() => setMkdirOpen((v) => !v)}
+            onClick={() => {
+              setMkdirOpen((v) => !v);
+              setCloneOpen(false);
+            }}
           >
             <FolderPlus className="w-3.5 h-3.5" />
             新建文件夹
           </IOSButton>
+          <IOSButton
+            size="sm"
+            variant="gray"
+            disabled={loading}
+            onClick={() => {
+              setCloneOpen((v) => !v);
+              setMkdirOpen(false);
+            }}
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            克隆仓库
+          </IOSButton>
         </div>
+
+        {cloneOpen && (
+          <div className="rounded-[12px] bg-[var(--bg-grouped-2)] p-3 ring-[0.5px] ring-inset ring-[var(--separator)] space-y-2">
+            <input
+              value={cloneUrl}
+              onChange={(e) => setCloneUrl(e.target.value)}
+              placeholder="HTTPS 或 SSH 仓库地址（如 https://github.com/org/repo.git）"
+              className="w-full h-9 rounded-[10px] bg-[var(--fill-3)] px-3 text-[13px] text-[var(--label)] outline-none"
+            />
+            <div className="flex items-center gap-2">
+              <input
+                value={cloneBranch}
+                onChange={(e) => setCloneBranch(e.target.value)}
+                placeholder="分支（可选）"
+                className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--fill-3)] px-3 text-[13px] text-[var(--label)] outline-none"
+              />
+              <input
+                value={cloneFolder}
+                onChange={(e) => setCloneFolder(e.target.value)}
+                placeholder="文件夹名（可选）"
+                className="flex-1 min-w-0 h-9 rounded-[10px] bg-[var(--fill-3)] px-3 text-[13px] text-[var(--label)] outline-none"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <IOSButton
+                size="sm"
+                variant="gray"
+                disabled={cloningRepo}
+                onClick={() => setCloneOpen(false)}
+              >
+                取消
+              </IOSButton>
+              <IOSButton
+                size="sm"
+                variant="filled"
+                disabled={!cloneUrl.trim() || cloningRepo}
+                onClick={() => void handleCloneRepo()}
+              >
+                {cloningRepo ? "克隆中…" : "克隆并打开"}
+              </IOSButton>
+            </div>
+          </div>
+        )}
 
         {mkdirOpen && (
           <div className="flex items-center gap-2">

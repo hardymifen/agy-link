@@ -44,12 +44,55 @@ final class ServerConfigStore: ObservableObject {
         reloadToken &+= 1
     }
 
-    /// Handles `agylink://connect?url=...` deep links safely.
+    /// Handles `agylink://` deep links and `file://` share/open-in documents safely.
     /// If a different server origin is already configured, asks the user for explicit confirmation
     /// before switching servers so untrusted links cannot silently hijack the shell.
     func handleIncomingURL(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased(), scheme == "agylink" else { return }
-        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        guard let scheme = url.scheme?.lowercased() else { return }
+
+        if scheme == "file" {
+            handleIncomingFileURL(url)
+            return
+        }
+
+        guard scheme == "agylink" else { return }
+        let host = url.host?.lowercased() ?? ""
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+
+        if host == "share" {
+            var payload: [String: Any] = ["type": "shared"]
+            if let text = comps?.queryItems?.first(where: { $0.name == "text" })?.value, !text.isEmpty {
+                payload["text"] = text
+            }
+            if let sharedUrl = comps?.queryItems?.first(where: { $0.name == "url" })?.value, !sharedUrl.isEmpty {
+                payload["url"] = sharedUrl
+            }
+            NativeNotificationManager.shared.enqueueOrDispatch(
+                eventName: "agy:native-shared-payload",
+                payload: payload
+            )
+            return
+        }
+
+        if host == "new" {
+            let mode = comps?.queryItems?.first(where: { $0.name == "mode" })?.value ?? ""
+            let shortcut = mode == "voice" ? "voice_task" : "new_chat"
+            NativeNotificationManager.shared.enqueueOrDispatch(
+                eventName: "agy:native-shortcut",
+                payload: ["type": "shortcut", "shortcut": shortcut]
+            )
+            return
+        }
+
+        if host == "automations" {
+            NativeNotificationManager.shared.enqueueOrDispatch(
+                eventName: "agy:native-shortcut",
+                payload: ["type": "shortcut", "shortcut": "automations"]
+            )
+            return
+        }
+
+        guard let comps else { return }
         let candidate = comps.queryItems?.first(where: { $0.name == "url" })?.value ?? ""
         guard let target = Self.normalizeInput(candidate) else { return }
 
@@ -58,6 +101,45 @@ final class ServerConfigStore: ObservableObject {
             self.pendingDeepLink = PendingDeepLinkConfirmation(target: target)
         } else {
             apply(target: target)
+        }
+    }
+
+    private func handleIncomingFileURL(_ fileURL: URL) {
+        let accessed = fileURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { fileURL.stopAccessingSecurityScopedResource() }
+        }
+        let maxBytes = 12 * 1024 * 1024
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = attrs[.size] as? NSNumber,
+              size.intValue > 0,
+              size.intValue <= maxBytes,
+              let data = try? Data(contentsOf: fileURL) else {
+            return
+        }
+        let fileName = fileURL.lastPathComponent
+        let ext = fileURL.pathExtension.lowercased()
+        let mimeType: String
+        switch ext {
+        case "png": mimeType = "image/png"
+        case "jpg", "jpeg": mimeType = "image/jpeg"
+        case "webp": mimeType = "image/webp"
+        case "pdf": mimeType = "application/pdf"
+        case "txt", "md", "log", "json": mimeType = "text/plain"
+        default: mimeType = "application/octet-stream"
+        }
+        NativeNotificationManager.shared.enqueueOrDispatch(
+            eventName: "agy:native-shared-payload",
+            payload: [
+                "type": "shared",
+                "fileName": fileName,
+                "mimeType": mimeType,
+                "dataBase64": data.base64EncodedString()
+            ]
+        )
+        // Best-effort cleanup of Inbox temp copies placed by iOS Open-In
+        if fileURL.path.contains("/Documents/Inbox/") {
+            try? FileManager.default.removeItem(at: fileURL)
         }
     }
 

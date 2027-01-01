@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Ellipsis,
   Folder,
   FolderPlus,
@@ -102,6 +103,18 @@ interface SessionDrawerProps {
   revokedDeviceIds?: readonly string[];
   onSwitchDevice?: (deviceId: string) => void;
   onOpenPair?: () => void;
+  allDevicesMode?: boolean;
+  onSetAllDevicesMode?: (enabled: boolean) => void;
+  aggregatedSessions?: Array<{
+    deviceId: string;
+    deviceName: string;
+    online: boolean;
+    needsApproval: boolean;
+    session: SessionSummary;
+  }>;
+  onSelectAggregatedSession?: (deviceId: string, session: SessionSummary) => void;
+  onOpenAutomations?: () => void;
+  automationsUnreadCount?: number;
   /** Conversations with an approval request that is waiting for an answer. */
   pendingApprovalSessionIds?: ReadonlySet<string>;
   pausedSessionIds?: ReadonlySet<string>;
@@ -525,6 +538,12 @@ export function SessionDrawer({
   revokedDeviceIds,
   onSwitchDevice,
   onOpenPair,
+  allDevicesMode = false,
+  onSetAllDevicesMode,
+  aggregatedSessions = [],
+  onSelectAggregatedSession,
+  onOpenAutomations,
+  automationsUnreadCount = 0,
   pendingApprovalSessionIds = emptyIds,
   pausedSessionIds = emptyIds,
   activityIndex = emptyActivity,
@@ -1082,6 +1101,7 @@ export function SessionDrawer({
           </span>
         ),
         onSelect: () => {
+          onSetAllDevicesMode?.(false);
           if (!isCurrent && onSwitchDevice) {
             onSwitchDevice(d.deviceId);
           } else if (isRevoked && onOpenPair) {
@@ -1090,6 +1110,24 @@ export function SessionDrawer({
         }
       };
     });
+
+    if (devices.length > 1 && onSetAllDevicesMode) {
+      const totalOnline = devices.filter(
+        (d) => Boolean(presence?.[d.deviceId]?.online) && !(revokedDeviceIds ?? []).includes(d.deviceId)
+      ).length;
+      const totalApprovals = aggregatedSessions.filter((it) => it.needsApproval).length;
+      items.unshift({
+        key: "__all_devices__",
+        label: `全部设备${totalApprovals > 0 ? ` · ${totalApprovals} 待批` : ""}`,
+        icon: <Laptop className="w-[18px] h-[18px] text-[var(--ios-indigo)]" />,
+        detail: (
+          <span className="ios-caption text-[var(--label-2)] tabular-nums">
+            {totalOnline}/{devices.length} 在线
+          </span>
+        ),
+        onSelect: () => onSetAllDevicesMode(true)
+      });
+    }
 
     if (onOpenPair) {
       items.push({
@@ -1118,7 +1156,9 @@ export function SessionDrawer({
     activeDeviceId,
     onSwitchDevice,
     onOpenPair,
-    onOpenDevices
+    onOpenDevices,
+    onSetAllDevicesMode,
+    aggregatedSessions
   ]);
 
   if (mode === "drawer" && !open) return null;
@@ -1276,7 +1316,7 @@ export function SessionDrawer({
     "ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--label-2)] active:bg-[var(--fill-3)] shrink-0";
 
   // Top-left device identity & quick switcher capsule
-  const deviceLabel = deviceName?.trim() || "选择电脑";
+  const deviceLabel = allDevicesMode ? "全部设备" : deviceName?.trim() || "选择电脑";
   const statusText = activeRevoked
     ? "已取消配对"
     : relayConnected === false
@@ -1377,6 +1417,23 @@ export function SessionDrawer({
         >
           <FolderPlus className="w-[17px] h-[17px]" strokeWidth={1.95} />
         </button>
+
+        {onOpenAutomations && (
+          <button
+            type="button"
+            onClick={onOpenAutomations}
+            aria-label="自动化巡检"
+            title="自动化巡检收件箱"
+            className="ios-press relative w-9 h-9 rounded-full bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] text-[var(--label-2)] flex items-center justify-center shrink-0"
+          >
+            <Clock className="w-[17px] h-[17px]" strokeWidth={1.95} />
+            {automationsUnreadCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[var(--ios-red)] text-white text-[10px] leading-4 font-bold text-center tabular-nums">
+                {automationsUnreadCount > 99 ? "99+" : automationsUnreadCount}
+              </span>
+            )}
+          </button>
+        )}
 
         {onOpenDevices && (
           <button
@@ -1940,9 +1997,100 @@ export function SessionDrawer({
         )}
         {triageZone}
 
-        {showSkeleton && skeleton}
-        {showEmpty && emptyState}
-        {statusSections ?? groupSections}
+        {allDevicesMode ? (
+          <section className={cx(sectionMx, "mt-0.5")}>
+            <div className="flex items-center justify-between h-7 px-1.5 mb-1">
+              <span className="text-[13px] leading-[18px] font-semibold text-[var(--label-2)]">
+                全部设备聚合（{aggregatedSessions.length}）
+              </span>
+              {onSetAllDevicesMode && (
+                <button
+                  type="button"
+                  onClick={() => onSetAllDevicesMode(false)}
+                  className="ios-press text-[12px] font-medium text-[var(--ios-blue)]"
+                >
+                  切回单设备
+                </button>
+              )}
+            </div>
+            {aggregatedSessions.length === 0 ? (
+              <div className="rounded-[14px] bg-[var(--bg-grouped-2)] px-4 py-8 text-center ios-footnote text-[var(--label-2)]">
+                各电脑暂无可展示的对话记录
+              </div>
+            ) : (
+              <div className="rounded-[14px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] overflow-hidden">
+                {aggregatedSessions
+                  .filter((item) => {
+                    const q = query.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      (item.session.title || "").toLowerCase().includes(q) ||
+                      (item.session.projectName || "").toLowerCase().includes(q) ||
+                      item.deviceName.toLowerCase().includes(q)
+                    );
+                  })
+                  .filter((item) => (!onlyAttention ? true : item.needsApproval))
+                  .slice(0, 60)
+                  .map((item, idx) => (
+                    <button
+                      key={`${item.deviceId}::${item.session.sessionId}`}
+                      type="button"
+                      onClick={() => {
+                        onSetAllDevicesMode?.(false);
+                        onSelectAggregatedSession?.(item.deviceId, item.session);
+                        if (isOverlay) onClose();
+                      }}
+                      className={cx(
+                        "ios-row-press w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left",
+                        idx > 0 && "border-t-[0.5px] border-[var(--separator)]"
+                      )}
+                    >
+                      <span
+                        className={cx(
+                          "w-2 h-2 rounded-full shrink-0",
+                          item.needsApproval
+                            ? "bg-[var(--ios-orange)]"
+                            : item.session.running
+                              ? "bg-[var(--ios-green)] animate-pulse"
+                              : item.online
+                                ? "bg-[var(--ios-blue)]"
+                                : "bg-[var(--ios-gray)]"
+                        )}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-[14.5px] font-medium text-[var(--label)] truncate">
+                          {item.session.title || "未命名对话"}
+                        </span>
+                        <span className="mt-0.5 flex items-center gap-1.5 min-w-0 text-[11.5px] text-[var(--label-2)]">
+                          <span className="px-1.5 py-[1px] rounded-full bg-[var(--fill-3)] text-[10.5px] font-medium shrink-0">
+                            {item.deviceName}
+                          </span>
+                          {item.session.projectName && (
+                            <span className="truncate">{item.session.projectName}</span>
+                          )}
+                        </span>
+                      </span>
+                      {item.needsApproval ? (
+                        <span className="shrink-0 px-2 h-5 rounded-full bg-[rgba(255,149,0,0.16)] text-[var(--ios-orange)] text-[11px] font-semibold inline-flex items-center">
+                          待审批
+                        </span>
+                      ) : item.session.running ? (
+                        <span className="shrink-0 px-2 h-5 rounded-full bg-[rgba(52,199,89,0.14)] text-[var(--ios-green)] text-[11px] font-semibold inline-flex items-center">
+                          运行中
+                        </span>
+                      ) : null}
+                    </button>
+                  ))}
+              </div>
+            )}
+          </section>
+        ) : (
+          <>
+            {showSkeleton && skeleton}
+            {showEmpty && emptyState}
+            {statusSections ?? groupSections}
+          </>
+        )}
         {cliToggle}
       </div>
 

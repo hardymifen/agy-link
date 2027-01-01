@@ -95,6 +95,8 @@ import {
   applyOptimisticSessionMetaPatch,
   clearComposerDraft,
   clearComposerDraftsByPrefix,
+  getComposerDraft,
+  setComposerDraft,
   clearDeviceCache,
   commitSessionMetaMutationSuccess,
   consumeArmedQueueAutoDrain,
@@ -161,6 +163,12 @@ import { SessionDrawer } from "./components/SessionDrawer";
 const PairModal = lazy(() =>
   import("./components/PairModal").then((m) => ({ default: m.PairModal }))
 );
+const AutomationsSheet = lazy(() =>
+  import("./components/AutomationsSheet").then((m) => ({ default: m.AutomationsSheet }))
+);
+const BestOfNModal = lazy(() =>
+  import("./components/BestOfNModal").then((m) => ({ default: m.BestOfNModal }))
+);
 import { UpdatePromptBanner } from "./components/UpdatePromptBanner";
 import {
   applyUpdate,
@@ -200,7 +208,15 @@ import {
   subscribeTopOverlays,
   type BaseTopColor
 } from "./utils/top-surface";
-import { isNativeIOSApp } from "./utils/native-bridge";
+import {
+  consumePendingNativeEvents,
+  isNativeIOSApp,
+  subscribeNativeEvent,
+  syncNativeBadgeCount,
+  type NativeNotificationActionEvent,
+  type NativeSharedPayloadEvent,
+  type NativeShortcutEvent
+} from "./utils/native-bridge";
 
 const LAST_MOBILE_VIEW_KEY = "agy_link_last_mobile_view_v1";
 
@@ -531,6 +547,28 @@ export function App() {
   const [inspectorTabs, setInspectorTabs] = useState<InspectorTab[]>([]);
   const [activeInspectorTabId, setActiveInspectorTabId] = useState<string | null>(null);
   const [activeOverview, setActiveOverview] = useState<ConversationOverview | null>(null);
+  const [allDevicesMode, setAllDevicesMode] = useState(false);
+  const [sessionsByDevice, setSessionsByDevice] = useState<Record<string, SessionSummary[]>>({});
+  const [automationsOpen, setAutomationsOpen] = useState(false);
+  const [automationsUnreadCount, setAutomationsUnreadCount] = useState(0);
+  const [bestOfNOpen, setBestOfNOpen] = useState(false);
+  const [bestOfNGroups, setBestOfNGroups] = useState<
+    Array<{
+      id: string;
+      deviceId: string;
+      prompt: string;
+      variants: Array<{ sessionId: string; label: string; branch: string; hint?: string }>;
+    }>
+  >(() => {
+    try {
+      const raw = window.localStorage.getItem("agy_link_bestofn_v1");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [overviewDirtyPulse, setOverviewDirtyPulse] = useState(0);
   const [gitDiffState, setGitDiffState] = useState<{
     branch: string;
@@ -4184,6 +4222,358 @@ export function App() {
     }
   }
 
+  // Keep current device sessions mirrored in sessionsByDevice for the All-Devices view
+  useEffect(() => {
+    if (!activeDevice?.deviceId) return;
+    const devId = activeDevice.deviceId;
+    setSessionsByDevice((prev) => (prev[devId] === sessions ? prev : { ...prev, [devId]: sessions }));
+  }, [activeDevice?.deviceId, sessions]);
+
+  // Fetch session lists from other online devices when All-Devices mode opens
+  useEffect(() => {
+    if (!allDevicesMode || !client) return;
+    let cancelled = false;
+    for (const d of devices) {
+      if (d.deviceId === activeDevice?.deviceId) continue;
+      if (!presence[d.deviceId]?.online || revokedDeviceIds.includes(d.deviceId)) continue;
+      void client
+        .call<{ sessions?: SessionSummary[] }>(d.deviceId, "session.list", {}, 10_000)
+        .then((res) => {
+          if (cancelled || !Array.isArray(res?.sessions)) return;
+          setSessionsByDevice((prev) => ({ ...prev, [d.deviceId]: res.sessions! }));
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [allDevicesMode, client, devices, activeDevice?.deviceId, presence, revokedDeviceIds]);
+
+  const aggregatedSessions = useMemo(() => {
+    const out: Array<{
+      deviceId: string;
+      deviceName: string;
+      online: boolean;
+      needsApproval: boolean;
+      session: SessionSummary;
+    }> = [];
+    for (const d of devices) {
+      const list = sessionsByDevice[d.deviceId] ?? (d.deviceId === activeDevice?.deviceId ? sessions : []);
+      const approvalIds = new Set(
+        (approvalsByDevice[d.deviceId] ?? []).map((a) => a.sessionId).filter(Boolean)
+      );
+      const isOnline =
+        Boolean(presence[d.deviceId]?.online) && !revokedDeviceIds.includes(d.deviceId);
+      for (const s of list) {
+        if (s.meta.archived) continue;
+        out.push({
+          deviceId: d.deviceId,
+          deviceName: d.deviceName,
+          online: isOnline,
+          needsApproval: approvalIds.has(s.sessionId),
+          session: s
+        });
+      }
+    }
+    return out.sort((a, b) => {
+      if (a.needsApproval !== b.needsApproval) return a.needsApproval ? -1 : 1;
+      if (Boolean(a.session.running) !== Boolean(b.session.running)) return a.session.running ? -1 : 1;
+      const ua = Boolean(a.session.unread || a.session.meta.markedAsUnread);
+      const ub = Boolean(b.session.unread || b.session.meta.markedAsUnread);
+      if (ua !== ub) return ua ? -1 : 1;
+      return String(b.session.updatedAt || "").localeCompare(String(a.session.updatedAt || ""));
+    });
+  }, [devices, sessionsByDevice, activeDevice?.deviceId, sessions, approvalsByDevice, presence, revokedDeviceIds]);
+
+  // Refresh automation unread badge lightly when active device comes online
+  useEffect(() => {
+    if (!client || !activeDevice || !activeOnline) return;
+    let cancelled = false;
+    void client
+      .call<{ unreadCount?: number }>(activeDevice.deviceId, "automation.list", {}, 6_000)
+      .then((res) => {
+        if (!cancelled && typeof res?.unreadCount === "number") {
+          setAutomationsUnreadCount(res.unreadCount);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client, activeDevice?.deviceId, activeOnline]);
+
+  // Sync native iOS icon badge count (approvals + unread automations)
+  useEffect(() => {
+    if (!isNativeIOSApp()) return;
+    const totalApprovals = Object.values(approvalsByDevice).reduce(
+      (acc, list) => acc + list.length,
+      0
+    );
+    syncNativeBadgeCount(totalApprovals + automationsUnreadCount);
+  }, [approvalsByDevice, automationsUnreadCount]);
+
+  // Handle iOS native v2.0 events (quick actions, shared files/text, notification actions)
+  useEffect(() => {
+    if (!isNativeIOSApp()) return;
+    const handleShortcut = (ev: NativeShortcutEvent) => {
+      if (ev.shortcut === "automations") {
+        setAutomationsOpen(true);
+      } else if (ev.shortcut === "new_chat" || ev.shortcut === "voice_task") {
+        handleStartNewDraft(
+          currentProjectDir || deviceInfo?.defaultCwd || ".",
+          activeSession?.projectId ?? draftTarget?.projectId,
+          activeSession?.projectName ?? draftTarget?.projectName
+        );
+        if (ev.shortcut === "voice_task") {
+          showToast("已打开新建对话，点麦克风即可语音下发任务");
+        }
+      }
+    };
+    const handleShared = (ev: NativeSharedPayloadEvent) => {
+      const piece = [ev.text, ev.url].filter(Boolean).join("\n");
+      if (!piece && !ev.fileName) return;
+      const targetCwd = currentProjectDir || deviceInfo?.defaultCwd || ".";
+      if (activeDevice && activeSessionId) {
+        const key = `${activeDevice.deviceId}::${activeSessionId}`;
+        const prevDraft = getComposerDraft(key);
+        const nextText = prevDraft.text ? `${prevDraft.text}\n${piece}` : piece;
+        if (ev.fileName && ev.dataBase64) {
+          const isImg = /^image\//i.test(ev.mimeType || "");
+          if (isImg) {
+            setComposerDraft(key, {
+              text: nextText,
+              images: [
+                ...prevDraft.images,
+                {
+                  name: ev.fileName,
+                  mimeType: ev.mimeType || "image/png",
+                  dataBase64: ev.dataBase64
+                }
+              ],
+              attachments: prevDraft.attachments
+            });
+          } else {
+            setComposerDraft(key, {
+              text: nextText,
+              images: prevDraft.images,
+              attachments: [
+                ...(prevDraft.attachments ?? []),
+                {
+                  name: ev.fileName,
+                  mimeType: ev.mimeType || "application/octet-stream",
+                  content: "",
+                  dataBase64: ev.dataBase64,
+                  size: Math.floor((ev.dataBase64.length * 3) / 4)
+                }
+              ]
+            });
+          }
+        } else {
+          setComposerDraft(key, {
+            text: nextText,
+            images: prevDraft.images,
+            attachments: prevDraft.attachments
+          });
+        }
+        showToast("已带入系统分享内容");
+      } else {
+        handleStartNewDraft(targetCwd);
+        if (piece) showToast("已接收分享内容，请在对话页查看");
+      }
+    };
+    const handleNotif = (ev: NativeNotificationActionEvent) => {
+      if (ev.action === "APPROVE_ONCE" && ev.requestId && ev.deviceId && client) {
+        void client.call(ev.deviceId, "permission.respond", {
+          requestId: ev.requestId,
+          optionId: "allow_once"
+        }).then(() => {
+          removeApproval(ev.deviceId!, ev.requestId!);
+          showToast("已通过通知栏允许一次");
+        }).catch(() => undefined);
+      } else if (ev.action === "DENY" && ev.requestId && ev.deviceId && client) {
+        void client.call(ev.deviceId, "permission.respond", {
+          requestId: ev.requestId,
+          optionId: null
+        }).then(() => {
+          removeApproval(ev.deviceId!, ev.requestId!);
+          showToast("已通过通知栏拒绝");
+        }).catch(() => undefined);
+      } else if (ev.action === "REPLY_TEXT" && ev.replyText && ev.sessionId && ev.deviceId && client) {
+        void client.call(ev.deviceId, "session.prompt", {
+          sessionId: ev.sessionId,
+          text: ev.replyText
+        }).then(() => {
+          showToast("已从通知栏发送回复");
+        }).catch(() => undefined);
+      }
+    };
+    const offShortcut = subscribeNativeEvent<NativeShortcutEvent>("agy:native-shortcut", handleShortcut);
+    const offShared = subscribeNativeEvent<NativeSharedPayloadEvent>("agy:native-shared-payload", handleShared);
+    const offNotif = subscribeNativeEvent<NativeNotificationActionEvent>("agy:native-notification-action", handleNotif);
+    void consumePendingNativeEvents().then((events) => {
+      for (const ev of events) {
+        if (ev.type === "shortcut") handleShortcut(ev);
+        else if (ev.type === "shared") handleShared(ev);
+        else if (ev.type === "notification_action") handleNotif(ev);
+      }
+    });
+    return () => {
+      offShortcut();
+      offShared();
+      offNotif();
+    };
+  }, [client, activeDevice, activeSessionId, activeSession, draftTarget, deviceInfo]);
+
+  async function handleSteerPrompt(
+    steerText: string,
+    steerImages: PromptImage[],
+    steerAttachments?: PromptFileAttachment[]
+  ): Promise<boolean> {
+    if (!client || !activeDevice || !activeSessionId) {
+      showToast("请先打开一个正在执行的对话");
+      return false;
+    }
+    try {
+      const res = await client.call<{ steered?: boolean; reason?: string }>(
+        activeDevice.deviceId,
+        "session.steer",
+        {
+          sessionId: activeSessionId,
+          text: steerText,
+          images: steerImages,
+          attachments: steerAttachments,
+          cwd: currentProjectDir || deviceInfo?.defaultCwd || "."
+        },
+        15_000
+      );
+      if (res?.steered) {
+        showToast("已按新指令实时纠偏");
+        return true;
+      }
+      showToast(res?.reason || "当前暂不支持实时纠偏，已保留输入内容");
+      return false;
+    } catch {
+      // Fallback for older daemon builds: cancel then send
+      await handleCancelTurn();
+      await new Promise((r) => setTimeout(r, 400));
+      const sent = await handleSendPrompt(steerText, steerImages, steerAttachments);
+      return Boolean(sent);
+    }
+  }
+
+  async function handleSteerQueuedPrompt(id: string) {
+    const key = activeQueueKey();
+    if (!key) return;
+    const item = (queuedPromptsRef.current[key] ?? []).find((q) => q.id === id);
+    if (!item) return;
+    const ok = await handleSteerPrompt(item.text, item.images, item.attachments);
+    if (ok) {
+      handleRemoveQueuedPrompt(id);
+    }
+  }
+
+  function persistBestOfN(next: typeof bestOfNGroups) {
+    setBestOfNGroups(next);
+    try {
+      window.localStorage.setItem("agy_link_bestofn_v1", JSON.stringify(next.slice(0, 20)));
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleLaunchBestOfN(params: {
+    prompt: string;
+    count: 2 | 3;
+    hints: string[];
+    baseBranch: string;
+  }) {
+    if (!client || !activeDevice || !activeOnline) {
+      throw new Error("当前电脑不在线，无法启动多方案并行");
+    }
+    const devId = activeDevice.deviceId;
+    const baseCwd = currentProjectDir || deviceInfo?.defaultCwd || ".";
+    const stamp = Date.now().toString(36).slice(-5);
+    const variants: Array<{ sessionId: string; label: string; branch: string; hint?: string }> = [];
+
+    for (let i = 0; i < params.count; i++) {
+      const label = `方案 ${String.fromCharCode(65 + i)}`;
+      const branch = `bestof-${stamp}-${String.fromCharCode(97 + i)}`;
+      const hint = params.hints[i] || "";
+      const wt = await client.call<{
+        path: string;
+        branch: string;
+        projectId?: string;
+        projectName?: string;
+      }>(
+        devId,
+        "workspace.gitWorktreeAdd",
+        { path: baseCwd, baseBranch: params.baseBranch || "HEAD", newBranch: branch },
+        20_000
+      );
+      const created = await client.call<{ sessionId: string }>(
+        devId,
+        "session.create",
+        {
+          cwd: wt.path,
+          projectId: wt.projectId,
+          projectName: wt.projectName
+        },
+        15_000
+      );
+      const fullPrompt = hint
+        ? `【${label} · ${hint}】\n${params.prompt}`
+        : params.prompt;
+      void client.call(
+        devId,
+        "session.prompt",
+        { sessionId: created.sessionId, text: fullPrompt, cwd: wt.path },
+        30_000
+      ).catch(() => undefined);
+      variants.push({ sessionId: created.sessionId, label, branch: wt.branch, hint });
+    }
+
+    const group = {
+      id: `bon-${stamp}`,
+      deviceId: devId,
+      prompt: params.prompt,
+      variants
+    };
+    persistBestOfN([group, ...bestOfNGroups]);
+    showToast(`已启动 ${variants.length} 个隔离方案并行执行`);
+    const first = variants[0];
+    if (first) {
+      setActiveSessionId(first.sessionId);
+      setMobileView("chat");
+      persistLastMobileView("chat");
+    }
+  }
+
+  const activeBestOfNGroup = useMemo(() => {
+    if (!activeSessionId) return null;
+    return (
+      bestOfNGroups.find((g) => g.variants.some((v) => v.sessionId === activeSessionId)) ?? null
+    );
+  }, [bestOfNGroups, activeSessionId]);
+
+  function handleOpenHistorySession(idPrefix: string) {
+    const clean = idPrefix.trim().toLowerCase();
+    if (!clean) return;
+    const localHit = sessions.find((s) => s.sessionId.toLowerCase().startsWith(clean));
+    if (localHit) {
+      void handleSelectSession(localHit);
+      return;
+    }
+    for (const [devId, list] of Object.entries(sessionsByDevice)) {
+      const hit = list.find((s) => s.sessionId.toLowerCase().startsWith(clean));
+      if (hit) {
+        if (devId !== activeDevice?.deviceId) handleSwitchDevice(devId);
+        void handleSelectSession(hit);
+        return;
+      }
+    }
+    showToast("未在当前列表中找到对应历史对话");
+  }
+
   async function handleResumeBrainSession() {
     if (!client || !activeDevice || !activeSession) return;
     const devId = activeDevice.deviceId;
@@ -5793,6 +6183,15 @@ export function App() {
             const target = devices.find((d) => d.deviceId === devId);
             if (target) showToast(`已切换至「${target.deviceName}」`);
           }}
+          allDevicesMode={allDevicesMode}
+          onSetAllDevicesMode={setAllDevicesMode}
+          aggregatedSessions={aggregatedSessions}
+          onSelectAggregatedSession={(devId, s) => {
+            if (devId !== activeDevice?.deviceId) handleSwitchDevice(devId);
+            void handleSelectSession(s);
+          }}
+          onOpenAutomations={() => setAutomationsOpen(true)}
+          automationsUnreadCount={automationsUnreadCount}
           onOpenPair={() => setPairOpen(true)}
           pendingApprovalSessionIds={pendingApprovalSessionIds}
           pausedSessionIds={pausedSessionIds}
@@ -5867,6 +6266,15 @@ export function App() {
               const target = devices.find((d) => d.deviceId === devId);
               if (target) showToast(`已切换至「${target.deviceName}」`);
             }}
+            allDevicesMode={allDevicesMode}
+            onSetAllDevicesMode={setAllDevicesMode}
+            aggregatedSessions={aggregatedSessions}
+            onSelectAggregatedSession={(devId, s) => {
+              if (devId !== activeDevice?.deviceId) handleSwitchDevice(devId);
+              void handleSelectSession(s);
+            }}
+            onOpenAutomations={() => setAutomationsOpen(true)}
+            automationsUnreadCount={automationsUnreadCount}
             onOpenPair={() => setPairOpen(true)}
             pendingApprovalSessionIds={pendingApprovalSessionIds}
             pausedSessionIds={pausedSessionIds}
@@ -6072,6 +6480,8 @@ export function App() {
             queuePaused={currentQueuePaused}
             pushingQueueId={pushingQueueId}
             onEnqueuePrompt={handleEnqueuePrompt}
+            onSteerPrompt={handleSteerPrompt}
+            onSteerQueuedPrompt={handleSteerQueuedPrompt}
             onUpdateQueuedPrompt={handleUpdateQueuedPrompt}
             onPushQueuedPrompt={handlePushQueuedPrompt}
             onRemoveQueuedPrompt={handleRemoveQueuedPrompt}
@@ -6085,6 +6495,19 @@ export function App() {
             onResumeBrainSession={handleResumeBrainSession}
             onOpenFile={stableOpenFile}
             onOpenLocalPreview={handleOpenLocalPreview}
+            onOpenHistorySession={handleOpenHistorySession}
+            onOpenBestOfN={() => setBestOfNOpen(true)}
+            bestOfNGroup={activeBestOfNGroup}
+            onSelectBestOfNVariant={(sid) => {
+              const target = sessions.find((s) => s.sessionId === sid);
+              if (target) void handleSelectSession(target);
+              else setActiveSessionId(sid);
+            }}
+            onAdoptBestOfNVariant={(_sid, label, branch) => {
+              const msg = `我已对比各并行方案，决定采纳「${label}」（分支 ${branch}）。请帮我整理最终改动说明，并确认是否需要合并回主分支。`;
+              void handleSendPrompt(msg, []);
+              showToast(`已通知代理采纳「${label}」`);
+            }}
             onOpenTurnReview={handleOpenTurnReview}
             onOpenOverviewTab={handleOpenOverviewTab}
             onOpenSubsessionTab={handleOpenSubsessionTab}
@@ -6157,6 +6580,19 @@ export function App() {
               showToast(err instanceof Error ? err.message : "提交审阅批注失败");
               throw err;
             }
+          }}
+          onAcceptAndCommit={async (commitMessage: string, push: boolean) => {
+            if (running || Boolean(activeSession?.running)) {
+              showToast("当前会话正在执行中，请等待本轮结束后再验收提交");
+              throw new Error("会话正在执行中");
+            }
+            const parts = [
+              "我已验收当前改动，请检查确认无敏感信息后执行提交。",
+              commitMessage ? `提交说明：${commitMessage}` : "请根据改动内容概括一条清晰的提交说明。",
+              push ? "提交完成后请一并推送到远程仓库。" : "本次仅本地提交，暂不推送远端。"
+            ];
+            const sent = await handleSendPrompt(parts.join("\n"), []);
+            if (sent !== false) showToast("已发送验收提交指令");
           }}
           isSideQuestionSession={Boolean(
             activeSession?.meta.isSideQuestion ||
@@ -6258,6 +6694,47 @@ export function App() {
             initialCode={initialPairCode}
             onClose={() => setPairOpen(false)}
             onSubmitCode={handlePairCode}
+          />
+        </Suspense>
+      )}
+
+      {automationsOpen && (
+        <Suspense fallback={null}>
+          <AutomationsSheet
+            open={automationsOpen}
+            onClose={() => setAutomationsOpen(false)}
+            client={client}
+            activeDeviceId={activeDevice?.deviceId ?? null}
+            deviceOnline={activeOnline}
+            defaultCwd={currentProjectDir || deviceInfo?.defaultCwd || "."}
+            onUnreadChange={setAutomationsUnreadCount}
+            onOpenSession={(sid) => {
+              const hit = sessions.find((s) => s.sessionId === sid);
+              if (hit) void handleSelectSession(hit);
+              else {
+                setActiveSessionId(sid);
+                setMobileView("chat");
+                persistLastMobileView("chat");
+              }
+            }}
+            onStartFollowUp={(cwd, promptText) => {
+              handleStartNewDraft(cwd);
+              void handleSendPrompt(promptText, []);
+            }}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
+
+      {bestOfNOpen && (
+        <Suspense fallback={null}>
+          <BestOfNModal
+            open={bestOfNOpen}
+            onClose={() => setBestOfNOpen(false)}
+            projectDir={currentProjectDir || deviceInfo?.defaultCwd || "."}
+            deviceOnline={activeOnline}
+            onLaunch={handleLaunchBestOfN}
+            onToast={showToast}
           />
         </Suspense>
       )}
