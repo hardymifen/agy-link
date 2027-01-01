@@ -336,6 +336,26 @@ function FileTabBody({
   const markdownWrapRef = useRef<HTMLDivElement>(null);
   const prevLenRef = useRef(0);
   const tailInFlightRef = useRef(false);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    const f = tab.file;
+    if (!f || !f.isBase64 || (f.kind !== "pdf" && f.kind !== "video")) {
+      setBlobUrl(null);
+      return;
+    }
+    try {
+      const bin = atob(f.content);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: f.mimeType });
+      const url = URL.createObjectURL(blob);
+      setBlobUrl(url);
+      return () => URL.revokeObjectURL(url);
+    } catch {
+      setBlobUrl(null);
+    }
+  }, [tab.file?.isBase64, tab.file?.kind, tab.file?.content, tab.file?.mimeType]);
 
   useEffect(() => {
     setArtifactCommentOpen(false);
@@ -481,25 +501,6 @@ function FileTabBody({
     file.kind !== "video" &&
     !(file.kind === "markdown" && viewMode === "rendered") &&
     !(file.kind === "html" && viewMode === "rendered");
-
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
-  useEffect(() => {
-    if (!file.isBase64 || (file.kind !== "pdf" && file.kind !== "video")) {
-      setBlobUrl(null);
-      return;
-    }
-    try {
-      const bin = atob(file.content);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const blob = new Blob([bytes], { type: file.mimeType });
-      const url = URL.createObjectURL(blob);
-      setBlobUrl(url);
-      return () => URL.revokeObjectURL(url);
-    } catch {
-      setBlobUrl(null);
-    }
-  }, [file.isBase64, file.kind, file.content, file.mimeType]);
 
   function buildDownloadBlob(): Blob {
     if (file!.isBase64) {

@@ -43,6 +43,7 @@ export function AutomationsSheet({
   onOpenSession,
   onStartFollowUp,
   onUnreadChange,
+  refreshPulse = 0,
   onToast
 }: {
   open: boolean;
@@ -54,6 +55,7 @@ export function AutomationsSheet({
   onOpenSession?: (sessionId: string) => void;
   onStartFollowUp?: (cwd: string, prompt: string) => void;
   onUnreadChange?: (count: number) => void;
+  refreshPulse?: number;
   onToast: (msg: string) => void;
 }) {
   const [tab, setTab] = useState<"inbox" | "tasks">("inbox");
@@ -109,7 +111,7 @@ export function AutomationsSheet({
       setCwd((prev) => prev || defaultCwd);
       void refresh();
     }
-  }, [open, activeDeviceId, deviceOnline]);
+  }, [open, activeDeviceId, deviceOnline, refreshPulse]);
 
   async function handleCreate() {
     if (!client || !activeDeviceId || !deviceOnline) return;
@@ -377,11 +379,15 @@ export function AutomationsSheet({
                           <button
                             type="button"
                             onClick={() => {
-                              onStartFollowUp(
-                                run.cwd,
-                                `基于刚刚完成的巡检「${run.automationName}」摘要，帮我继续核查或处理需要跟进的问题：\n\n${run.summary.slice(0, 600)}`
-                              );
-                              onClose();
+                              try {
+                                onStartFollowUp(
+                                  run.cwd,
+                                  `基于刚刚完成的巡检「${run.automationName}」摘要，帮我继续核查或处理需要跟进的问题：\n\n${run.summary.slice(0, 600)}`
+                                );
+                                onClose();
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : "转入对话失败");
+                              }
                             }}
                             className="ios-press h-7 px-3 rounded-full bg-[var(--fill-3)] text-[var(--label)] text-[12px] font-medium"
                           >

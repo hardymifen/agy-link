@@ -136,7 +136,7 @@ export function DirectoryBrowserPanel({
         activeDeviceId,
         "workspace.gitWorktreeAdd",
         { path: curPath, baseBranch: wtBase || data?.currentBranch || "HEAD", newBranch: wtBranch.trim() },
-        15_000
+        25_000
       );
       onToast?.(`已创建隔离工作区（分支：${res.branch}）`);
       setWtOpen(false);

@@ -211,6 +211,7 @@ import {
 import {
   consumePendingNativeEvents,
   isNativeIOSApp,
+  postNativeNotification,
   subscribeNativeEvent,
   syncNativeBadgeCount,
   type NativeNotificationActionEvent,
@@ -551,6 +552,16 @@ export function App() {
   const [sessionsByDevice, setSessionsByDevice] = useState<Record<string, SessionSummary[]>>({});
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [automationsUnreadCount, setAutomationsUnreadCount] = useState(0);
+  const [automationsRefreshPulse, setAutomationsRefreshPulse] = useState(0);
+  const [incomingSharePayload, setIncomingSharePayload] = useState<{
+    id: number;
+    text?: string;
+    images?: PromptImage[];
+    attachments?: PromptFileAttachment[];
+  } | null>(null);
+  const [voiceTriggerSeq, setVoiceTriggerSeq] = useState(0);
+  const shareSeqRef = useRef(0);
+  const automationRefreshTimerRef = useRef<number | null>(null);
   const [bestOfNOpen, setBestOfNOpen] = useState(false);
   const [bestOfNGroups, setBestOfNGroups] = useState<
     Array<{
@@ -2600,6 +2611,17 @@ export function App() {
     if (event === "permission.request") {
       if (addApproval(devId, data)) {
         const sid = typeof rec.sessionId === "string" ? rec.sessionId : "";
+        const reqId = typeof rec.requestId === "string" ? rec.requestId : "";
+        if (isNativeIOSApp()) {
+          postNativeNotification({
+            title: "有操作等待批准",
+            body: "解锁后可直接允许或回复指令",
+            category: "AGY_APPROVAL",
+            sessionId: sid || undefined,
+            deviceId: devId,
+            requestId: reqId || undefined
+          });
+        }
         if (devId !== activeDeviceIdRef.current) {
           const name = devicesRef.current.find((d) => d.deviceId === devId)?.deviceName;
           showToast(`${name ? `「${name}」` : "另一台电脑"}有操作在等你批准，切换到它即可处理`);
@@ -2612,6 +2634,41 @@ export function App() {
     }
     if (event === "permission.resolved") {
       removeApproval(devId, String(rec.requestId ?? ""));
+      return;
+    }
+
+    if (event === "automation.updated") {
+      if (devId === activeDeviceIdRef.current && clientRef.current) {
+        if (automationRefreshTimerRef.current) {
+          window.clearTimeout(automationRefreshTimerRef.current);
+        }
+        automationRefreshTimerRef.current = window.setTimeout(() => {
+          automationRefreshTimerRef.current = null;
+          setAutomationsRefreshPulse((p) => p + 1);
+          void clientRef.current
+            ?.call<{ unreadCount?: number }>(devId, "automation.list", {}, 6_000)
+            .then((res) => {
+              if (activeDeviceIdRef.current === devId && typeof res?.unreadCount === "number") {
+                setAutomationsUnreadCount(res.unreadCount);
+              }
+            })
+            .catch(() => undefined);
+        }, 300);
+      }
+      return;
+    }
+
+    if (event === "sessions.changed" && devId !== activeDeviceIdRef.current) {
+      if (clientRef.current) {
+        void clientRef.current
+          .call<{ sessions?: SessionSummary[] }>(devId, "session.list", {}, 10_000)
+          .then((res) => {
+            if (Array.isArray(res?.sessions)) {
+              setSessionsByDevice((prev) => ({ ...prev, [devId]: res.sessions! }));
+            }
+          })
+          .catch(() => undefined);
+      }
       return;
     }
 
@@ -2989,6 +3046,7 @@ export function App() {
     }
     gitDiffReqSeq.current++;
     fileReqSeqMap.current = {};
+    setLoadingScreenShot(false);
     if (!preserveSeq) {
       seenBrainIdsRef.current.clear();
     }
@@ -3069,6 +3127,8 @@ export function App() {
     setSessions([]);
     setSkills([]);
     setScreenShot(null);
+    setAutomationsUnreadCount(0);
+    setAutomationsOpen(false);
   }
 
   async function handlePairCode(code: string, onProgress?: (p: PairProgress) => void) {
@@ -3140,10 +3200,14 @@ export function App() {
     };
   }, [client, activeDevice?.deviceId, activeOnline, activeProjectDir]);
 
-  async function handleSelectSession(s: SessionSummary) {
+  async function handleSelectSession(s: SessionSummary, explicitDevId?: string) {
     const cli = clientRef.current;
-    const devId = activeDeviceIdRef.current ?? activeDevice?.deviceId;
+    const devId = explicitDevId ?? activeDeviceIdRef.current ?? activeDevice?.deviceId;
     if (!cli || !devId) return;
+    const targetOnline =
+      devId === activeDevice?.deviceId
+        ? activeOnlineRef.current
+        : Boolean(presence[devId]?.online) && !revokedDeviceIds.includes(devId);
     openChatView();
 
     // If re-tapping the currently open session, keep UI instant and silently hot-reload latest
@@ -3195,7 +3259,7 @@ export function App() {
       sessionId: s.sessionId,
       generation: loadSeq,
       hasReadableMessages: hasSyncCache,
-      online: activeOnlineRef.current
+      online: targetOnline
     });
     if (hasSyncCache) {
       markLoadStage("cache-rendered", { cacheHit: true }, m.loadId);
@@ -4045,12 +4109,13 @@ export function App() {
       }
       if (res.cancelled === false) {
         showToast(res.reason || "桌面客户端运行中，请在 Antigravity 桌面端点击停止");
-        return;
+        return false;
       }
       runningRef.current = false;
       setRunning(false);
       dispatchReceipt({ type: "clear" });
       showToast("已发送中断指令");
+      return true;
     } catch (err) {
       if (
         activeDeviceIdRef.current === devId &&
@@ -4059,6 +4124,7 @@ export function App() {
       ) {
         showToast(err instanceof Error ? err.message : "中断指令发送失败");
       }
+      return false;
     }
   }
 
@@ -4325,104 +4391,152 @@ export function App() {
           activeSession?.projectName ?? draftTarget?.projectName
         );
         if (ev.shortcut === "voice_task") {
-          showToast("已打开新建对话，点麦克风即可语音下发任务");
+          setVoiceTriggerSeq((n) => n + 1);
         }
       }
     };
-    const handleShared = (ev: NativeSharedPayloadEvent) => {
+    const handleShared = (ev: NativeSharedPayloadEvent & { error?: string }) => {
+      if (ev.error) {
+        showToast(ev.error);
+        return;
+      }
       const piece = [ev.text, ev.url].filter(Boolean).join("\n");
       if (!piece && !ev.fileName) return;
-      const targetCwd = currentProjectDir || deviceInfo?.defaultCwd || ".";
-      if (activeDevice && activeSessionId) {
-        const key = `${activeDevice.deviceId}::${activeSessionId}`;
-        const prevDraft = getComposerDraft(key);
-        const nextText = prevDraft.text ? `${prevDraft.text}\n${piece}` : piece;
-        if (ev.fileName && ev.dataBase64) {
-          const isImg = /^image\//i.test(ev.mimeType || "");
-          if (isImg) {
-            setComposerDraft(key, {
-              text: nextText,
-              images: [
-                ...prevDraft.images,
-                {
-                  name: ev.fileName,
-                  mimeType: ev.mimeType || "image/png",
-                  dataBase64: ev.dataBase64
-                }
-              ],
-              attachments: prevDraft.attachments
-            });
-          } else {
-            setComposerDraft(key, {
-              text: nextText,
-              images: prevDraft.images,
-              attachments: [
-                ...(prevDraft.attachments ?? []),
-                {
-                  name: ev.fileName,
-                  mimeType: ev.mimeType || "application/octet-stream",
-                  content: "",
-                  dataBase64: ev.dataBase64,
-                  size: Math.floor((ev.dataBase64.length * 3) / 4)
-                }
-              ]
-            });
-          }
+      if (!activeSessionId) {
+        handleStartNewDraft(currentProjectDir || deviceInfo?.defaultCwd || ".");
+      }
+      const payloadId = ++shareSeqRef.current;
+      if (ev.fileName && ev.dataBase64) {
+        const isImg = /^image\//i.test(ev.mimeType || "");
+        if (isImg) {
+          setIncomingSharePayload({
+            id: payloadId,
+            text: piece || undefined,
+            images: [
+              {
+                name: ev.fileName,
+                mimeType: ev.mimeType || "image/png",
+                dataBase64: ev.dataBase64
+              }
+            ]
+          });
         } else {
-          setComposerDraft(key, {
-            text: nextText,
-            images: prevDraft.images,
-            attachments: prevDraft.attachments
+          setIncomingSharePayload({
+            id: payloadId,
+            text: piece || undefined,
+            attachments: [
+              {
+                name: ev.fileName,
+                mimeType: ev.mimeType || "application/octet-stream",
+                content: "",
+                dataBase64: ev.dataBase64,
+                size: Math.floor((ev.dataBase64.length * 3) / 4)
+              }
+            ]
           });
         }
-        showToast("已带入系统分享内容");
       } else {
-        handleStartNewDraft(targetCwd);
-        if (piece) showToast("已接收分享内容，请在对话页查看");
+        setIncomingSharePayload({ id: payloadId, text: piece });
       }
+      showToast("已带入系统分享内容");
     };
     const handleNotif = (ev: NativeNotificationActionEvent) => {
-      if (ev.action === "APPROVE_ONCE" && ev.requestId && ev.deviceId && client) {
-        void client.call(ev.deviceId, "permission.respond", {
-          requestId: ev.requestId,
-          optionId: "allow_once"
-        }).then(() => {
-          removeApproval(ev.deviceId!, ev.requestId!);
-          showToast("已通过通知栏允许一次");
-        }).catch(() => undefined);
-      } else if (ev.action === "DENY" && ev.requestId && ev.deviceId && client) {
-        void client.call(ev.deviceId, "permission.respond", {
-          requestId: ev.requestId,
-          optionId: null
-        }).then(() => {
-          removeApproval(ev.deviceId!, ev.requestId!);
-          showToast("已通过通知栏拒绝");
-        }).catch(() => undefined);
-      } else if (ev.action === "REPLY_TEXT" && ev.replyText && ev.sessionId && ev.deviceId && client) {
-        void client.call(ev.deviceId, "session.prompt", {
-          sessionId: ev.sessionId,
-          text: ev.replyText
-        }).then(() => {
-          showToast("已从通知栏发送回复");
-        }).catch(() => undefined);
+      if (ev.action === "OPEN" && ev.sessionId) {
+        const targetDev = ev.deviceId || activeDevice?.deviceId;
+        if (targetDev && targetDev !== activeDevice?.deviceId) {
+          handleSwitchDevice(targetDev);
+        }
+        const hit =
+          (targetDev ? sessionsByDevice[targetDev] : sessions)?.find(
+            (s) => s.sessionId === ev.sessionId
+          );
+        if (hit && targetDev) {
+          void handleSelectSession(hit, targetDev);
+        }
+        return;
+      }
+      if (!client || !ev.deviceId) return;
+      if (ev.action === "APPROVE_ONCE" && ev.requestId) {
+        const reqObj = (approvalsByDevice[ev.deviceId] ?? []).find(
+          (a) => a.requestId === ev.requestId
+        );
+        const allowOpt =
+          reqObj?.options.find((o) => o.kind === "allow_once") ??
+          reqObj?.options.find((o) => o.kind?.startsWith("allow")) ??
+          reqObj?.options[0];
+        if (!allowOpt) {
+          showToast("审批选项已失效，请打开会话处理");
+          return;
+        }
+        void client
+          .call<{ ok?: boolean }>(ev.deviceId, "permission.respond", {
+            requestId: ev.requestId,
+            optionId: allowOpt.optionId
+          })
+          .then((res) => {
+            removeApproval(ev.deviceId!, ev.requestId!);
+            showToast(res?.ok === false ? "该审批请求已过期或已处理" : "已通过通知栏允许一次");
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : "通知栏批准失败");
+          });
+      } else if (ev.action === "DENY" && ev.requestId) {
+        void client
+          .call<{ ok?: boolean }>(ev.deviceId, "permission.respond", {
+            requestId: ev.requestId,
+            optionId: null
+          })
+          .then((res) => {
+            removeApproval(ev.deviceId!, ev.requestId!);
+            showToast(res?.ok === false ? "该审批请求已过期或已处理" : "已通过通知栏拒绝");
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : "通知栏拒绝失败");
+          });
+      } else if (ev.action === "REPLY_TEXT" && ev.replyText && ev.sessionId) {
+        const targetDev = ev.deviceId;
+        const targetSid = ev.sessionId;
+        const reply = ev.replyText;
+        const rejectFirst = ev.requestId
+          ? client
+              .call<{ ok?: boolean }>(targetDev, "permission.respond", {
+                requestId: ev.requestId,
+                optionId: null
+              })
+              .then(() => removeApproval(targetDev, ev.requestId!))
+              .catch(() => undefined)
+          : Promise.resolve();
+        void rejectFirst
+          .then(() =>
+            client.call(targetDev, "session.prompt", {
+              sessionId: targetSid,
+              text: reply
+            })
+          )
+          .then(() => showToast("已从通知栏发送替代指令"))
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : "通知栏回复发送失败");
+          });
       }
     };
     const offShortcut = subscribeNativeEvent<NativeShortcutEvent>("agy:native-shortcut", handleShortcut);
     const offShared = subscribeNativeEvent<NativeSharedPayloadEvent>("agy:native-shared-payload", handleShared);
     const offNotif = subscribeNativeEvent<NativeNotificationActionEvent>("agy:native-notification-action", handleNotif);
-    void consumePendingNativeEvents().then((events) => {
-      for (const ev of events) {
-        if (ev.type === "shortcut") handleShortcut(ev);
-        else if (ev.type === "shared") handleShared(ev);
-        else if (ev.type === "notification_action") handleNotif(ev);
-      }
-    });
+    if (client) {
+      void consumePendingNativeEvents().then((events) => {
+        for (const ev of events) {
+          if (ev.type === "shortcut") handleShortcut(ev);
+          else if (ev.type === "shared") handleShared(ev);
+          else if (ev.type === "notification_action") handleNotif(ev);
+        }
+      });
+    }
     return () => {
       offShortcut();
       offShared();
       offNotif();
     };
-  }, [client, activeDevice, activeSessionId, activeSession, draftTarget, deviceInfo]);
+  }, [client, activeDevice, activeSessionId, activeSession, draftTarget, deviceInfo, approvalsByDevice, sessionsByDevice, sessions]);
 
   async function handleSteerPrompt(
     steerText: string,
@@ -4452,23 +4566,50 @@ export function App() {
       }
       showToast(res?.reason || "当前暂不支持实时纠偏，已保留输入内容");
       return false;
-    } catch {
-      // Fallback for older daemon builds: cancel then send
-      await handleCancelTurn();
-      await new Promise((r) => setTimeout(r, 400));
-      const sent = await handleSendPrompt(steerText, steerImages, steerAttachments);
-      return Boolean(sent);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (/unknown rpc method/i.test(msg)) {
+        // Explicit compatibility fallback ONLY for older daemon builds without session.steer
+        const cancelled = await handleCancelTurn();
+        if (!cancelled) return false;
+        await new Promise((r) => setTimeout(r, 400));
+        const sent = await handleSendPrompt(steerText, steerImages, steerAttachments);
+        return Boolean(sent);
+      }
+      showToast(msg || "实时纠偏未确认送达，已保留输入内容");
+      return false;
     }
   }
 
   async function handleSteerQueuedPrompt(id: string) {
     const key = activeQueueKey();
-    if (!key) return;
-    const item = (queuedPromptsRef.current[key] ?? []).find((q) => q.id === id);
+    if (!key || pushingQueueId) return;
+    const list = queuedPromptsRef.current[key] ?? [];
+    const item = list.find((q) => q.id === id);
     if (!item) return;
-    const ok = await handleSteerPrompt(item.text, item.images, item.attachments);
-    if (ok) {
-      handleRemoveQueuedPrompt(id);
+
+    setPushingQueueId(id);
+    mutatedQueueKeysRef.current.add(key);
+    const remaining = list.filter((q) => q.id !== id);
+    const nextQueues = { ...queuedPromptsRef.current };
+    if (remaining.length === 0) delete nextQueues[key];
+    else nextQueues[key] = remaining;
+    queuedPromptsRef.current = nextQueues;
+    setQueuedPromptsByKey(nextQueues);
+    persistSessionQueue(key, remaining, Boolean(queuePausedRef.current[key]));
+
+    try {
+      const ok = await handleSteerPrompt(item.text, item.images, item.attachments);
+      if (!ok) {
+        const cur = (queuedPromptsRef.current[key] ?? []).filter((q) => q.id !== item.id);
+        const restored = [item, ...cur];
+        const rq = { ...queuedPromptsRef.current, [key]: restored };
+        queuedPromptsRef.current = rq;
+        setQueuedPromptsByKey(rq);
+        persistSessionQueue(key, restored, Boolean(queuePausedRef.current[key]));
+      }
+    } finally {
+      setPushingQueueId(null);
     }
   }
 
@@ -4494,42 +4635,58 @@ export function App() {
     const baseCwd = currentProjectDir || deviceInfo?.defaultCwd || ".";
     const stamp = Date.now().toString(36).slice(-5);
     const variants: Array<{ sessionId: string; label: string; branch: string; hint?: string }> = [];
+    const failedLabels: string[] = [];
 
     for (let i = 0; i < params.count; i++) {
       const label = `方案 ${String.fromCharCode(65 + i)}`;
       const branch = `bestof-${stamp}-${String.fromCharCode(97 + i)}`;
       const hint = params.hints[i] || "";
-      const wt = await client.call<{
-        path: string;
-        branch: string;
-        projectId?: string;
-        projectName?: string;
-      }>(
-        devId,
-        "workspace.gitWorktreeAdd",
-        { path: baseCwd, baseBranch: params.baseBranch || "HEAD", newBranch: branch },
-        20_000
-      );
-      const created = await client.call<{ sessionId: string }>(
-        devId,
-        "session.create",
-        {
-          cwd: wt.path,
-          projectId: wt.projectId,
-          projectName: wt.projectName
-        },
-        15_000
-      );
-      const fullPrompt = hint
-        ? `【${label} · ${hint}】\n${params.prompt}`
-        : params.prompt;
-      void client.call(
-        devId,
-        "session.prompt",
-        { sessionId: created.sessionId, text: fullPrompt, cwd: wt.path },
-        30_000
-      ).catch(() => undefined);
-      variants.push({ sessionId: created.sessionId, label, branch: wt.branch, hint });
+      try {
+        const wt = await client.call<{
+          path: string;
+          branch: string;
+          projectId?: string;
+          projectName?: string;
+        }>(
+          devId,
+          "workspace.gitWorktreeAdd",
+          { path: baseCwd, baseBranch: params.baseBranch || "HEAD", newBranch: branch },
+          25_000
+        );
+        const created = await client.call<{
+          config?: SessionConfigState;
+          cwd?: string;
+        }>(
+          devId,
+          "session.create",
+          {
+            cwd: wt.path,
+            projectId: wt.projectId,
+            projectName: wt.projectName
+          },
+          20_000
+        );
+        const newSid = created?.config?.sessionId;
+        if (!newSid) {
+          throw new Error("创建方案会话未返回有效编号");
+        }
+        const fullPrompt = hint
+          ? `【${label} · ${hint}】\n${params.prompt}`
+          : params.prompt;
+        await client.call(
+          devId,
+          "session.prompt",
+          { sessionId: newSid, text: fullPrompt, cwd: wt.path },
+          30_000
+        );
+        variants.push({ sessionId: newSid, label, branch: wt.branch, hint });
+      } catch {
+        failedLabels.push(label);
+      }
+    }
+
+    if (variants.length === 0) {
+      throw new Error("所有并行方案均启动失败，请确认当前目录为已初始化的代码仓库");
     }
 
     const group = {
@@ -4539,12 +4696,25 @@ export function App() {
       variants
     };
     persistBestOfN([group, ...bestOfNGroups]);
-    showToast(`已启动 ${variants.length} 个隔离方案并行执行`);
+    refreshSessionsOnly(devId);
+    showToast(
+      failedLabels.length > 0
+        ? `已启动 ${variants.length} 个方案（${failedLabels.join("、")} 启动失败）`
+        : `已启动 ${variants.length} 个隔离方案并行执行`
+    );
     const first = variants[0];
     if (first) {
-      setActiveSessionId(first.sessionId);
-      setMobileView("chat");
-      persistLastMobileView("chat");
+      const existing = sessionsRef.current.find((s) => s.sessionId === first.sessionId);
+      const summary: SessionSummary = existing ?? {
+        sessionId: first.sessionId,
+        title: `${first.label} · ${params.prompt.slice(0, 24)}`,
+        cwd: baseCwd,
+        updatedAt: new Date().toISOString(),
+        running: true,
+        source: "acp",
+        meta: { sessionId: first.sessionId }
+      };
+      void handleSelectSession(summary, devId);
     }
   }
 
@@ -4558,18 +4728,32 @@ export function App() {
   function handleOpenHistorySession(idPrefix: string) {
     const clean = idPrefix.trim().toLowerCase();
     if (!clean) return;
-    const localHit = sessions.find((s) => s.sessionId.toLowerCase().startsWith(clean));
-    if (localHit) {
-      void handleSelectSession(localHit);
+    const localHits = sessions.filter((s) => s.sessionId.toLowerCase().startsWith(clean));
+    if (localHits.length === 1) {
+      void handleSelectSession(localHits[0]!);
       return;
     }
+    if (localHits.length > 1) {
+      showToast("匹配到多个历史对话，请从对话列表精确打开");
+      return;
+    }
+    const crossHits: Array<{ devId: string; session: SessionSummary }> = [];
     for (const [devId, list] of Object.entries(sessionsByDevice)) {
-      const hit = list.find((s) => s.sessionId.toLowerCase().startsWith(clean));
-      if (hit) {
-        if (devId !== activeDevice?.deviceId) handleSwitchDevice(devId);
-        void handleSelectSession(hit);
-        return;
+      for (const s of list) {
+        if (s.sessionId.toLowerCase().startsWith(clean)) {
+          crossHits.push({ devId, session: s });
+        }
       }
+    }
+    if (crossHits.length === 1) {
+      const hit = crossHits[0]!;
+      if (hit.devId !== activeDevice?.deviceId) handleSwitchDevice(hit.devId);
+      void handleSelectSession(hit.session, hit.devId);
+      return;
+    }
+    if (crossHits.length > 1) {
+      showToast("匹配到多个历史对话，请从对话列表精确打开");
+      return;
     }
     showToast("未在当前列表中找到对应历史对话");
   }
@@ -4790,12 +4974,7 @@ export function App() {
         showToast(err instanceof Error ? err.message : "截屏失败");
       }
     } finally {
-      if (
-        activeDeviceIdRef.current === devId &&
-        contextEpochRef.current === reqEpoch
-      ) {
-        setLoadingScreenShot(false);
-      }
+      setLoadingScreenShot(false);
     }
   }
 
@@ -6188,7 +6367,7 @@ export function App() {
           aggregatedSessions={aggregatedSessions}
           onSelectAggregatedSession={(devId, s) => {
             if (devId !== activeDevice?.deviceId) handleSwitchDevice(devId);
-            void handleSelectSession(s);
+            void handleSelectSession(s, devId);
           }}
           onOpenAutomations={() => setAutomationsOpen(true)}
           automationsUnreadCount={automationsUnreadCount}
@@ -6487,7 +6666,9 @@ export function App() {
             onRemoveQueuedPrompt={handleRemoveQueuedPrompt}
             onClearQueuedPrompts={handleClearQueuedPrompts}
             onResumeQueueAutoDrain={handleResumeQueueAutoDrain}
-            onCancelTurn={handleCancelTurn}
+            onCancelTurn={async () => {
+              await handleCancelTurn();
+            }}
             onUpdateConfig={handleUpdateConfig}
             onUpdateMeta={handleUpdateMeta}
             onDeleteSession={handleDeleteSession}
@@ -6526,6 +6707,8 @@ export function App() {
             inspectorTabCount={resolvedInspectorTabs.length}
             drawerHalfOpen={inspectorSnap === "half" && !keyboardOpen}
             keyboardOpen={keyboardOpen}
+            incomingSharePayload={incomingSharePayload}
+            voiceTriggerSeq={voiceTriggerSeq}
             onToast={showToast}
           />
         </main>
@@ -6592,7 +6775,10 @@ export function App() {
               push ? "提交完成后请一并推送到远程仓库。" : "本次仅本地提交，暂不推送远端。"
             ];
             const sent = await handleSendPrompt(parts.join("\n"), []);
-            if (sent !== false) showToast("已发送验收提交指令");
+            if (sent === false) {
+              throw new Error("发送验收提交指令失败，请检查连接后重试");
+            }
+            showToast("已发送验收提交指令");
           }}
           isSideQuestionSession={Boolean(
             activeSession?.meta.isSideQuestion ||
@@ -6708,6 +6894,7 @@ export function App() {
             deviceOnline={activeOnline}
             defaultCwd={currentProjectDir || deviceInfo?.defaultCwd || "."}
             onUnreadChange={setAutomationsUnreadCount}
+            refreshPulse={automationsRefreshPulse}
             onOpenSession={(sid) => {
               const hit = sessions.find((s) => s.sessionId === sid);
               if (hit) void handleSelectSession(hit);
@@ -6719,7 +6906,11 @@ export function App() {
             }}
             onStartFollowUp={(cwd, promptText) => {
               handleStartNewDraft(cwd);
-              void handleSendPrompt(promptText, []);
+              setIncomingSharePayload({
+                id: ++shareSeqRef.current,
+                text: promptText
+              });
+              showToast("已预填巡检跟进内容，确认目录后即可发送");
             }}
             onToast={showToast}
           />

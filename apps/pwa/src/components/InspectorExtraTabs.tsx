@@ -43,6 +43,7 @@ export function LocalPreviewTabBody({
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<LocalPreviewFetchResult | null>(null);
   const reqSeqRef = useRef(0);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
     setHistory([initialUrl]);
@@ -57,7 +58,9 @@ export function LocalPreviewTabBody({
   async function loadUrl(target: string) {
     const clean = target.trim();
     if (!clean) return;
+    const seq = ++reqSeqRef.current;
     if (!isSafeLocalPreviewUrl(clean)) {
+      setLoading(false);
       setResult({
         ok: false,
         url: clean,
@@ -72,6 +75,7 @@ export function LocalPreviewTabBody({
       return;
     }
     if (!client || !activeDeviceId || !deviceOnline) {
+      setLoading(false);
       setResult({
         ok: false,
         url: clean,
@@ -85,7 +89,6 @@ export function LocalPreviewTabBody({
       });
       return;
     }
-    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const res = await client.call<LocalPreviewFetchResult>(
@@ -137,6 +140,7 @@ export function LocalPreviewTabBody({
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
+      if (iframeRef.current && ev.source !== iframeRef.current.contentWindow) return;
       if (!ev.data || ev.data.type !== "agy-local-preview-nav") return;
       const next = typeof ev.data.url === "string" ? ev.data.url : "";
       if (!next) return;
@@ -249,6 +253,7 @@ export function LocalPreviewTabBody({
 
         {result?.ok && (
           <iframe
+            ref={iframeRef}
             sandbox="allow-scripts allow-forms"
             srcDoc={result.html}
             title={currentUrl}
@@ -316,9 +321,16 @@ export function ScreenTabBody({
 
   const shownFrame =
     selectedHistoryIdx !== null ? history[selectedHistoryIdx] ?? screenShot : screenShot;
+  const viewingHistory = selectedHistoryIdx !== null && selectedHistoryIdx > 0;
 
   async function sendScreenAction(action: ScreenInteractParams) {
     if (!client || !activeDeviceId || !deviceOnline || controlBusy) return;
+    if (viewingHistory) {
+      const msg = "当前正在查看历史回放画面，请先切回最新实时画面后再操作电脑";
+      setControlHint(msg);
+      onToast(msg);
+      return;
+    }
     setControlBusy(true);
     try {
       const res = await client.call<ScreenInteractResult>(
@@ -352,7 +364,7 @@ export function ScreenTabBody({
             <span className="ios-headline text-[var(--label)]">桌面屏幕</span>
             {takingControl && (
               <span className="px-2 py-0.5 rounded-full bg-[rgba(255,149,0,0.16)] text-[var(--ios-orange)] text-[11px] font-semibold">
-                由你控制
+                {viewingHistory ? "回放只读" : "遥控中"}
               </span>
             )}
             {liveWatch && !takingControl && (
@@ -399,8 +411,10 @@ export function ScreenTabBody({
       <div className="flex items-center justify-between gap-2 rounded-[12px] bg-[var(--fill-4)] px-3 py-2">
         <span className="ios-caption text-[var(--label-2)] min-w-0">
           {takingControl
-            ? "点按画面可直接点击电脑对应位置，完成后记得交还代理"
-            : "需要登录网页、扫码或点验证码时，可临时接管电脑屏幕操作"}
+            ? viewingHistory
+              ? "正在查看历史回放帧，操作已锁定；切回最新画面后可继续遥控"
+              : "远程键鼠已开启（不自动暂停代理）：点按画面即可点击电脑位置"
+            : "需要登录网页、扫码或点验证码时，可开启远程键鼠临时操作电脑屏幕"}
         </span>
         <IOSButton
           size="sm"
@@ -411,14 +425,15 @@ export function ScreenTabBody({
             setTakingControl(next);
             setControlHint(null);
             if (next) {
+              setSelectedHistoryIdx(null);
               setLiveWatch(true);
-              if (!screenShot) onCaptureScreen();
+              onCaptureScreen();
             }
           }}
           className="shrink-0"
         >
           <Hand className="w-3.5 h-3.5" strokeWidth={2.1} />
-          {takingControl ? "交还代理" : "接管控制"}
+          {takingControl ? "关闭遥控" : "开启遥控"}
         </IOSButton>
       </div>
 
@@ -434,7 +449,7 @@ export function ScreenTabBody({
       {shownFrame ? (
         <div
           onClick={(e) => {
-            if (!takingControl) {
+            if (!takingControl || viewingHistory) {
               onZoomScreen();
               return;
             }
@@ -472,7 +487,7 @@ export function ScreenTabBody({
         </div>
       )}
 
-      {takingControl && (
+      {takingControl && !viewingHistory && (
         <div className="rounded-[12px] bg-[var(--fill-4)] p-2.5 space-y-2">
           <form
             className="flex items-center gap-2"

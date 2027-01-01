@@ -71,6 +71,7 @@ import {
   isNativeIOSApp,
   lockNativeAppNow,
   openNativeServerSettings,
+  requestNativeNotificationPermission,
   setNativeBiometricEnabled,
   setNativeRelockMinutes,
   subscribeNativeIOSState
@@ -243,19 +244,30 @@ export function DevicesView({
   const [plugins, setPlugins] = useState<InstalledPluginItem[]>([]);
   const [loadingPlugins, setLoadingPlugins] = useState(false);
   const [togglingPluginId, setTogglingPluginId] = useState<string | null>(null);
+  const [activePluginsDeviceId, setActivePluginsDeviceId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPlugins([]);
+    setActivePluginsDeviceId(null);
+    setPluginsOpen(false);
+  }, [activeDevice?.deviceId]);
 
   async function loadPlugins() {
     if (!activeDevice || !activeOnline) return;
+    const reqDevId = activeDevice.deviceId;
+    setActivePluginsDeviceId(reqDevId);
     setLoadingPlugins(true);
     try {
       const res = await client.call<{ plugins: InstalledPluginItem[] }>(
-        activeDevice.deviceId,
+        reqDevId,
         "plugins.list",
         {},
         8_000
       );
+      if (activeDevice.deviceId !== reqDevId) return;
       setPlugins(res.plugins ?? []);
     } catch (err) {
+      if (activeDevice.deviceId !== reqDevId) return;
       const msg = err instanceof Error ? err.message : "";
       onToast(
         /unknown rpc method/i.test(msg)
@@ -269,17 +281,21 @@ export function DevicesView({
 
   async function handleTogglePlugin(plugin: InstalledPluginItem) {
     if (!activeDevice || !activeOnline) return;
+    const reqDevId = activeDevice.deviceId;
+    if (activePluginsDeviceId && activePluginsDeviceId !== reqDevId) return;
     setTogglingPluginId(plugin.id);
     try {
       const res = await client.call<{ plugins: InstalledPluginItem[] }>(
-        activeDevice.deviceId,
+        reqDevId,
         "plugins.toggle",
         { pluginId: plugin.id, enabled: !plugin.enabled },
         8_000
       );
+      if (activeDevice.deviceId !== reqDevId) return;
       setPlugins(res.plugins ?? []);
       onToast(plugin.enabled ? `已停用「${plugin.name}」` : `已启用「${plugin.name}」`);
     } catch (err) {
+      if (activeDevice.deviceId !== reqDevId) return;
       onToast(err instanceof Error ? err.message : "切换插件状态失败");
     } finally {
       setTogglingPluginId(null);
@@ -1395,6 +1411,29 @@ export function DevicesView({
         )}
 
         {/* ------------ App Version, Diagnostics & Update ------------ */}
+        {nativeIOS && (
+          <ListSection
+            header="原生通知快捷操作"
+            footer="授权后，在通知栏即可直接「允许一次」「拒绝」或输入替代指令回复。"
+          >
+            <ListRow
+              icon={<BellRing className={iconCls} strokeWidth={2} />}
+              iconBg="bg-[var(--ios-orange)]"
+              title="开启通知栏直批与角标"
+              detail="授权"
+              chevron
+              onClick={() => {
+                void requestNativeNotificationPermission().then((granted) => {
+                  onToast(
+                    granted
+                      ? "已开启 iOS 原生交互通知"
+                      : "未获得通知权限，请在系统设置中开启"
+                  );
+                });
+              }}
+            />
+          </ListSection>
+        )}
         {activeDevice && activeOnline && (
           <ListSection
             header="电脑端扩展"

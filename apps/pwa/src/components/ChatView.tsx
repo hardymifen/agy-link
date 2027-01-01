@@ -389,6 +389,13 @@ interface ChatViewProps {
   inspectorTabCount?: number;
   drawerHalfOpen?: boolean;
   keyboardOpen?: boolean;
+  incomingSharePayload?: {
+    id: number;
+    text?: string;
+    images?: PromptImage[];
+    attachments?: PromptFileAttachment[];
+  } | null;
+  voiceTriggerSeq?: number;
   onComposerFocusChange?: (focused: boolean) => void;
   onToast: (msg: string) => void;
 }
@@ -666,6 +673,8 @@ export function ChatView({
   inspectorTabCount = 0,
   drawerHalfOpen = false,
   keyboardOpen = false,
+  incomingSharePayload = null,
+  voiceTriggerSeq = 0,
   onComposerFocusChange,
   onToast
 }: ChatViewProps) {
@@ -693,6 +702,9 @@ export function ChatView({
   const [queueCollapsed, setQueueCollapsed] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
+  const [steering, setSteering] = useState(false);
+  const handledShareIdRef = useRef(0);
+  const handledVoiceSeqRef = useRef(0);
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelMoreOpen, setModelMoreOpen] = useState(false);
@@ -869,6 +881,37 @@ export function ChatView({
     latestDraftRef.current = draft;
     setComposerDraft(activeContextKey, draft);
   }, [text, images, attachments, activeContextKey, isContextTransitionRender]);
+
+  // Apply reactive shared/follow-up payloads directly into the live composer
+  useEffect(() => {
+    if (!incomingSharePayload || incomingSharePayload.id === handledShareIdRef.current) return;
+    handledShareIdRef.current = incomingSharePayload.id;
+    if (incomingSharePayload.text) {
+      setText((prev) =>
+        prev.trim()
+          ? `${prev.trimEnd()}\n${incomingSharePayload.text}`
+          : incomingSharePayload.text!
+      );
+    }
+    if (incomingSharePayload.images?.length) {
+      setImages((prev) => [...prev, ...incomingSharePayload.images!].slice(0, 4));
+    }
+    if (incomingSharePayload.attachments?.length) {
+      setAttachments((prev) => [...prev, ...incomingSharePayload.attachments!].slice(0, 6));
+    }
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [incomingSharePayload]);
+
+  // Trigger voice recording from iOS quick shortcut if possible, with friendly fallback
+  useEffect(() => {
+    if (!voiceTriggerSeq || voiceTriggerSeq === handledVoiceSeqRef.current) return;
+    handledVoiceSeqRef.current = voiceTriggerSeq;
+    try {
+      void toggleVoice();
+    } catch {
+      onToast("请轻点右下角麦克风按钮开始语音输入");
+    }
+  }, [voiceTriggerSeq]);
 
   const deviceOnline = activeDevice
     ? Boolean(presence[activeDevice.deviceId]?.online) && !linkRevoked
@@ -3075,18 +3118,46 @@ export function ChatView({
                               : "max-w-[85%] rounded-[18px] rounded-br-[6px] px-3.5 py-2 bg-[var(--accent-soft)] ring-[0.5px] ring-inset ring-[rgba(37,99,235,0.16)] focus-visible:ring-2 focus-visible:ring-[var(--ios-blue)] outline-none text-[var(--label)] text-[15.5px] leading-[1.6] whitespace-pre-wrap break-words select-text cursor-pointer"
                           }
                         >
-                          {parsedSkills.segments.map((seg, si) =>
-                            seg.type === "skill" ? (
-                              <InlineSkillPill
-                                key={`${seg.command.name}-${si}`}
-                                command={seg.command}
-                                variant="neutral"
-                                onInspect={setInspectingSkill}
-                              />
-                            ) : (
-                              <span key={si}>{seg.value}</span>
-                            )
-                          )}
+                          {parsedSkills.segments.map((seg, si) => {
+                            if (seg.type === "skill") {
+                              return (
+                                <InlineSkillPill
+                                  key={`${seg.command.name}-${si}`}
+                                  command={seg.command}
+                                  variant="neutral"
+                                  onInspect={setInspectingSkill}
+                                />
+                              );
+                            }
+                            const parts = seg.value.split(
+                              /(\[历史对话:\s*[^\]()]+?\s*\([A-Za-z0-9_-]{6,16}\)\])/g
+                            );
+                            return (
+                              <span key={si}>
+                                {parts.map((part, pi) => {
+                                  const m = /^\[历史对话:\s*([^\]()]+?)\s*\(([A-Za-z0-9_-]{6,16})\)\]$/.exec(
+                                    part
+                                  );
+                                  if (m && onOpenHistorySession) {
+                                    return (
+                                      <button
+                                        key={pi}
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onOpenHistorySession(m[2]!);
+                                        }}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 mx-0.5 rounded-[6px] bg-[var(--fill-3)] text-[var(--ios-blue)] text-[12.5px] font-medium align-baseline"
+                                      >
+                                        💬 {m[1]!.trim()}
+                                      </button>
+                                    );
+                                  }
+                                  return <span key={pi}>{part}</span>;
+                                })}
+                              </span>
+                            );
+                          })}
                         </div>
                       );
                     })()}
@@ -3876,10 +3947,10 @@ export function ChatView({
                                 {running && onSteerQueuedPrompt && (
                                   <button
                                     type="button"
-                                    disabled={deviceOffline || isPushing}
+                                    disabled={deviceOffline || isPushing || steering}
                                     onClick={() => void onSteerQueuedPrompt(qItem.id)}
                                     title="中断当前方向并立刻按此消息纠偏"
-                                    className="ios-press h-7 px-2.5 rounded-full bg-[rgba(255,149,0,0.16)] text-[var(--ios-orange)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                                    className="ios-press min-h-[34px] px-2.5 rounded-full bg-[rgba(255,149,0,0.16)] text-[var(--ios-orange)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
                                   >
                                     纠偏
                                   </button>
@@ -3887,10 +3958,10 @@ export function ChatView({
                                 {onPushQueuedPrompt && (
                                   <button
                                     type="button"
-                                    disabled={deviceOffline || isPushing}
+                                    disabled={deviceOffline || isPushing || running}
                                     onClick={() => void onPushQueuedPrompt(qItem.id)}
-                                    title="立即手动推入当前对话"
-                                    className="ios-press h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                                    title={running ? "当前轮次运行中，请使用「纠偏」或等待完成" : "立即手动推入当前对话"}
+                                    className="ios-press min-h-[34px] px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] text-[13px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
                                   >
                                     {isPushing && <Loader2 className="w-3 h-3 animate-spin" />}
                                     推入
@@ -4416,7 +4487,7 @@ export function ChatView({
                   }}
                   className="pointer-events-auto ios-anim-pop absolute bottom-full left-3 right-3 mb-1.5 z-40 rounded-[18px] ios-menu-glass p-3 overflow-y-auto overscroll-contain ring-[0.5px] ring-inset ring-[var(--separator)]"
                 >
-                  <div className={`grid gap-1.5 ${onOpenBestOfN ? "grid-cols-6" : "grid-cols-5"}`}>
+                  <div className={`grid gap-2 ${onOpenBestOfN ? "grid-cols-3 sm:grid-cols-6" : "grid-cols-3 sm:grid-cols-5"}`}>
                     {(
                       [
                         {
@@ -4812,6 +4883,44 @@ export function ChatView({
                 </div>
               )}
 
+              {/* Compact live-steer action bar above composer when running with unsent draft */}
+              {running && onSteerPrompt && (text.trim() || images.length > 0 || attachments.length > 0) && (
+                <div className="pb-1.5 flex items-center justify-between gap-2">
+                  <span className="ios-caption text-[var(--label-2)] truncate">
+                    点发送加入队列，或立刻按当前内容纠偏
+                  </span>
+                  <button
+                    type="button"
+                    disabled={deviceOffline || steering}
+                    onClick={() => {
+                      const originKey = activeContextKeyRef.current;
+                      const originText = text;
+                      const draftImgs = images;
+                      const draftAtts = attachments.length > 0 ? attachments : undefined;
+                      setSteering(true);
+                      void onSteerPrompt(originText, draftImgs, draftAtts)
+                        .then((ok) => {
+                          if (
+                            ok !== false &&
+                            activeContextKeyRef.current === originKey &&
+                            latestDraftRef.current.text === originText
+                          ) {
+                            setText("");
+                            setImages([]);
+                            setAttachments([]);
+                            clearComposerDraft(originKey);
+                          }
+                        })
+                        .finally(() => setSteering(false));
+                    }}
+                    className="ios-press shrink-0 h-8 px-3 rounded-full bg-[rgba(255,149,0,0.18)] text-[var(--ios-orange)] text-[12.5px] font-semibold inline-flex items-center gap-1 disabled:opacity-45"
+                  >
+                    {steering && <Loader2 className="w-3 h-3 animate-spin" />}
+                    立刻纠偏
+                  </button>
+                </div>
+              )}
+
               {(activeDevice || draftParsedSkills.invoked.length > 0) && (
                 <div className="flex items-center gap-1.5 pb-1 overflow-x-auto no-scrollbar">
                   {activeDevice && (
@@ -5192,40 +5301,15 @@ export function ChatView({
                       </button>
                     )}
                     {running ? (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {onSteerPrompt && (text.trim() || images.length > 0 || attachments.length > 0) && (
-                          <button
-                            type="button"
-                            disabled={deviceOffline}
-                            onClick={() => {
-                              const draftText = text;
-                              const draftImgs = images;
-                              const draftAtts = attachments.length > 0 ? attachments : undefined;
-                              void onSteerPrompt(draftText, draftImgs, draftAtts).then((ok) => {
-                                if (ok !== false) {
-                                  setText("");
-                                  setImages([]);
-                                  setAttachments([]);
-                                  clearComposerDraft(activeContextKey);
-                                }
-                              });
-                            }}
-                            title="不中断思路，立刻按当前输入纠偏"
-                            className="ios-press h-11 px-3 rounded-full bg-[rgba(255,149,0,0.18)] text-[var(--ios-orange)] text-[12.5px] font-semibold inline-flex items-center whitespace-nowrap disabled:opacity-45"
-                          >
-                            立刻纠偏
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void onCancelTurn()}
-                          title="中途打断"
-                          aria-label="中途打断"
-                          className="ios-press w-11 h-11 rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center"
-                        >
-                          <Square className="w-3.5 h-3.5" fill="currentColor" strokeWidth={0} />
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void onCancelTurn()}
+                        title="中途打断"
+                        aria-label="中途打断"
+                        className="ios-press w-11 h-11 rounded-full bg-[var(--ios-red)] text-white flex items-center justify-center shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" fill="currentColor" strokeWidth={0} />
+                      </button>
                     ) : primaryAction ? null : (
                       <button
                         type="button"

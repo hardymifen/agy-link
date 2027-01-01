@@ -133,6 +133,58 @@ test("plugins-manager lists counts, toggles atomically preserving other keys, an
     assert.equal(saved.plugins["demo-plugin"].enabled, false);
 
     assert.throws(() => toggleInstalledPlugin("../evil", false, tmp), /不合法/);
+
+    // Malformed config.json must fail closed and preserve original bytes
+    fs.writeFileSync(path.join(tmp, "config.json"), "{not-valid-json");
+    assert.throws(() => toggleInstalledPlugin("demo-plugin", true, tmp), /格式异常|读取电脑端配置文件失败/);
+    assert.equal(fs.readFileSync(path.join(tmp, "config.json"), "utf8"), "{not-valid-json");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AutomationManager replaces interrupted placeholder summary on recovery", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-auto-recover-"));
+  const filePath = path.join(tmp, "automations.json");
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify({
+      version: 1,
+      tasks: [
+        {
+          id: "auto_1",
+          name: "Interrupted",
+          prompt: "check",
+          cwd: tmp,
+          scheduleKind: "daily",
+          dailyTime: "09:00",
+          enabled: true,
+          createdAt: 1,
+          updatedAt: 1,
+          lastStatus: "running"
+        }
+      ],
+      runs: [
+        {
+          id: "run_1",
+          automationId: "auto_1",
+          automationName: "Interrupted",
+          cwd: tmp,
+          prompt: "check",
+          startedAt: 1,
+          status: "running",
+          summary: "正在后台执行巡检…",
+          read: false
+        }
+      ]
+    })
+  );
+  try {
+    const mgr = new AutomationManager({ filePath, executor: async () => ({ summary: "ok" }) });
+    const list = mgr.list();
+    assert.equal(list.tasks[0]?.lastStatus, "idle");
+    assert.equal(list.runs[0]?.status, "error");
+    assert.match(list.runs[0]?.summary || "", /中断/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

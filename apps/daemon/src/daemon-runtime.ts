@@ -1042,8 +1042,10 @@ export class DaemonRuntime {
               onSessionEvent: () => undefined
             }
           });
+          if (res.cancelled) {
+            throw new Error("巡检任务已取消");
+          }
           return {
-            sessionId: sid,
             summary: res.assistantText || `${automationName} 已执行完成`
           };
         }
@@ -1058,7 +1060,10 @@ export class DaemonRuntime {
           projectPath: safeCwd,
           lastViewedAt: new Date().toISOString()
         });
-        await bridge.sendPrompt(created.sessionId, { text: prompt, cwd: safeCwd });
+        const promptRes = await bridge.sendPrompt(created.sessionId, { text: prompt, cwd: safeCwd });
+        if (promptRes.stopReason === "cancelled") {
+          throw new Error("巡检任务已取消");
+        }
         let summary = `${automationName} 已完成，可点击会话查看详细结果。`;
         try {
           const items = this.brainWatcher.readTranscript(created.sessionId, 5).items;
@@ -5880,11 +5885,17 @@ export class DaemonRuntime {
         } else {
           await this.resolveSessionBridge(sessionId).cancelSession(sessionId).catch(() => undefined);
         }
-        const deadline = Date.now() + 1500;
+        const deadline = Date.now() + 2500;
         while (this.isSessionActivelyRunning(sessionId) && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 100));
         }
-        this.inFlightPrompts.delete(sessionId);
+        if (this.isSessionActivelyRunning(sessionId)) {
+          return {
+            steered: false,
+            via,
+            reason: "上一轮尚未完全停止，请稍候重试或先点击停止"
+          };
+        }
         const docUploadDir = path.join(
           this.brainWatcher.getBrainDir(),
           UUID_RE.test(sessionId) ? path.basename(sessionId) : "shared-uploads",
@@ -5897,6 +5908,11 @@ export class DaemonRuntime {
         );
         this.inFlightPrompts.add(sessionId);
         try {
+          void this.broadcastEvent("session.event", {
+            sessionId,
+            kind: "user_prompt",
+            text: displayText || text
+          });
           void this.sendPromptSmart(sessionId, {
             text,
             displayText,

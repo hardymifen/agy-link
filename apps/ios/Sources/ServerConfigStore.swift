@@ -108,13 +108,27 @@ final class ServerConfigStore: ObservableObject {
         let accessed = fileURL.startAccessingSecurityScopedResource()
         defer {
             if accessed { fileURL.stopAccessingSecurityScopedResource() }
+            if fileURL.path.contains("/Documents/Inbox/") {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
         }
-        let maxBytes = 12 * 1024 * 1024
+        let maxBytes = 8 * 1024 * 1024
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
               let size = attrs[.size] as? NSNumber,
-              size.intValue > 0,
-              size.intValue <= maxBytes,
-              let data = try? Data(contentsOf: fileURL) else {
+              size.intValue > 0 else {
+            return
+        }
+        if size.intValue > maxBytes {
+            NativeNotificationManager.shared.enqueueOrDispatch(
+                eventName: "agy:native-shared-payload",
+                payload: [
+                    "type": "shared",
+                    "error": "分享文件超过 8 MB 手机上传上限，请在电脑端直接引用"
+                ]
+            )
+            return
+        }
+        guard let data = try? Data(contentsOf: fileURL) else {
             return
         }
         let fileName = fileURL.lastPathComponent
@@ -137,10 +151,6 @@ final class ServerConfigStore: ObservableObject {
                 "dataBase64": data.base64EncodedString()
             ]
         )
-        // Best-effort cleanup of Inbox temp copies placed by iOS Open-In
-        if fileURL.path.contains("/Documents/Inbox/") {
-            try? FileManager.default.removeItem(at: fileURL)
-        }
     }
 
     static func normalizeInput(_ raw: String) -> NormalizedTarget? {

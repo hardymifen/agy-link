@@ -127,8 +127,9 @@ export function ReviewTabView({
   const [submittingAnnotations, setSubmittingAnnotations] = useState(false);
   const [commitOpen, setCommitOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
-  const [commitPush, setCommitPush] = useState(true);
+  const [commitPush, setCommitPush] = useState(false);
   const [submittingCommit, setSubmittingCommit] = useState(false);
+  const [commitError, setCommitError] = useState<string | null>(null);
 
   const toolbarRef = useRef<HTMLDivElement>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -146,6 +147,10 @@ export function ReviewTabView({
     setAnnotationSummary("");
     setAnnotationFile("");
     setAnnotations([]);
+    setCommitOpen(false);
+    setCommitMessage("");
+    setCommitPush(false);
+    setCommitError(null);
   }, [reviewKey]);
 
   // Outside click & Escape dismissal for all popovers
@@ -655,10 +660,18 @@ export function ReviewTabView({
             <div className="text-[13.5px] font-semibold text-[var(--label)]">
               验收当前改动并让代理提交
             </div>
+            {turnFilter && (
+              <div className="rounded-[8px] bg-[rgba(255,149,0,0.12)] px-2.5 py-1.5 text-[11.5px] text-[var(--ios-orange)]">
+                提示：提交指令会作用于当前工作区全部改动，而非仅本轮筛选文件。
+              </div>
+            )}
             <input
               type="text"
               value={commitMessage}
-              onChange={(e) => setCommitMessage(e.target.value)}
+              onChange={(e) => {
+                setCommitMessage(e.target.value);
+                if (commitError) setCommitError(null);
+              }}
               placeholder="提交说明（可选，留空由代理概括）"
               className="w-full h-9 px-3 rounded-[9px] bg-[var(--fill-3)] text-[13px] text-[var(--label)] outline-none"
             />
@@ -671,11 +684,19 @@ export function ReviewTabView({
                 className="w-4 h-4 accent-[var(--ios-blue)]"
               />
             </label>
+            {commitError && (
+              <div role="status" className="text-[12px] text-[var(--ios-red)] break-words">
+                {commitError}
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 disabled={submittingCommit}
-                onClick={() => setCommitOpen(false)}
+                onClick={() => {
+                  setCommitOpen(false);
+                  setCommitError(null);
+                }}
                 className="ios-press h-8 px-3 rounded-full bg-[var(--fill-3)] text-[var(--label)] text-[12.5px]"
               >
                 取消
@@ -685,12 +706,18 @@ export function ReviewTabView({
                 disabled={submittingCommit}
                 onClick={() => {
                   setSubmittingCommit(true);
+                  setCommitError(null);
                   void onAcceptAndCommit(commitMessage.trim(), commitPush)
                     .then(() => {
                       setCommitOpen(false);
                       setCommitMessage("");
+                      setCommitError(null);
                     })
-                    .catch(() => undefined)
+                    .catch((err) => {
+                      setCommitError(
+                        err instanceof Error ? err.message : "发送提交指令失败，请重试"
+                      );
+                    })
                     .finally(() => setSubmittingCommit(false));
                 }}
                 className="ios-press h-8 px-3.5 rounded-full bg-[var(--ios-blue)] text-white text-[12.5px] font-semibold inline-flex items-center gap-1 disabled:opacity-45"

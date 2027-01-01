@@ -73,6 +73,7 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
     }
 
     func teardownScriptHandlers() {
+        NativeNotificationManager.shared.setWebReady(false)
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
     }
 
@@ -217,6 +218,7 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
     }
 
     private func loadTargetURL(_ url: URL) {
+        NativeNotificationManager.shared.setWebReady(false)
         errorContainer?.isHidden = true
         var req = URLRequest(url: url)
         req.cachePolicy = .useProtocolCachePolicy
@@ -310,6 +312,7 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
             )
             resolveBridgeCall(reqId: reqId, payload: ["ok": true])
         case "consumePendingNativeEvents":
+            NativeNotificationManager.shared.setWebReady(true)
             let events = NativeNotificationManager.shared.drainPendingEvents()
             resolveBridgeCall(reqId: reqId, payload: ["ok": true, "events": events])
         default:
@@ -323,10 +326,17 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
         guard isCurrentWebViewOnTrustedOrigin(),
               let data = try? JSONSerialization.data(withJSONObject: payload),
               let jsonStr = String(data: data, encoding: .utf8) else {
+            NativeNotificationManager.shared.requeueEvent(payload)
             return
         }
         let js = "window.dispatchEvent(new CustomEvent(\(Self.jsStringLiteral(eventName)), { detail: \(jsonStr) }));"
-        webView?.evaluateJavaScript(js, completionHandler: nil)
+        webView?.evaluateJavaScript(js) { _, error in
+            if error != nil {
+                Task { @MainActor in
+                    NativeNotificationManager.shared.requeueEvent(payload)
+                }
+            }
+        }
     }
 
     private func resolveBridgeCall(reqId: String?, payload: [String: Any]) {
@@ -456,6 +466,7 @@ final class WebContainerViewController: UIViewController, WKScriptMessageHandler
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        NativeNotificationManager.shared.setWebReady(false)
         errorContainer?.isHidden = true
         installBootstrapUserScript()
         if let currentURL = webView.url, currentURL.absoluteString != "about:blank" {

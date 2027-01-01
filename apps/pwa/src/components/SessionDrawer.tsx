@@ -589,6 +589,7 @@ export function SessionDrawer({
   const [creatingNewProject, setCreatingNewProject] = useState(false);
   const [createProjectError, setCreateProjectError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [allDevicesLimit, setAllDevicesLimit] = useState(60);
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -2013,25 +2014,31 @@ export function SessionDrawer({
                 </button>
               )}
             </div>
-            {aggregatedSessions.length === 0 ? (
-              <div className="rounded-[14px] bg-[var(--bg-grouped-2)] px-4 py-8 text-center ios-footnote text-[var(--label-2)]">
-                各电脑暂无可展示的对话记录
-              </div>
-            ) : (
-              <div className="rounded-[14px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] overflow-hidden">
-                {aggregatedSessions
-                  .filter((item) => {
-                    const q = query.trim().toLowerCase();
-                    if (!q) return true;
-                    return (
-                      (item.session.title || "").toLowerCase().includes(q) ||
-                      (item.session.projectName || "").toLowerCase().includes(q) ||
-                      item.deviceName.toLowerCase().includes(q)
-                    );
-                  })
-                  .filter((item) => (!onlyAttention ? true : item.needsApproval))
-                  .slice(0, 60)
-                  .map((item, idx) => (
+            {(() => {
+              const filteredAll = aggregatedSessions
+                .filter((item) => {
+                  const q = query.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    (item.session.title || "").toLowerCase().includes(q) ||
+                    (item.session.projectName || "").toLowerCase().includes(q) ||
+                    item.deviceName.toLowerCase().includes(q)
+                  );
+                })
+                .filter((item) => (!onlyAttention ? true : item.needsApproval));
+              if (filteredAll.length === 0) {
+                return (
+                  <div className="rounded-[14px] bg-[var(--bg-grouped-2)] px-4 py-8 text-center ios-footnote text-[var(--label-2)]">
+                    {aggregatedSessions.length === 0
+                      ? "各电脑暂无可展示的对话记录"
+                      : "没有匹配的跨设备对话"}
+                  </div>
+                );
+              }
+              const visibleAll = filteredAll.slice(0, allDevicesLimit);
+              return (
+                <div className="rounded-[14px] bg-[var(--bg-grouped-2)] ring-[0.5px] ring-inset ring-[var(--border-subtle)] overflow-hidden">
+                  {visibleAll.map((item, idx) => (
                     <button
                       key={`${item.deviceId}::${item.session.sessionId}`}
                       type="button"
@@ -2081,8 +2088,18 @@ export function SessionDrawer({
                       ) : null}
                     </button>
                   ))}
-              </div>
-            )}
+                  {filteredAll.length > visibleAll.length && (
+                    <button
+                      type="button"
+                      onClick={() => setAllDevicesLimit((n) => n + 60)}
+                      className="ios-row-press w-full min-h-[44px] text-[13px] font-medium text-[var(--ios-blue)] border-t-[0.5px] border-[var(--separator)]"
+                    >
+                      展开更多（剩余 {filteredAll.length - visibleAll.length} 条）
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </section>
         ) : (
           <>

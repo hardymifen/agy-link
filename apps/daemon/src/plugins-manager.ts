@@ -109,6 +109,21 @@ export function listInstalledPlugins(configRoot = defaultGeminiConfigRoot()): In
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function readJsonObjectStrict(filePath: string): {
+  data: Record<string, unknown>;
+  mode?: number;
+} {
+  if (!fs.existsSync(filePath)) {
+    return { data: {} };
+  }
+  const stat = fs.statSync(filePath);
+  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("电脑端插件配置文件格式异常，已拒绝覆盖写入");
+  }
+  return { data: parsed as Record<string, unknown>, mode: stat.mode & 0o777 };
+}
+
 export function toggleInstalledPlugin(
   pluginId: string,
   enabled: boolean,
@@ -124,7 +139,17 @@ export function toggleInstalledPlugin(
   }
 
   const configPath = path.join(configRoot, "config.json");
-  const configObj = readJsonObject(configPath);
+  let loaded: { data: Record<string, unknown>; mode?: number };
+  try {
+    loaded = readJsonObjectStrict(configPath);
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && /格式异常/.test(err.message)
+        ? err.message
+        : "读取电脑端配置文件失败，已拒绝覆盖写入"
+    );
+  }
+  const configObj = loaded.data;
   const pluginsObj =
     configObj.plugins && typeof configObj.plugins === "object" && !Array.isArray(configObj.plugins)
       ? { ...(configObj.plugins as Record<string, unknown>) }
@@ -139,7 +164,10 @@ export function toggleInstalledPlugin(
 
   fs.mkdirSync(configRoot, { recursive: true });
   const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(configObj, null, 2), "utf8");
+  fs.writeFileSync(tmpPath, JSON.stringify(configObj, null, 2), {
+    encoding: "utf8",
+    mode: loaded.mode ?? 0o600
+  });
   fs.renameSync(tmpPath, configPath);
 
   const updated = listInstalledPlugins(configRoot).find((p) => p.id === id);

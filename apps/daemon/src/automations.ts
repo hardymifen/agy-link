@@ -106,7 +106,9 @@ export class AutomationManager {
         if (r.status === "running") {
           r.status = "error";
           r.finishedAt = Date.now();
-          r.summary = r.summary || "电脑端重启导致本次巡检中断";
+          if (!r.summary || r.summary === "正在后台执行巡检…") {
+            r.summary = "电脑端重启导致本次巡检中断";
+          }
         }
       }
       this.state = { version: 1, tasks, runs };
@@ -271,11 +273,6 @@ export class AutomationManager {
 
     const startedAt = Date.now();
     this.runningTaskIds.add(id);
-    task.lastStatus = "running";
-    task.lastRunAt = startedAt;
-    task.nextRunAt = computeNextRunAt(task, startedAt);
-    task.updatedAt = startedAt;
-
     const run: AutomationRunRecord = {
       id: `run_${crypto.randomUUID().slice(0, 8)}`,
       automationId: task.id,
@@ -287,13 +284,18 @@ export class AutomationManager {
       summary: "正在后台执行巡检…",
       read: false
     };
-    this.state.runs.unshift(run);
-    if (this.state.runs.length > MAX_RUNS) {
-      this.state.runs = this.state.runs.slice(0, MAX_RUNS);
-    }
-    this.persist();
 
     try {
+      task.lastStatus = "running";
+      task.lastRunAt = startedAt;
+      task.nextRunAt = computeNextRunAt(task, startedAt);
+      task.updatedAt = startedAt;
+      this.state.runs.unshift(run);
+      if (this.state.runs.length > MAX_RUNS) {
+        this.state.runs = this.state.runs.slice(0, MAX_RUNS);
+      }
+      this.persist();
+
       const res = await this.executor({
         task: { ...task },
         cwd: task.cwd,
@@ -315,7 +317,11 @@ export class AutomationManager {
       task.updatedAt = Date.now();
     } finally {
       this.runningTaskIds.delete(id);
-      this.persist();
+      try {
+        this.persist();
+      } catch {
+        // avoid masking original failure
+      }
       try {
         this.onRunFinished?.({ ...run });
       } catch {

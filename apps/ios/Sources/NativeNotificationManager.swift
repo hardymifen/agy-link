@@ -14,6 +14,7 @@ final class NativeNotificationManager: NSObject, ObservableObject, UNUserNotific
 
     private var pendingEvents: [[String: Any]] = []
     private var eventListener: ((String, [String: Any]) -> Void)?
+    private var webReady: Bool = false
 
     override private init() {
         super.init()
@@ -61,8 +62,19 @@ final class NativeNotificationManager: NSObject, ObservableObject, UNUserNotific
         self.eventListener = listener
     }
 
+    func setWebReady(_ ready: Bool) {
+        self.webReady = ready
+    }
+
+    func requeueEvent(_ payload: [String: Any]) {
+        pendingEvents.insert(payload, at: 0)
+        if pendingEvents.count > 20 {
+            pendingEvents.removeLast(pendingEvents.count - 20)
+        }
+    }
+
     func enqueueOrDispatch(eventName: String, payload: [String: Any]) {
-        if let listener = eventListener {
+        if webReady, let listener = eventListener {
             listener(eventName, payload)
         } else {
             pendingEvents.append(payload)

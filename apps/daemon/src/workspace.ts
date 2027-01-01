@@ -792,9 +792,9 @@ export class WorkspaceService {
     }
 
     if (ext === ".pdf") {
-      const maxPdfBytes = 12 * 1024 * 1024;
+      const maxPdfBytes = 8 * 1024 * 1024;
       if (st.size > maxPdfBytes) {
-        throw new Error("PDF 体积超过 12MB 手机预览上限，请在电脑端打开查看");
+        throw new Error("PDF 体积超过 8MB 手机传输上限，请在电脑端打开查看");
       }
       return {
         path: safeFile,
@@ -811,9 +811,9 @@ export class WorkspaceService {
 
     const videoMime = VIDEO_MIME_MAP[ext];
     if (videoMime) {
-      const maxVideoBytes = 16 * 1024 * 1024;
+      const maxVideoBytes = 9 * 1024 * 1024;
       if (st.size > maxVideoBytes) {
-        throw new Error("视频体积超过 16MB 手机预览上限，请在电脑端打开查看");
+        throw new Error("视频体积超过 9MB 手机传输上限，请在电脑端打开查看");
       }
       return {
         path: safeFile,
@@ -1231,10 +1231,23 @@ export class WorkspaceService {
     if (!/^[A-Za-z0-9._/-]+$/.test(base) || base.startsWith("-") || base.includes("..")) {
       throw new Error("基础分支名称不合法");
     }
-    const slug = branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "task";
+    const slug = branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 44) || "task";
     const parent = path.dirname(safeDir);
     const repoName = path.basename(safeDir);
-    const targetPath = path.join(parent, `${repoName}-wt-${slug}`);
+    let wtRoot = parent;
+    let prefix = `${repoName}-wt-`;
+    try {
+      assertSafePath(path.join(parent, `${prefix}${slug}`), allowedRoots);
+    } catch {
+      wtRoot = path.join(safeDir, ".worktrees");
+      fs.mkdirSync(wtRoot, { recursive: true });
+      prefix = "";
+    }
+    let targetPath = path.join(wtRoot, `${prefix}${slug}`);
+    if (fs.existsSync(targetPath)) {
+      const suffix = Math.random().toString(36).slice(2, 6);
+      targetPath = path.join(wtRoot, `${prefix}${slug}-${suffix}`);
+    }
     assertSafePath(targetPath, allowedRoots);
     if (fs.existsSync(targetPath)) {
       throw new Error(`目标工作区目录已存在：${path.basename(targetPath)}`);
@@ -1303,6 +1316,7 @@ export class WorkspaceService {
     }
     args.push("--", url, targetPath);
 
+    const existedBefore = fs.existsSync(targetPath);
     try {
       await execFileAsync("git", args, {
         cwd: safeParent,
@@ -1310,6 +1324,13 @@ export class WorkspaceService {
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }
       });
     } catch (err) {
+      if (!existedBefore && fs.existsSync(targetPath)) {
+        try {
+          fs.rmSync(targetPath, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
       const msg = err instanceof Error ? err.message : String(err ?? "");
       if (/Authentication failed|Permission denied|could not read Username/i.test(msg)) {
         throw new Error("仓库鉴权失败：请先在电脑端配置好访问权限或改用公开仓库地址");

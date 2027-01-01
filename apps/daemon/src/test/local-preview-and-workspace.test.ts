@@ -88,6 +88,10 @@ test("WorkspaceService previews PDF and video files as base64 with correct kinds
     assert.equal(videoPreview.mimeType, "video/mp4");
     assert.equal(videoPreview.isBase64, true);
     assert.ok(videoPreview.content.length > 0);
+
+    const bigPdfPath = path.join(tmp, "big.pdf");
+    fs.writeFileSync(bigPdfPath, Buffer.alloc(8 * 1024 * 1024 + 16));
+    assert.throws(() => ws.previewFile(bigPdfPath), /8MB/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -140,6 +144,13 @@ test("WorkspaceService discovers rules, browses dirs, creates worktree, and swit
       () => ws.gitCheckoutBranch(repoDir, "main"),
       /未提交|修改|请先/
     );
+
+    // When only repoDir itself is allowed, worktree falls back cleanly to repoDir/.worktrees/
+    const repoOnlyWs = new WorkspaceService(() => [repoDir]);
+    const nestedWt = await repoOnlyWs.gitCreateWorktree(repoDir, "main", "feat/nested-wt");
+    assert.ok(nestedWt.path.includes(".worktrees"));
+    assert.ok(fs.existsSync(nestedWt.path));
+    execFileSync("git", ["worktree", "remove", "--force", nestedWt.path], { cwd: repoDir });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
