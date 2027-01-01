@@ -3661,6 +3661,8 @@ export class BrainWatcher {
         let kind: ArtifactItem["kind"] | null = null;
         if (ext === ".md") kind = "markdown";
         else if (ext === ".html" || ext === ".htm") kind = "html";
+        else if (ext === ".pdf") kind = "pdf";
+        else if ([".mp4", ".m4v", ".webm", ".mov"].includes(ext)) kind = "video";
         else if ([".png", ".jpg", ".jpeg", ".webp", ".svg"].includes(ext)) {
           kind = "image";
         } else if ([".txt", ".json", ".log", ".csv"].includes(ext)) {

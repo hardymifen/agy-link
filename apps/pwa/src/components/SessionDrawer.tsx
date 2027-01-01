@@ -48,6 +48,7 @@ import {
 } from "./ios";
 import { acquireTopOverlay } from "../utils/top-surface";
 import { ActivityInbox } from "./ActivityInbox";
+import { DirectoryBrowserPanel } from "./DirectoryBrowserPanel";
 import { groupActivity, type ActivityIndex, type ActivityRow } from "../store/session-activity";
 
 const emptyIds = new Set<string>();
@@ -563,6 +564,7 @@ export function SessionDrawer({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [createProjectMode, setCreateProjectMode] = useState(false);
+  const [browseProjectMode, setBrowseProjectMode] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
   const [selectedParentDir, setSelectedParentDir] = useState("");
   const [creatingNewProject, setCreatingNewProject] = useState(false);
@@ -588,6 +590,7 @@ export function SessionDrawer({
     setConfirmDeleteId(null);
     setProjectPickerOpen(false);
     setCreateProjectMode(false);
+    setBrowseProjectMode(false);
     setNewProjectName("");
     setCreateProjectError(null);
     setQuery("");
@@ -596,6 +599,7 @@ export function SessionDrawer({
   useEffect(() => {
     if (!projectPickerOpen) {
       setCreateProjectMode(false);
+      setBrowseProjectMode(false);
       setNewProjectName("");
       setCreateProjectError(null);
     }
@@ -2071,15 +2075,22 @@ export function SessionDrawer({
       <IOSSheet
         open={projectPickerOpen}
         onClose={() => setProjectPickerOpen(false)}
-        title={createProjectMode ? "新建项目" : "新建对话到…"}
+        title={
+          createProjectMode
+            ? "新建项目"
+            : browseProjectMode
+              ? "浏览电脑文件夹"
+              : "新建对话到…"
+        }
         grouped
         maxHeight="80dvh"
         left={
-          createProjectMode ? (
+          createProjectMode || browseProjectMode ? (
             <SheetTextButton
               disabled={creatingNewProject}
               onClick={() => {
                 setCreateProjectMode(false);
+                setBrowseProjectMode(false);
                 setCreateProjectError(null);
               }}
             >
@@ -2102,7 +2113,22 @@ export function SessionDrawer({
         }
       >
         <div className="pt-2 pb-2">
-          {createProjectMode ? (
+          {browseProjectMode ? (
+            <DirectoryBrowserPanel
+              client={client}
+              activeDeviceId={activeDeviceId}
+              deviceOnline={Boolean(deviceOnline)}
+              initialPath={selectedCwd || defaultCwd || workspaceRoots[0] || ""}
+              onSelectDirectory={async (dir, pid, pname) => {
+                setSelectedCwd(dir);
+                try {
+                  await createIn(dir, pid, pname);
+                } finally {
+                  setProjectPickerOpen(false);
+                }
+              }}
+            />
+          ) : createProjectMode ? (
             <>
               <ListSection
                 header="项目名称"
@@ -2173,23 +2199,37 @@ export function SessionDrawer({
             </>
           ) : (
             <>
-              {onCreateProject && parentDirOptions.length > 0 && (
+              {(onCreateProject && parentDirOptions.length > 0) || deviceOnline ? (
                 <ListSection>
+                  {onCreateProject && parentDirOptions.length > 0 && (
+                    <ListRow
+                      icon={<FolderPlus className="w-[17px] h-[17px]" strokeWidth={2.2} />}
+                      iconBg="bg-[var(--ios-green)]"
+                      title="新建项目…"
+                      subtitle="在电脑上创建新项目目录并开始对话"
+                      disabled={creatingProject !== null}
+                      chevron
+                      onClick={() => {
+                        setCreateProjectError(null);
+                        setNewProjectName("");
+                        setCreateProjectMode(true);
+                      }}
+                    />
+                  )}
                   <ListRow
-                    icon={<FolderPlus className="w-[17px] h-[17px]" strokeWidth={2.2} />}
-                    iconBg="bg-[var(--ios-green)]"
-                    title="新建项目…"
-                    subtitle="在电脑上创建新项目目录并开始对话"
-                    disabled={creatingProject !== null}
+                    icon={<Folder className="w-[17px] h-[17px]" strokeWidth={2.2} />}
+                    iconBg="bg-[var(--ios-indigo)]"
+                    title="浏览电脑文件夹…"
+                    subtitle="选择任意目录、切换分支或创建隔离工作树"
+                    disabled={creatingProject !== null || !deviceOnline}
                     chevron
                     onClick={() => {
-                      setCreateProjectError(null);
-                      setNewProjectName("");
-                      setCreateProjectMode(true);
+                      setCreateProjectMode(false);
+                      setBrowseProjectMode(true);
                     }}
                   />
                 </ListSection>
-              )}
+              ) : null}
               {createOptions.length === 0 ? (
                 <div className="px-8 py-10 text-center ios-footnote text-[var(--label-2)]">
                   暂无可用项目目录

@@ -24,6 +24,7 @@ import type {
   TranscriptItem,
   TurnFileChange,
   WorkspaceEntry,
+  WorkspaceRuleItem,
   WorkspaceSearchEntry
 } from "@agy-link/protocol";
 import {
@@ -271,6 +272,7 @@ interface ChatViewProps {
   presence: Record<string, DevicePresence>;
   relayConnected: boolean;
   activeSession: SessionSummary | null;
+  sessions?: SessionSummary[];
   readingSessionId?: string | null;
   customTitle?: string;
   parentSessionReturn?: { sessionId: string; title: string } | null;
@@ -348,6 +350,7 @@ interface ChatViewProps {
   onRespondPermission: (requestId: string, optionId: string | null) => Promise<void>;
   onResumeBrainSession: () => Promise<void>;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
+  onOpenLocalPreview?: (url: string) => void;
   onOpenTurnReview?: (
     messageId: string,
     label: string,
@@ -568,6 +571,7 @@ export function ChatView({
   presence,
   relayConnected,
   activeSession,
+  sessions = [],
   readingSessionId,
   customTitle,
   parentSessionReturn,
@@ -625,6 +629,7 @@ export function ChatView({
   onRespondPermission,
   onResumeBrainSession,
   onOpenFile,
+  onOpenLocalPreview,
   onOpenTurnReview,
   onOpenOverviewTab,
   onOpenSubsessionTab,
@@ -660,6 +665,9 @@ export function ChatView({
   const [slashOpen, setSlashOpen] = useState(false);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionEntries, setMentionEntries] = useState<WorkspaceSearchEntry[]>([]);
+  const [mentionCategory, setMentionCategory] = useState<"all" | "files" | "history" | "rules">("all");
+  const [rulesList, setRulesList] = useState<WorkspaceRuleItem[]>([]);
+  const rulesFetchedKeyRef = useRef<string>("");
   const [queueCollapsed, setQueueCollapsed] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
@@ -1154,6 +1162,36 @@ export function ChatView({
     };
   }, [mentionOpen, mentionQuery, client, activeDevice?.deviceId, deviceOnline, projectDir]);
 
+  // Fetch workspace / global rules when `@` mention palette opens
+  useEffect(() => {
+    if (!mentionOpen || !activeDevice || !deviceOnline) return;
+    const key = `${activeDevice.deviceId}::${projectDir}`;
+    if (rulesFetchedKeyRef.current === key) return;
+    let cancelled = false;
+    void client
+      .call<{ rules: WorkspaceRuleItem[] }>(
+        activeDevice.deviceId,
+        "workspace.listRules",
+        { path: projectDir || "" },
+        8000
+      )
+      .then((res) => {
+        if (cancelled) return;
+        rulesFetchedKeyRef.current = key;
+        setRulesList(res.rules ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setRulesList([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mentionOpen, client, activeDevice?.deviceId, deviceOnline, projectDir]);
+
+  useEffect(() => {
+    if (!mentionOpen) setMentionCategory("all");
+  }, [mentionOpen]);
+
   function triggerLoadMoreHistory() {
     if (
       !onLoadMoreHistory ||
@@ -1408,12 +1446,36 @@ export function ChatView({
   }, [slashOpen, filteredCommands.length]);
 
   const filteredMentions = mentionEntries;
+  const filteredHistorySessions = useMemo(() => {
+    const q = mentionQuery.trim().toLowerCase();
+    return sessions
+      .filter((s) => s.sessionId !== activeSession?.sessionId && !s.meta.archived)
+      .filter((s) => {
+        if (!q) return true;
+        const t = (s.title || "").toLowerCase();
+        const p = (s.projectName || "").toLowerCase();
+        return t.includes(q) || p.includes(q) || s.sessionId.toLowerCase().includes(q);
+      })
+      .slice(0, 12);
+  }, [sessions, activeSession?.sessionId, mentionQuery]);
+  const filteredRules = useMemo(() => {
+    const q = mentionQuery.trim().toLowerCase();
+    return rulesList
+      .filter((r) => {
+        if (!q) return true;
+        return (
+          r.name.toLowerCase().includes(q) ||
+          r.relativePath.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 20);
+  }, [rulesList, mentionQuery]);
 
   useEffect(() => {
     if (mentionOpen && mentionScrollRef.current) {
       mentionScrollRef.current.scrollTop = 0;
     }
-  }, [mentionOpen, filteredMentions.length]);
+  }, [mentionOpen, mentionCategory, filteredMentions.length, filteredHistorySessions.length, filteredRules.length]);
 
   function releaseMediaResources() {
     if (recordTimerRef.current) {
@@ -3203,6 +3265,7 @@ export function ChatView({
                         }
                         isStreaming={isActivelyGenerating}
                         onOpenFile={onOpenFile}
+                        onOpenLocalPreview={onOpenLocalPreview}
                         onRevealProgress={() => {
                           const el = scrollRef.current;
                           if (el && isNearBottomRef.current) {
@@ -3211,7 +3274,11 @@ export function ChatView({
                         }}
                       />
                     ) : (
-                      <MarkdownView content={assistantProse} onOpenFile={onOpenFile} />
+                      <MarkdownView
+                        content={assistantProse}
+                        onOpenFile={onOpenFile}
+                        onOpenLocalPreview={onOpenLocalPreview}
+                      />
                     )}
                   </div>
                 ) : showThinkingPlaceholder ? (
@@ -3986,7 +4053,52 @@ export function ChatView({
               )}
 
               {/* @ mention palette */}
-              {mentionOpen && (
+              {mentionOpen && (() => {
+                const showFiles = mentionCategory === "all" || mentionCategory === "files";
+                const showHistory = mentionCategory === "all" || mentionCategory === "history";
+                const showRules = mentionCategory === "all" || mentionCategory === "rules";
+                const filesSlice = showFiles
+                  ? filteredMentions.slice(0, mentionCategory === "all" ? 25 : 45)
+                  : [];
+                const historySlice = showHistory
+                  ? filteredHistorySessions.slice(0, mentionCategory === "all" ? 6 : 12)
+                  : [];
+                const rulesSlice = showRules
+                  ? filteredRules.slice(0, mentionCategory === "all" ? 6 : 20)
+                  : [];
+                const totalShown = filesSlice.length + historySlice.length + rulesSlice.length;
+
+                const insertCustomMention = (inserted: string) => {
+                  const currentPos = textareaRef.current?.selectionStart ?? caretPos;
+                  const tok = extractActiveComposerToken(text, currentPos);
+                  let nextText: string;
+                  let nextCaret: number;
+                  if (tok && tok.kind === "mention") {
+                    const before = text.slice(0, tok.tokenStart);
+                    const rawAfter = text.slice(tok.tokenEnd);
+                    const after = rawAfter.startsWith(" ") ? rawAfter.slice(1) : rawAfter;
+                    nextText = `${before}${inserted}${after}`;
+                    nextCaret = before.length + inserted.length;
+                  } else {
+                    const before = text.slice(0, currentPos);
+                    const after = text.slice(currentPos);
+                    const pad = before.length > 0 && !/\s$/.test(before) ? " " : "";
+                    nextText = `${before}${pad}${inserted}${after}`;
+                    nextCaret = before.length + pad.length + inserted.length;
+                  }
+                  setText(nextText);
+                  setCaretPos(nextCaret);
+                  setMentionOpen(false);
+                  requestAnimationFrame(() => {
+                    const ta = textareaRef.current;
+                    if (ta) {
+                      ta.focus();
+                      ta.setSelectionRange(nextCaret, nextCaret);
+                    }
+                  });
+                };
+
+                return (
                 <div
                   data-no-edge-back="true"
                   style={{
@@ -3998,100 +4110,226 @@ export function ChatView({
                 >
                   <div className="shrink-0 pl-3.5 pr-1 h-9 flex items-center justify-between ios-hairline-b">
                     <span className="ios-caption font-semibold text-[var(--label-2)]">
-                      引用项目文件 · {filteredMentions.length}
+                      引用 · {totalShown}
                     </span>
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => setMentionOpen(false)}
-                      aria-label="关闭文件引用"
+                      aria-label="关闭引用面板"
                       className="ios-press w-9 h-9 flex items-center justify-center text-[var(--label-2)]"
                     >
                       <X className="w-4 h-4" />
                     </button>
                   </div>
+                  <div className="shrink-0 px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto ios-hairline-b">
+                    {(
+                      [
+                        { id: "all", label: "全部" },
+                        { id: "files", label: `文件 ${filteredMentions.length}` },
+                        { id: "history", label: `历史对话 ${filteredHistorySessions.length}` },
+                        { id: "rules", label: `规则 ${filteredRules.length}` }
+                      ] as const
+                    ).map((chip) => {
+                      const active = mentionCategory === chip.id;
+                      return (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setMentionCategory(chip.id)}
+                          className={`ios-press shrink-0 px-2.5 h-6 rounded-full text-[11.5px] font-medium transition-colors ${
+                            active
+                              ? "bg-[var(--ios-blue)] text-white"
+                              : "bg-[var(--fill-3)] text-[var(--label-2)]"
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                   <div
                     ref={mentionScrollRef}
                     className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
                   >
-                    {filteredMentions.slice(0, 45).map((ent, i) => {
-                      const refLabel = ent.relativePath || ent.name;
-                      return (
-                        <div key={ent.path}>
-                          {i > 0 && <div className="ios-sep ml-12" />}
-                          <button
-                            type="button"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => {
-                              const currentPos =
-                                textareaRef.current?.selectionStart ?? caretPos;
-                              if (ent.type === "dir") {
-                                const rep = replaceActiveComposerToken(
-                                  text,
-                                  currentPos,
-                                  "mention",
-                                  refLabel,
-                                  { isDirectory: true }
-                                );
-                                setText(rep.text);
-                                setCaretPos(rep.caret);
-                                requestAnimationFrame(() => {
-                                  const ta = textareaRef.current;
-                                  if (ta) {
-                                    ta.focus();
-                                    ta.setSelectionRange(rep.caret, rep.caret);
-                                  }
-                                });
-                                return;
-                              }
-                              const rep = replaceActiveComposerToken(
-                                text,
-                                currentPos,
-                                "mention",
-                                refLabel
-                              );
-                              setText(rep.text);
-                              setCaretPos(rep.caret);
-                              setMentionOpen(false);
-                              requestAnimationFrame(() => {
-                                const ta = textareaRef.current;
-                                if (ta) {
-                                  ta.focus();
-                                  ta.setSelectionRange(rep.caret, rep.caret);
+                    {historySlice.length > 0 && (
+                      <div>
+                        {mentionCategory === "all" && (
+                          <div className="px-4 pt-2 pb-1 text-[11px] font-semibold text-[var(--label-3)]">
+                            历史对话
+                          </div>
+                        )}
+                        {historySlice.map((s, i) => {
+                          const title = s.title || "未命名对话";
+                          return (
+                            <div key={s.sessionId}>
+                              {i > 0 && <div className="ios-sep ml-12" />}
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() =>
+                                  insertCustomMention(
+                                    `[历史对话: ${title} (${s.sessionId.slice(0, 8)})] `
+                                  )
                                 }
-                              });
-                            }}
-                            className="w-full min-h-[44px] px-4 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center gap-3"
-                          >
-                            <span className="w-5 flex justify-center shrink-0">
-                              {ent.type === "dir" ? (
-                                <FolderOpen className="w-[18px] h-[18px] text-[var(--ios-blue)]" />
-                              ) : (
-                                <FileCode2 className="w-[18px] h-[18px] text-[var(--ios-blue)]" />
-                              )}
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="block ios-callout text-[var(--label)] truncate">
-                                {ent.name}
-                              </span>
-                              {refLabel !== ent.name && (
-                                <span className="block font-mono text-[12px] text-[var(--label-2)] truncate">
-                                  {refLabel}
+                                className="w-full min-h-[44px] px-4 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center gap-3"
+                              >
+                                <span className="w-5 flex justify-center shrink-0">
+                                  <Clock className="w-[17px] h-[17px] text-[var(--ios-indigo)]" />
                                 </span>
-                              )}
-                            </span>
-                          </button>
-                        </div>
-                      );
-                    })}
-                    {filteredMentions.length === 0 && (
+                                <span className="min-w-0 flex-1">
+                                  <span className="block ios-callout text-[var(--label)] truncate">
+                                    {title}
+                                  </span>
+                                  <span className="block text-[11.5px] text-[var(--label-2)] truncate">
+                                    {(s.projectName ? `${s.projectName} · ` : "") +
+                                      s.sessionId.slice(0, 8)}
+                                  </span>
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {rulesSlice.length > 0 && (
+                      <div>
+                        {mentionCategory === "all" && (
+                          <div className="px-4 pt-2 pb-1 text-[11px] font-semibold text-[var(--label-3)]">
+                            规则文档
+                          </div>
+                        )}
+                        {rulesSlice.map((r, i) => {
+                          const refTarget =
+                            r.scope === "global" || /\s/.test(r.relativePath)
+                              ? `@"${r.path}" `
+                              : `@${r.relativePath} `;
+                          return (
+                            <div key={r.path}>
+                              {i > 0 && <div className="ios-sep ml-12" />}
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => insertCustomMention(refTarget)}
+                                className="w-full min-h-[44px] px-4 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center gap-3"
+                              >
+                                <span className="w-5 flex justify-center shrink-0">
+                                  <FileText className="w-[17px] h-[17px] text-[var(--ios-orange)]" />
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="flex items-center gap-1.5 min-w-0">
+                                    <span className="ios-callout text-[var(--label)] truncate">
+                                      {r.name}
+                                    </span>
+                                    <span className="shrink-0 px-1.5 rounded-full bg-[var(--fill-3)] text-[10px] leading-[15px] text-[var(--label-2)]">
+                                      {r.scope === "global" ? "全局" : "项目"}
+                                    </span>
+                                  </span>
+                                  <span className="block font-mono text-[12px] text-[var(--label-2)] truncate">
+                                    {r.relativePath}
+                                  </span>
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {filesSlice.length > 0 && (
+                      <div>
+                        {mentionCategory === "all" && (historySlice.length > 0 || rulesSlice.length > 0) && (
+                          <div className="px-4 pt-2 pb-1 text-[11px] font-semibold text-[var(--label-3)]">
+                            项目文件
+                          </div>
+                        )}
+                        {filesSlice.map((ent, i) => {
+                          const refLabel = ent.relativePath || ent.name;
+                          return (
+                            <div key={ent.path}>
+                              {i > 0 && <div className="ios-sep ml-12" />}
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => {
+                                  const currentPos =
+                                    textareaRef.current?.selectionStart ?? caretPos;
+                                  if (ent.type === "dir") {
+                                    const rep = replaceActiveComposerToken(
+                                      text,
+                                      currentPos,
+                                      "mention",
+                                      refLabel,
+                                      { isDirectory: true }
+                                    );
+                                    setText(rep.text);
+                                    setCaretPos(rep.caret);
+                                    requestAnimationFrame(() => {
+                                      const ta = textareaRef.current;
+                                      if (ta) {
+                                        ta.focus();
+                                        ta.setSelectionRange(rep.caret, rep.caret);
+                                      }
+                                    });
+                                    return;
+                                  }
+                                  const rep = replaceActiveComposerToken(
+                                    text,
+                                    currentPos,
+                                    "mention",
+                                    refLabel
+                                  );
+                                  setText(rep.text);
+                                  setCaretPos(rep.caret);
+                                  setMentionOpen(false);
+                                  requestAnimationFrame(() => {
+                                    const ta = textareaRef.current;
+                                    if (ta) {
+                                      ta.focus();
+                                      ta.setSelectionRange(rep.caret, rep.caret);
+                                    }
+                                  });
+                                }}
+                                className="w-full min-h-[44px] px-4 py-1.5 text-left active:bg-[var(--fill-2)] flex items-center gap-3"
+                              >
+                                <span className="w-5 flex justify-center shrink-0">
+                                  {ent.type === "dir" ? (
+                                    <FolderOpen className="w-[18px] h-[18px] text-[var(--ios-blue)]" />
+                                  ) : (
+                                    <FileCode2 className="w-[18px] h-[18px] text-[var(--ios-blue)]" />
+                                  )}
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="block ios-callout text-[var(--label)] truncate">
+                                    {ent.name}
+                                  </span>
+                                  {refLabel !== ent.name && (
+                                    <span className="block font-mono text-[12px] text-[var(--label-2)] truncate">
+                                      {refLabel}
+                                    </span>
+                                  )}
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {totalShown === 0 && (
                       <div className="px-4 py-5 text-center ios-footnote text-[var(--label-2)]">
-                        没有匹配的文件
+                        {mentionCategory === "history"
+                          ? "没有匹配的历史对话"
+                          : mentionCategory === "rules"
+                            ? "未发现规则文档"
+                            : "没有匹配的引用项"}
                       </div>
                     )}
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
               {/* Attachment panel ("+") */}
               {attachOpen && (

@@ -299,7 +299,7 @@ export interface ArtifactItem {
   name: string;
   relativePath: string;
   path?: string;
-  kind: "markdown" | "image" | "html" | "text";
+  kind: "markdown" | "image" | "html" | "pdf" | "video" | "text";
   size: number;
   updatedAt: string;
 }
@@ -307,7 +307,7 @@ export interface ArtifactItem {
 export interface FilePreviewResult {
   path: string;
   name: string;
-  kind: "markdown" | "image" | "html" | "code" | "text";
+  kind: "markdown" | "image" | "html" | "code" | "pdf" | "video" | "text";
   mimeType: string;
   language?: string;
   content: string;
@@ -315,6 +315,72 @@ export interface FilePreviewResult {
   size: number;
   truncated: boolean;
   lineRange?: string;
+}
+
+export interface WorkspaceRuleItem {
+  name: string;
+  path: string;
+  relativePath: string;
+  scope: "project" | "global";
+}
+
+export interface WorkspaceDirEntry {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+  isHidden: boolean;
+}
+
+export interface WorkspaceWorktreeItem {
+  path: string;
+  branch: string;
+  isCurrent: boolean;
+}
+
+export interface WorkspaceDirBrowseResult {
+  path: string;
+  parentPath: string | null;
+  canGoUp: boolean;
+  entries: WorkspaceDirEntry[];
+  isGitRepo: boolean;
+  currentBranch: string;
+  branches: string[];
+  worktrees: WorkspaceWorktreeItem[];
+}
+
+export interface LocalPreviewFetchResult {
+  ok: boolean;
+  url: string;
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  html: string;
+  hasHmrOrWs: boolean;
+  errorCode?:
+    | "invalid_url"
+    | "connection_refused"
+    | "timeout"
+    | "tls_error"
+    | "cross_origin_redirect"
+    | "too_large"
+    | "http_error"
+    | "network_error";
+  errorMessage?: string;
+}
+
+export interface ScreenInteractParams {
+  kind: "click" | "type" | "key" | "scroll";
+  xRatio?: number;
+  yRatio?: number;
+  text?: string;
+  key?: "enter" | "escape" | "backspace" | "back" | "forward" | "reload" | "next_tab";
+  deltaY?: number;
+}
+
+export interface ScreenInteractResult {
+  ok: boolean;
+  permissionRequired?: boolean;
+  message?: string;
 }
 
 export interface PairBootstrapEvent {

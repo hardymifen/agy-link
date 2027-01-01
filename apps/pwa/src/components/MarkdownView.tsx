@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type Mouse
 import { createPortal } from "react-dom";
 import { Marked, Renderer, type Tokens } from "marked";
 import DOMPurify from "dompurify";
+import { isSafeLocalPreviewUrl } from "@agy-link/protocol";
 import { hljs } from "../utils/highlight";
 import {
   getCachedMermaidSvg,
@@ -162,6 +163,12 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
         local.filePath
       )}"${lineAttr}${titleAttr}>${labelHtml}</a>`;
     }
+    if (href && isSafeLocalPreviewUrl(href)) {
+      const titleAttr = title ? ` title="${escapeAttr(title)}"` : "";
+      return `<a href="${escapeAttr(href)}" class="local-file-link" data-local-preview-url="${escapeAttr(
+        href
+      )}"${titleAttr}>${labelHtml}</a>`;
+    }
     const safeHref = escapeAttr(href || "");
     const titleAttr = title ? ` title="${escapeAttr(title)}"` : "";
     return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer"${titleAttr}>${labelHtml}</a>`;
@@ -178,6 +185,7 @@ function renderMarkdownHtml(content: string, baseFilePath?: string): string {
     ADD_TAGS: ["button"],
     ADD_ATTR: [
       "data-local-file",
+      "data-local-preview-url",
       "data-line-range",
       "data-copy-code",
       "data-mermaid-block",
@@ -198,6 +206,7 @@ interface MarkdownViewProps {
   baseFilePath?: string;
   isStreaming?: boolean;
   onOpenFile?: (filePath: string, lineRange?: string) => void;
+  onOpenLocalPreview?: (url: string) => void;
 }
 
 interface MermaidDialogState {
@@ -353,7 +362,8 @@ function MarkdownViewImpl({
   content,
   baseFilePath,
   isStreaming = false,
-  onOpenFile
+  onOpenFile,
+  onOpenLocalPreview
 }: MarkdownViewProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [isDark, setIsDark] = useState<boolean>(() =>
@@ -493,6 +503,14 @@ function MarkdownViewImpl({
           copyBtn.textContent = "复制";
         }, 1200);
       })();
+      return;
+    }
+    const previewAnchor = target?.closest("a[data-local-preview-url]") as HTMLAnchorElement | null;
+    if (previewAnchor && onOpenLocalPreview) {
+      e.preventDefault();
+      e.stopPropagation();
+      const previewUrl = previewAnchor.dataset.localPreviewUrl;
+      if (previewUrl) onOpenLocalPreview(previewUrl);
       return;
     }
     const anchor = target?.closest("a[data-local-file]") as HTMLAnchorElement | null;

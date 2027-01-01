@@ -21,15 +21,16 @@ import {
   AlertCircle,
   ArrowUpRight,
   Bot,
-  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Download,
   FileCode2,
   FileDiff,
   Folder,
   GitBranch,
+  Globe,
   LayoutList,
   Loader2,
   Maximize2,
@@ -39,6 +40,7 @@ import {
   Monitor,
   Pause,
   Plus,
+  Share2,
   RefreshCw,
   Sparkles,
   Target,
@@ -54,6 +56,7 @@ import { highlightCodeLine, inferLanguageFromPath } from "../utils/highlight";
 import { MarkdownView } from "./MarkdownView";
 import { ReviewTabView, type TurnSummaryOption } from "./ReviewTabView";
 import { ArtifactChips, TurnProcess } from "./TurnProcess";
+import { LocalPreviewTabBody, ScreenTabBody } from "./InspectorExtraTabs";
 import { IOSButton, ListRow, ListSection, SegmentedControl, ThinkingDots, cx } from "./ios";
 
 export type DrawerSnap = "closed" | "half" | "full";
@@ -94,6 +97,12 @@ export type InspectorTab =
       title: "桌面屏幕";
     }
   | {
+      id: string;
+      kind: "preview";
+      title: string;
+      url: string;
+    }
+  | {
       id: "picker";
       kind: "picker";
       title: "打开文件";
@@ -124,6 +133,7 @@ interface BottomInspectorDrawerProps {
   resolvedArtifactStates?: ReadonlyMap<string, "approved" | "commented">;
   onOpenWorkspaceReview: () => void;
   onOpenScreenTab: () => void;
+  onOpenLocalPreview?: (url: string) => void;
   onOpenSubsessionTab?: (
     sessionId: string,
     title: string,
@@ -159,10 +169,10 @@ interface BottomInspectorDrawerProps {
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1024 : false
+    typeof window !== "undefined" ? window.innerWidth >= 768 : false
   );
   useEffect(() => {
-    const mq = window.matchMedia("(min-width: 1024px)");
+    const mq = window.matchMedia("(min-width: 768px)");
     const onChange = () => setIsDesktop(mq.matches);
     onChange();
     mq.addEventListener("change", onChange);
@@ -268,6 +278,7 @@ function FileTabBody({
   onRefreshFileTab,
   onSubmitArtifactFeedback,
   onOpenFileTab,
+  onOpenLocalPreview,
   onToast
 }: {
   tab: Extract<InspectorTab, { kind: "file" }>;
@@ -289,6 +300,7 @@ function FileTabBody({
     action: { approved: boolean; comment?: string }
   ) => Promise<void>;
   onOpenFileTab: (filePath: string, lineRange?: string) => void;
+  onOpenLocalPreview?: (url: string) => void;
   onToast: (msg: string) => void;
 }) {
   const effectiveLineRange = tab.file?.lineRange || tab.lineRange;
@@ -464,8 +476,90 @@ function FileTabBody({
   const lang = file.language || inferLanguageFromPath(file.path);
   const isCodeView =
     file.kind !== "image" &&
+    file.kind !== "pdf" &&
+    file.kind !== "video" &&
     !(file.kind === "markdown" && viewMode === "rendered") &&
     !(file.kind === "html" && viewMode === "rendered");
+
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!file.isBase64 || (file.kind !== "pdf" && file.kind !== "video")) {
+      setBlobUrl(null);
+      return;
+    }
+    try {
+      const bin = atob(file.content);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: file.mimeType });
+      const url = URL.createObjectURL(blob);
+      setBlobUrl(url);
+      return () => URL.revokeObjectURL(url);
+    } catch {
+      setBlobUrl(null);
+    }
+  }, [file.isBase64, file.kind, file.content, file.mimeType]);
+
+  function buildDownloadBlob(): Blob {
+    if (file!.isBase64) {
+      const bin = atob(file!.content);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Blob([bytes], { type: file!.mimeType || "application/octet-stream" });
+    }
+    return new Blob([file!.content], { type: file!.mimeType || "text/plain;charset=utf-8" });
+  }
+
+  function handleSaveFile() {
+    if (!file) return;
+    try {
+      const blob = buildDownloadBlob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = file.name || "file";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      onToast(`已开始保存「${file.name}」`);
+    } catch {
+      onToast("保存文件失败");
+    }
+  }
+
+  async function handleShareFile() {
+    if (!file) return;
+    try {
+      const blob = buildDownloadBlob();
+      const shareFile =
+        typeof File === "function"
+          ? new File([blob], file.name || "file", { type: blob.type })
+          : null;
+      if (
+        shareFile &&
+        typeof navigator.canShare === "function" &&
+        navigator.canShare({ files: [shareFile] }) &&
+        typeof navigator.share === "function"
+      ) {
+        await navigator.share({ files: [shareFile], title: file.name });
+        return;
+      }
+      if (typeof navigator.share === "function") {
+        await navigator.share({
+          title: file.name,
+          text: file.isBase64 ? file.path : file.content.slice(0, 4000)
+        });
+        return;
+      }
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(file.path);
+        onToast("当前浏览器不支持系统分享，已复制文件路径");
+      }
+    } catch {
+      // user cancelled share
+    }
+  }
 
   async function handleCopy() {
     if (!file || file.isBase64) return;
@@ -544,14 +638,32 @@ function FileTabBody({
             onChange={setViewMode}
           />
         )}
+        <button
+          type="button"
+          onClick={handleSaveFile}
+          aria-label="保存到手机"
+          title="保存到手机"
+          className="ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--ios-blue)] shrink-0"
+        >
+          <Download className="w-[18px] h-[18px]" strokeWidth={2} />
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleShareFile()}
+          aria-label="分享文件"
+          title="分享"
+          className="ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--ios-blue)] shrink-0"
+        >
+          <Share2 className="w-[18px] h-[18px]" strokeWidth={2} />
+        </button>
         {!file.isBase64 && (
           <button
             type="button"
             onClick={() => void handleCopy()}
             aria-label="复制文件内容"
-            className="ios-press w-11 h-11 rounded-full flex items-center justify-center text-[var(--ios-blue)] shrink-0"
+            className="ios-press w-10 h-10 rounded-full flex items-center justify-center text-[var(--ios-blue)] shrink-0"
           >
-            <Copy className="w-[19px] h-[19px]" strokeWidth={2} />
+            <Copy className="w-[18px] h-[18px]" strokeWidth={2} />
           </button>
         )}
       </div>
@@ -860,12 +972,79 @@ function FileTabBody({
               className="max-w-full rounded-[12px] shadow-[0_1px_4px_rgba(0,0,0,0.12)]"
             />
           </div>
+        ) : file.kind === "pdf" ? (
+          <div className="p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 rounded-[10px] bg-[var(--fill-4)] px-3 py-2">
+              <span className="ios-caption text-[var(--label-2)] truncate">
+                PDF 文档预览 · {(file.size / 1024).toFixed(0)} KB
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {blobUrl && (
+                  <a
+                    href={blobUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ios-press px-2.5 min-h-[28px] inline-flex items-center rounded-full bg-[var(--accent-soft)] text-[var(--ios-blue)] ios-caption font-semibold"
+                  >
+                    全屏打开
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSaveFile}
+                  className="ios-press px-2.5 min-h-[28px] inline-flex items-center rounded-full bg-[var(--bg-grouped-2)] text-[var(--label)] ios-caption font-medium ring-[0.5px] ring-inset ring-[var(--separator)]"
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+            {blobUrl ? (
+              <iframe
+                src={blobUrl}
+                title={file.name}
+                className="w-full h-[68vh] rounded-[12px] bg-white shadow-[0_0_0_0.5px_var(--separator)]"
+              />
+            ) : (
+              <div className="py-12 text-center ios-footnote text-[var(--label-2)]">
+                正在准备 PDF 预览，也可点击上方「保存」用系统阅读器打开。
+              </div>
+            )}
+          </div>
+        ) : file.kind === "video" ? (
+          <div className="p-3 space-y-2.5">
+            {blobUrl ? (
+              <video
+                controls
+                playsInline
+                preload="metadata"
+                src={blobUrl}
+                className="w-full max-h-[68vh] rounded-[12px] bg-black shadow-[0_1px_6px_rgba(0,0,0,0.2)]"
+              />
+            ) : (
+              <div className="py-12 text-center ios-footnote text-[var(--label-2)]">
+                正在准备视频播放器…
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="ios-caption text-[var(--label-2)]">
+                {file.name} · {(file.size / (1024 * 1024)).toFixed(2)} MB
+              </span>
+              <button
+                type="button"
+                onClick={handleSaveFile}
+                className="ios-press text-[var(--ios-blue)] ios-caption font-semibold"
+              >
+                保存到手机
+              </button>
+            </div>
+          </div>
         ) : file.kind === "markdown" && viewMode === "rendered" ? (
           <div ref={markdownWrapRef} className="px-4 py-3">
             <MarkdownView
               content={file.content}
               baseFilePath={file.path}
               onOpenFile={onOpenFileTab}
+              onOpenLocalPreview={onOpenLocalPreview}
             />
           </div>
         ) : file.kind === "html" && viewMode === "rendered" ? (
@@ -944,7 +1123,8 @@ function PickerTabBody({
   projectDir,
   onOpenFileTab,
   onOpenWorkspaceReview,
-  onOpenScreenTab
+  onOpenScreenTab,
+  onOpenLocalPreview
 }: {
   client: AgyLinkClient | null;
   activeDeviceId: string | null;
@@ -954,8 +1134,10 @@ function PickerTabBody({
   onOpenFileTab: (filePath: string, lineRange?: string) => void;
   onOpenWorkspaceReview: () => void;
   onOpenScreenTab: () => void;
+  onOpenLocalPreview?: (url: string) => void;
 }) {
   const [dir, setDir] = useState(projectDir);
+  const [previewUrlDraft, setPreviewUrlDraft] = useState("http://localhost:3000");
   const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -1047,6 +1229,30 @@ function PickerTabBody({
           chevron
           onClick={onOpenScreenTab}
         />
+        {onOpenLocalPreview && (
+          <form
+            className="ios-list-row flex items-center gap-2 pl-4 pr-3 py-2 border-t-[0.5px] border-[var(--separator)]"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = previewUrlDraft.trim();
+              if (clean) onOpenLocalPreview(clean);
+            }}
+          >
+            <span className="w-[29px] h-[29px] rounded-[7px] bg-[var(--ios-green)] text-white flex items-center justify-center shrink-0">
+              <Globe className="w-[17px] h-[17px]" strokeWidth={2.1} />
+            </span>
+            <input
+              value={previewUrlDraft}
+              onChange={(e) => setPreviewUrlDraft(e.target.value)}
+              placeholder="http://localhost:3000"
+              inputMode="url"
+              className="flex-1 min-w-0 h-9 rounded-[9px] bg-[var(--fill-4)] px-2.5 text-[13px] font-mono text-[var(--label)] outline-none"
+            />
+            <IOSButton size="sm" variant="tinted" type="submit" disabled={!previewUrlDraft.trim()}>
+              预览
+            </IOSButton>
+          </form>
+        )}
       </ListSection>
 
       {artifacts.length > 0 && (
@@ -1945,6 +2151,7 @@ export function BottomInspectorDrawer({
   resolvedArtifactStates,
   onOpenWorkspaceReview,
   onOpenScreenTab,
+  onOpenLocalPreview,
   onOpenSubsessionTab,
   onOpenSideQuestionInMain,
   reviewKey,
@@ -1971,7 +2178,14 @@ export function BottomInspectorDrawer({
   onToast
 }: BottomInspectorDrawerProps) {
   const isDesktop = useIsDesktop();
-  const [desktopWidth, setDesktopWidth] = useState(500);
+  const [desktopWidth, setDesktopWidth] = useState(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("agy_link_inspector_width_v1") || "0");
+      return Number.isFinite(saved) && saved >= 360 && saved <= 920 ? saved : 460;
+    } catch {
+      return 460;
+    }
+  });
   const [sheetH, setSheetH] = useState(640);
   const [renderedClosed, setRenderedClosed] = useState(snap === "closed");
   const [zoomScreen, setZoomScreen] = useState(false);
@@ -2366,6 +2580,8 @@ export function BottomInspectorDrawer({
                   <FileDiff className="w-4 h-4 text-[var(--ios-blue)] shrink-0" strokeWidth={2.1} />
                 ) : tab.kind === "screen" ? (
                   <Monitor className="w-4 h-4 text-[var(--ios-blue)] shrink-0" strokeWidth={2.1} />
+                ) : tab.kind === "preview" ? (
+                  <Globe className="w-4 h-4 text-[var(--ios-green)] shrink-0" strokeWidth={2.1} />
                 ) : tab.kind === "picker" ? (
                   <Folder className="w-4 h-4 text-[var(--ios-blue)] shrink-0" strokeWidth={2.1} />
                 ) : (
@@ -2519,59 +2735,33 @@ export function BottomInspectorDrawer({
           onRefreshFileTab={onRefreshFileTab}
           onSubmitArtifactFeedback={onSubmitArtifactFeedback}
           onOpenFileTab={onOpenFileTab}
+          onOpenLocalPreview={onOpenLocalPreview}
           onToast={onToast}
         />
       )}
 
+      {activeTab.kind === "preview" && (
+        <LocalPreviewTabBody
+          initialUrl={activeTab.url}
+          client={client}
+          activeDeviceId={activeDeviceId}
+          deviceOnline={deviceOnline}
+        />
+      )}
+
       {activeTab.kind === "screen" && (
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 pt-3 space-y-3 bg-[var(--bg-grouped-2)] drawer-scroll-body">
-          <div className="flex items-center justify-between gap-3 min-h-[44px]">
-            <div className="min-w-0">
-              <div className="ios-headline text-[var(--label)]">桌面屏幕</div>
-              <div className="ios-footnote text-[var(--label-2)]">
-                {screenShot
-                  ? `拍摄于 ${new Date(screenShot.capturedAt).toLocaleTimeString("zh-CN")}`
-                  : "按需截取电脑当前桌面屏幕（E2EE 直传，不落盘中继）"}
-              </div>
-            </div>
-            <IOSButton
-              size="sm"
-              variant="filled"
-              disabled={!deviceOnline || loadingScreenShot}
-              onClick={onCaptureScreen}
-              className={cx("shrink-0", HIT_44)}
-            >
-              {loadingScreenShot ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Camera className="w-4 h-4" strokeWidth={2.2} />
-              )}
-              {screenShot ? "重新截取" : "立即截屏"}
-            </IOSButton>
-          </div>
-          {screenShot ? (
-            <button
-              type="button"
-              onClick={() => setZoomScreen(true)}
-              title="点击放大查看桌面截图"
-              className="block w-full text-left ios-press"
-            >
-              <img
-                src={`data:${screenShot.mimeType};base64,${screenShot.dataBase64}`}
-                alt="Desktop Screenshot"
-                className="w-full rounded-[12px] shadow-[0_0_0_0.5px_var(--separator),0_2px_10px_rgba(0,0,0,0.08)] cursor-zoom-in"
-              />
-            </button>
-          ) : loadingScreenShot ? (
-            <div className="w-full aspect-video rounded-[12px] agy-skeleton" aria-busy="true" />
-          ) : (
-            <div className="w-full aspect-video rounded-[12px] bg-[var(--fill-4)] flex flex-col items-center justify-center gap-2 px-6 text-center">
-              <Monitor className="w-8 h-8 text-[var(--label-3)]" strokeWidth={1.8} />
-              <span className="ios-footnote text-[var(--label-2)]">
-                点击「立即截屏」查看电脑当前屏幕
-              </span>
-            </div>
-          )}
+        <>
+          <ScreenTabBody
+            client={client}
+            activeDeviceId={activeDeviceId}
+            deviceOnline={deviceOnline}
+            visible={effectiveSnap !== "closed"}
+            screenShot={screenShot}
+            loadingScreenShot={loadingScreenShot}
+            onCaptureScreen={onCaptureScreen}
+            onZoomScreen={() => setZoomScreen(true)}
+            onToast={onToast}
+          />
           {zoomScreen && screenShot && (
             <div
               onClick={() => setZoomScreen(false)}
@@ -2584,7 +2774,7 @@ export function BottomInspectorDrawer({
               />
             </div>
           )}
-        </div>
+        </>
       )}
 
       {activeTab.kind === "picker" && (
@@ -2597,15 +2787,17 @@ export function BottomInspectorDrawer({
           onOpenFileTab={onOpenFileTab}
           onOpenWorkspaceReview={onOpenWorkspaceReview}
           onOpenScreenTab={onOpenScreenTab}
+          onOpenLocalPreview={onOpenLocalPreview}
         />
       )}
     </div>
   );
 
-  // Desktop (>= 1024px): right-side split panel inside the main column (does not overlap persistent left sidebar)
+  // Tablet / Desktop (>= 768px): right-side split panel inside the main column (does not overlap persistent left sidebar)
   if (isDesktop) {
     if (effectiveSnap === "closed") return null;
-    const panelWidth = effectiveSnap === "full" ? "76%" : `${desktopWidth}px`;
+    const panelWidth =
+      effectiveSnap === "full" ? "76%" : `min(${desktopWidth}px, 54vw)`;
     return (
       <aside
         role="dialog"
@@ -2621,7 +2813,13 @@ export function BottomInspectorDrawer({
             const startW = desktopWidth;
             const onMove = (ev: globalThis.PointerEvent) => {
               const delta = startX - ev.clientX;
-              setDesktopWidth(Math.max(360, Math.min(920, startW + delta)));
+              const nextW = Math.max(360, Math.min(920, startW + delta));
+              setDesktopWidth(nextW);
+              try {
+                window.localStorage.setItem("agy_link_inspector_width_v1", String(Math.round(nextW)));
+              } catch {
+                // ignore
+              }
             };
             const onUp = () => {
               window.removeEventListener("pointermove", onMove);

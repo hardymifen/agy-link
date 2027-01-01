@@ -92,7 +92,8 @@ import {
 import { NotifierService, type NotifyMessage } from "./notifier.js";
 import { redactNotification } from "@agy-link/protocol";
 import { WebPushService } from "./web-push.js";
-import { captureDesktopScreen } from "./screen-capture.js";
+import { captureDesktopScreen, interactDesktopScreen } from "./screen-capture.js";
+import { fetchLocalPreview } from "./local-preview.js";
 import { scanInstalledSkills } from "./skills-scanner.js";
 import { WorkspaceService, normalizeLocalFilePath } from "./workspace.js";
 import { AudioTranscriber } from "./audio-transcriber.js";
@@ -5642,8 +5643,86 @@ export class DaemonRuntime {
         return await this.workspace.gitDiff(target);
       }
 
+      case "workspace.listRules": {
+        const cwd =
+          typeof params.path === "string" && params.path.trim()
+            ? decodeCwd(params.path.trim())
+            : this.config.defaultCwd;
+        return { rules: this.workspace.listRules(cwd) };
+      }
+
+      case "workspace.browseDirs": {
+        const target =
+          typeof params.path === "string" && params.path.trim()
+            ? decodeCwd(params.path.trim())
+            : this.config.defaultCwd;
+        return await this.workspace.browseDirectories(target, {
+          showHidden: Boolean(params.showHidden)
+        });
+      }
+
+      case "workspace.mkdir": {
+        const parentDir = decodeCwd(String(params.parentDir ?? "").trim());
+        const name = String(params.name ?? "").trim();
+        if (!parentDir || !name) throw new Error("缺少目录路径或文件夹名称");
+        return this.workspace.createProjectDirectory(parentDir, name);
+      }
+
+      case "workspace.gitCheckout": {
+        const target = decodeCwd(String(params.path ?? this.config.defaultCwd));
+        const branch = String(params.branch ?? "").trim();
+        return await this.workspace.gitCheckoutBranch(target, branch);
+      }
+
+      case "workspace.gitWorktreeAdd": {
+        const target = decodeCwd(String(params.path ?? this.config.defaultCwd));
+        const baseBranch = String(params.baseBranch ?? "HEAD").trim();
+        const newBranch = String(params.newBranch ?? "").trim();
+        const created = await this.workspace.gitCreateWorktree(target, baseBranch, newBranch);
+        const proj = this.brainWatcher.registerProjectConfig(
+          created.path,
+          path.basename(created.path)
+        );
+        void this.broadcastEvent("sessions.changed", { ts: Date.now() });
+        return {
+          ...created,
+          projectId: proj.projectId,
+          projectName: proj.projectName
+        };
+      }
+
+      case "local.preview.fetch": {
+        const url = String(params.url ?? "").trim();
+        return await fetchLocalPreview(url);
+      }
+
       case "screen.capture":
         return await captureDesktopScreen();
+
+      case "screen.interact":
+        return await interactDesktopScreen({
+          kind:
+            params.kind === "click" ||
+            params.kind === "type" ||
+            params.kind === "key" ||
+            params.kind === "scroll"
+              ? params.kind
+              : "click",
+          xRatio: typeof params.xRatio === "number" ? params.xRatio : undefined,
+          yRatio: typeof params.yRatio === "number" ? params.yRatio : undefined,
+          text: typeof params.text === "string" ? params.text : undefined,
+          key:
+            params.key === "enter" ||
+            params.key === "escape" ||
+            params.key === "backspace" ||
+            params.key === "back" ||
+            params.key === "forward" ||
+            params.key === "reload" ||
+            params.key === "next_tab"
+              ? params.key
+              : undefined,
+          deltaY: typeof params.deltaY === "number" ? params.deltaY : undefined
+        });
 
       case "audio.transcribe": {
         const dataBase64 = String(params.dataBase64 ?? "");

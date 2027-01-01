@@ -7,6 +7,7 @@ import {
   Bell,
   BellRing,
   Check,
+  Copy,
   Info,
   Lock,
   Monitor,
@@ -94,6 +95,7 @@ interface DevicesViewProps {
   onChangeTheme: (t: ThemeMode) => void;
   onSelectDevice: (deviceId: string) => void;
   onRemoveDevice: (deviceId: string) => void;
+  onRevokeAllDevices?: () => Promise<void> | void;
   onOpenPair: () => void;
   onClose?: () => void;
   onToast: (msg: string) => void;
@@ -191,6 +193,7 @@ export function DevicesView({
   onChangeTheme,
   onSelectDevice,
   onRemoveDevice,
+  onRevokeAllDevices,
   onOpenPair,
   onClose,
   onToast,
@@ -748,6 +751,21 @@ export function DevicesView({
                 </div>
               );
             })
+          )}
+          {devices.length > 0 && onRevokeAllDevices && (
+            <ActionRow
+              destructive
+              onClick={() =>
+                confirm.trigger("revoke-all-devices", () => {
+                  setExpandedId(null);
+                  void onRevokeAllDevices();
+                })
+              }
+            >
+              {confirm.isArmed("revoke-all-devices")
+                ? "再次点击确认清除全部授权"
+                : "清除本机全部电脑授权"}
+            </ActionRow>
           )}
         </ListSection>
 
@@ -1324,10 +1342,10 @@ export function DevicesView({
         </ListSection>
         )}
 
-        {/* ------------ App Version & Update ------------ */}
-        {pwaUpdate && (onApplyPwaUpdate || onCheckPwaUpdate) && (
-          <ListSection header="应用更新">
-            {pwaUpdate.available ? (
+        {/* ------------ App Version, Diagnostics & Update ------------ */}
+        <ListSection header="应用更新与诊断">
+          {pwaUpdate && (onApplyPwaUpdate || onCheckPwaUpdate) && (
+            pwaUpdate.available ? (
               <ListRow
                 icon={
                   <RefreshCw
@@ -1368,9 +1386,47 @@ export function DevicesView({
                 }
                 onClick={pwaUpdate.checking ? undefined : onCheckPwaUpdate}
               />
-            )}
-          </ListSection>
-        )}
+            )
+          )}
+          <ListRow
+            icon={<Copy className={iconCls} strokeWidth={2} />}
+            iconBg="bg-[var(--ios-indigo)]"
+            title="复制脱敏诊断信息"
+            subtitle="仅含版本、线路延迟、在线状态与系统类型，不含任何密钥或聊天内容"
+            multilineSubtitle
+            chevron
+            onClick={() => {
+              const sample = client.routeMeter.read();
+              const routeLabel =
+                sample?.route === "lan"
+                  ? "lan"
+                  : sample?.route === "public"
+                    ? "public"
+                    : "unknown";
+              const lines = [
+                "AgyLink 脱敏诊断摘要",
+                `应用版本: ${pwaUpdate?.currentShellVersion ?? "unknown"}`,
+                `构建标识: ${pwaUpdate?.currentBuildId ?? "unknown"}`,
+                `中继连接: ${relayConnected ? "connected" : "disconnected"}`,
+                `当前线路: ${routeLabel}${sample?.ms != null ? ` (${sample.ms} ms)` : ""}`,
+                `当前电脑在线: ${activeOnline ? "yes" : "no"}`,
+                `已配对电脑数: ${devices.length}`,
+                `电脑端版本: ${deviceInfo?.agyVersion ?? "unknown"}`,
+                `运行平台: ${deviceInfo?.platform ? platformLabel(deviceInfo.platform) : "unknown"}`,
+                `采集时间: ${new Date().toISOString()}`
+              ];
+              const text = lines.join("\n");
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard
+                  .writeText(text)
+                  .then(() => onToast("已复制脱敏诊断信息"))
+                  .catch(() => onToast("复制失败，请检查浏览器剪贴板权限"));
+              } else {
+                onToast("当前环境不支持自动复制");
+              }
+            }}
+          />
+        </ListSection>
 
         <div className="px-8 pb-2 text-center ios-footnote text-[var(--label-3)] space-y-0.5">
           <div>AgyLink · 端到端加密远程控制</div>

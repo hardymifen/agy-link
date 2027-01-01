@@ -4678,6 +4678,44 @@ export function App() {
     showToast("已解绑该电脑");
   }
 
+  async function handleRevokeAllDevices() {
+    const snapshot = [...devices];
+    await Promise.allSettled(
+      snapshot.map(async (d) => {
+        if (client && presence[d.deviceId]?.online && !revokedDeviceIds.includes(d.deviceId)) {
+          await client.call(d.deviceId, "push.unsubscribe", { endpoint: null }, 3000).catch(() => undefined);
+        }
+      })
+    );
+    for (const d of snapshot) {
+      setActivityIndex((prev) => reconcileActivity(prev, d.deviceId, []));
+      clearDeviceRevoked(d.deviceId);
+      clearApprovals(d.deviceId);
+      clearDeviceKeyCache(d.deviceId);
+      void clearDeviceCache(d.deviceId);
+      clearComposerDraftsByPrefix(`${d.deviceId}::`);
+    }
+    removeAutoDrainKeys(autoDrainMachineRef.current, () => true);
+    for (const k of Object.keys(queuedPromptsRef.current)) {
+      mutatedQueueKeysRef.current.add(k);
+    }
+    queuedPromptsRef.current = {};
+    setQueuedPromptsByKey({});
+    queuePausedRef.current = {};
+    setQueuePausedByKey({});
+    deviceRefreshSeqRef.current++;
+    resetWorkspaceAndInspector();
+    setDevices([]);
+    savePairedDevices([]);
+    setActiveDevId(null);
+    setActiveDeviceId(null);
+    dispatchReceipt({ type: "clear" });
+    setActiveSessionId(null);
+    setMessages([]);
+    setDevicesOpen(false);
+    showToast("已清除本机全部电脑授权");
+  }
+
   async function refreshGitDiff(overrideCwd?: string) {
     if (!client || !activeDevice || !activeOnline) return;
     const targetCwd =
@@ -5100,6 +5138,22 @@ export function App() {
       return [...prev, { id: "picker", kind: "picker", title: "打开文件" }];
     });
     setActiveInspectorTabId("picker");
+    setInspectorSnap((s) => (s === "closed" ? "half" : s));
+  }
+
+  function handleOpenLocalPreview(url: string) {
+    const clean = url.trim();
+    if (!clean) return;
+    setInspectorTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === "preview");
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { id: "preview", kind: "preview", title: "本地预览", url: clean };
+        return next;
+      }
+      return [...prev, { id: "preview", kind: "preview", title: "本地预览", url: clean }];
+    });
+    setActiveInspectorTabId("preview");
     setInspectorSnap((s) => (s === "closed" ? "half" : s));
   }
 
@@ -5921,6 +5975,7 @@ export function App() {
             presence={presence}
             relayConnected={relayConnected}
             activeSession={activeSession}
+            sessions={sessions}
             readingSessionId={activeSessionId}
             customTitle={
               !activeSession && sideQuestionTitle?.sessionId === activeSessionId
@@ -6029,6 +6084,7 @@ export function App() {
             onRespondPermission={handleRespondPermission}
             onResumeBrainSession={handleResumeBrainSession}
             onOpenFile={stableOpenFile}
+            onOpenLocalPreview={handleOpenLocalPreview}
             onOpenTurnReview={handleOpenTurnReview}
             onOpenOverviewTab={handleOpenOverviewTab}
             onOpenSubsessionTab={handleOpenSubsessionTab}
@@ -6063,6 +6119,7 @@ export function App() {
           onOpenOverviewTab={handleOpenOverviewTab}
           onOpenPickerTab={handleOpenPickerTab}
           onOpenFileTab={stableOpenFile}
+          onOpenLocalPreview={handleOpenLocalPreview}
           onRefreshFileTab={handleRefreshFileTab}
           onSubmitArtifactFeedback={async (artifactPath, action) => {
             if (running || Boolean(activeSession?.running)) {
@@ -6174,6 +6231,7 @@ export function App() {
                 setDevicesOpen(false);
               }}
               onRemoveDevice={handleRemoveDevice}
+              onRevokeAllDevices={handleRevokeAllDevices}
               onOpenPair={() => {
                 setDevicesOpen(false);
                 setPairOpen(true);

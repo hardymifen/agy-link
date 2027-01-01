@@ -5,8 +5,12 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type {
   FilePreviewResult,
+  WorkspaceDirBrowseResult,
+  WorkspaceDirEntry,
   WorkspaceEntry,
-  WorkspaceSearchEntry
+  WorkspaceRuleItem,
+  WorkspaceSearchEntry,
+  WorkspaceWorktreeItem
 } from "@agy-link/protocol";
 
 const execFileAsync = promisify(execFile);
@@ -103,6 +107,13 @@ const IMAGE_MIME_MAP: Record<string, string> = {
   ".webp": "image/webp",
   ".gif": "image/gif",
   ".svg": "image/svg+xml"
+};
+
+const VIDEO_MIME_MAP: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime"
 };
 
 const CODE_LANGUAGE_MAP: Record<string, string> = {
@@ -779,6 +790,43 @@ export class WorkspaceService {
       };
     }
 
+    if (ext === ".pdf") {
+      const maxPdfBytes = 12 * 1024 * 1024;
+      if (st.size > maxPdfBytes) {
+        throw new Error("PDF 体积超过 12MB 手机预览上限，请在电脑端打开查看");
+      }
+      return {
+        path: safeFile,
+        name,
+        kind: "pdf",
+        mimeType: "application/pdf",
+        content: fs.readFileSync(safeFile).toString("base64"),
+        isBase64: true,
+        size: st.size,
+        truncated: false,
+        lineRange
+      };
+    }
+
+    const videoMime = VIDEO_MIME_MAP[ext];
+    if (videoMime) {
+      const maxVideoBytes = 16 * 1024 * 1024;
+      if (st.size > maxVideoBytes) {
+        throw new Error("视频体积超过 16MB 手机预览上限，请在电脑端打开查看");
+      }
+      return {
+        path: safeFile,
+        name,
+        kind: "video",
+        mimeType: videoMime,
+        content: fs.readFileSync(safeFile).toString("base64"),
+        isBase64: true,
+        size: st.size,
+        truncated: false,
+        lineRange
+      };
+    }
+
     const maxTextBytes = options?.maxTextBytes ?? 512 * 1024;
     const readLen = Math.min(st.size, maxTextBytes);
     const readOffset =
@@ -975,6 +1023,230 @@ export class WorkspaceService {
         diff: "",
         truncated: false
       };
+    }
+  }
+
+  listRules(cwdPath?: string): WorkspaceRuleItem[] {
+    const out: WorkspaceRuleItem[] = [];
+    const seen = new Set<string>();
+    const pushRule = (fullPath: string, relativePath: string, scope: "project" | "global") => {
+      try {
+        if (!fs.existsSync(fullPath)) return;
+        const st = fs.statSync(fullPath);
+        if (!st.isFile() || isSensitivePath(fullPath)) return;
+        const real = fs.realpathSync(fullPath);
+        if (seen.has(real)) return;
+        seen.add(real);
+        out.push({
+          name: path.basename(fullPath),
+          path: real,
+          relativePath,
+          scope
+        });
+      } catch {
+        // ignore unreadable rule file
+      }
+    };
+
+    if (cwdPath) {
+      try {
+        const safeDir = assertSafePath(cwdPath, this.getAllowedRoots());
+        for (const rel of [
+          "AGENTS.md",
+          "CLAUDE.md",
+          "GEMINI.md",
+          ".cursorrules",
+          ".gemini/GEMINI.md"
+        ]) {
+          pushRule(path.join(safeDir, rel), rel, "project");
+        }
+        for (const dirRel of [".agent/rules", ".gemini/rules", ".cursor/rules"]) {
+          const ruleDir = path.join(safeDir, dirRel);
+          if (!fs.existsSync(ruleDir)) continue;
+          try {
+            for (const ent of fs.readdirSync(ruleDir, { withFileTypes: true })) {
+              if (!ent.isFile() || !/\.(md|mdc|txt)$/i.test(ent.name)) continue;
+              pushRule(path.join(ruleDir, ent.name), `${dirRel}/${ent.name}`, "project");
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore outside allowed roots
+      }
+    }
+
+    const home = os.homedir();
+    pushRule(path.join(home, ".gemini", "GEMINI.md"), "~/.gemini/GEMINI.md", "global");
+    const globalRulesDir = path.join(home, ".gemini", "config", "rules");
+    if (fs.existsSync(globalRulesDir)) {
+      try {
+        for (const ent of fs.readdirSync(globalRulesDir, { withFileTypes: true })) {
+          if (!ent.isFile() || !/\.(md|txt)$/i.test(ent.name)) continue;
+          pushRule(
+            path.join(globalRulesDir, ent.name),
+            `~/.gemini/config/rules/${ent.name}`,
+            "global"
+          );
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return out.slice(0, 60);
+  }
+
+  async browseDirectories(
+    dirPath: string,
+    options?: { showHidden?: boolean }
+  ): Promise<WorkspaceDirBrowseResult> {
+    const allowedRoots = this.getAllowedRoots();
+    const safeDir = assertSafePath(dirPath, allowedRoots);
+    if (!fs.statSync(safeDir).isDirectory()) {
+      throw new Error("目标不是文件夹");
+    }
+
+    const showHidden = Boolean(options?.showHidden);
+    const dirents = fs.readdirSync(safeDir, { withFileTypes: true });
+    const entries: WorkspaceDirEntry[] = [];
+    for (const d of dirents) {
+      if (!d.isDirectory()) continue;
+      if (IGNORED_DIRS.has(d.name)) continue;
+      const isHidden = d.name.startsWith(".");
+      if (isHidden && !showHidden) continue;
+      const fullPath = path.join(safeDir, d.name);
+      if (isSensitivePath(fullPath)) continue;
+      const isGitRepo = fs.existsSync(path.join(fullPath, ".git"));
+      entries.push({ name: d.name, path: fullPath, isGitRepo, isHidden });
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    const parentCandidate = path.dirname(safeDir);
+    let canGoUp = false;
+    if (parentCandidate && parentCandidate !== safeDir) {
+      try {
+        assertSafePath(parentCandidate, allowedRoots);
+        canGoUp = true;
+      } catch {
+        canGoUp = false;
+      }
+    }
+
+    let isGitRepo = false;
+    let currentBranch = "";
+    const branches: string[] = [];
+    const worktrees: WorkspaceWorktreeItem[] = [];
+    try {
+      const { stdout: cur } = await execFileAsync(
+        "git",
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        { cwd: safeDir, timeout: 5000 }
+      );
+      isGitRepo = true;
+      currentBranch = cur.trim();
+      const { stdout: brOut } = await execFileAsync(
+        "git",
+        ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        { cwd: safeDir, timeout: 5000 }
+      );
+      for (const b of brOut.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+        branches.push(b);
+      }
+      const { stdout: wtOut } = await execFileAsync(
+        "git",
+        ["worktree", "list", "--porcelain"],
+        { cwd: safeDir, timeout: 5000 }
+      );
+      let wtPath = "";
+      let wtBranch = "";
+      const flushWt = () => {
+        if (!wtPath) return;
+        const resolved = fs.existsSync(wtPath) ? fs.realpathSync(wtPath) : wtPath;
+        worktrees.push({
+          path: resolved,
+          branch: wtBranch || "detached",
+          isCurrent: resolved === safeDir
+        });
+        wtPath = "";
+        wtBranch = "";
+      };
+      for (const ln of wtOut.split(/\r?\n/)) {
+        if (!ln.trim()) {
+          flushWt();
+        } else if (ln.startsWith("worktree ")) {
+          wtPath = ln.slice("worktree ".length).trim();
+        } else if (ln.startsWith("branch ")) {
+          wtBranch = ln.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+        }
+      }
+      flushWt();
+    } catch {
+      // not a git repo
+    }
+
+    return {
+      path: safeDir,
+      parentPath: canGoUp ? parentCandidate : null,
+      canGoUp,
+      entries: entries.slice(0, 200),
+      isGitRepo,
+      currentBranch,
+      branches: branches.slice(0, 60),
+      worktrees: worktrees.slice(0, 30)
+    };
+  }
+
+  async gitCheckoutBranch(cwdPath: string, branchName: string): Promise<{ branch: string }> {
+    const safeDir = assertSafePath(cwdPath, this.getAllowedRoots());
+    const branch = branchName.trim();
+    if (!branch || !/^[A-Za-z0-9._/-]+$/.test(branch) || branch.startsWith("-") || branch.includes("..")) {
+      throw new Error("分支名称格式不合法");
+    }
+    try {
+      await execFileAsync("git", ["checkout", branch], { cwd: safeDir, timeout: 10_000 });
+      return { branch };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (/local changes|overwritten by checkout|Please commit your changes/i.test(msg)) {
+        throw new Error("存在未提交的本地改动导致切换失败，请先在电脑端提交或暂存后再试");
+      }
+      throw new Error(`切换分支失败：${msg.slice(0, 160)}`);
+    }
+  }
+
+  async gitCreateWorktree(
+    cwdPath: string,
+    baseBranch: string,
+    newBranchName: string
+  ): Promise<{ path: string; branch: string }> {
+    const allowedRoots = this.getAllowedRoots();
+    const safeDir = assertSafePath(cwdPath, allowedRoots);
+    const branch = newBranchName.trim();
+    const base = baseBranch.trim() || "HEAD";
+    if (!branch || !/^[A-Za-z0-9._/-]+$/.test(branch) || branch.startsWith("-") || branch.includes("..")) {
+      throw new Error("新分支名称不合法（仅允许字母、数字、点、短横线、下划线与斜杠）");
+    }
+    if (!/^[A-Za-z0-9._/-]+$/.test(base) || base.startsWith("-") || base.includes("..")) {
+      throw new Error("基础分支名称不合法");
+    }
+    const slug = branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "task";
+    const parent = path.dirname(safeDir);
+    const repoName = path.basename(safeDir);
+    const targetPath = path.join(parent, `${repoName}-wt-${slug}`);
+    assertSafePath(targetPath, allowedRoots);
+    if (fs.existsSync(targetPath)) {
+      throw new Error(`目标工作区目录已存在：${path.basename(targetPath)}`);
+    }
+    try {
+      await execFileAsync("git", ["worktree", "add", "-b", branch, targetPath, base], {
+        cwd: safeDir,
+        timeout: 15_000
+      });
+      return { path: fs.realpathSync(targetPath), branch };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      throw new Error(`创建隔离工作区失败：${msg.slice(0, 160)}`);
     }
   }
 }
